@@ -15,7 +15,8 @@ with the phone locked and the lock screen shows real controls.**
 | Piece | What it does |
 |---|---|
 | `MainActivity` | WebView that loads the hosted Flute site. Same settings as the Chaturanga APK, plus `setMediaPlaybackRequiresUserGesture(false)`. |
-| `FluteBridge` (`window.FluteNative`) | Javascript bridge the web app calls. Only exists inside the APK — in a browser the site is untouched and plays through `<audio>`. |
+| `FluteBridge` (`window.FluteNative`) | Javascript bridge the web app calls. Only exists inside the APK — in a browser the site is untouched and plays through `<audio>`. v2 adds `innerTube*` methods (direct YouTube Music). |
+| `InnerTubeClient` (v2) | Direct InnerTube client (RiMusic style): search / player / next straight to `music.youtube.com/youtubei/v1/`, best audio-only format (opus 251 / aac 140) to ExoPlayer. No Piped/Invidious in the main path; no API key or poToken bundled. |
 | `FlutePlaybackService` | Media3 ExoPlayer inside a `MediaSessionService`. This is the real player: background playback, lock-screen / notification controls, audio focus, headphone-unplug pause. |
 | `KeepAliveService` | Plain foreground service for *downloaded* songs, which play in the WebView (ExoPlayer cannot read IndexedDB `blob:` URLs). Keeps the process alive with the screen off, with working notification buttons. |
 | `web/flute-native-bridge.js` | The web-side hook (one `<script>` line in `index.html`). Routes stream URLs to native, pre-resolves the next track so native auto-advances, mirrors seek / play state both ways. See `web/PATCH-NOTES.md`. |
@@ -82,6 +83,7 @@ yet, same as Chaturanga.
 
 ## Phone test checklist (must be done on a real phone)
 
+- [ ] **v2 InnerTube (new APK only):** search Rick Astley / Faded / Despacito / Gangnam Style / 2× Arijit Singh / 2× lofi — each plays, and Diagnostics (tap the header label) shows "InnerTube/ANDROID_MUSIC · itag 251/140". Note any song that falls back to Piped/Invidious, any LOGIN_REQUIRED / SABR-only. See `INNERTUBE-V2.md`.
 - [ ] Search a song, tap it — it plays.
 - [ ] Lock the phone while a streamed song plays — music keeps playing.
 - [ ] Lock screen shows the song title, artist, art, and working

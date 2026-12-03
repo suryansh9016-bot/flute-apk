@@ -247,7 +247,10 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
     <button class="pill-btn" id="pAdd">＋ Playlist</button>
   </div>
   <div class="dl-progress" id="dlProgress"></div>
-  <div class="p-queue"><h3>Up next</h3><div id="queueList"></div></div>
+  <div class="p-queue"><h3>Up next</h3><div id="queueList"></div>
+  <h3 id="similarTitle" style="display:none">Similar songs</h3><div id="similarList"></div>
+  <div style="display:flex;gap:8px;margin-top:14px"><button class="pill-btn primary" id="playSimilarBtn" style="flex:1">▶ Play similar</button><button class="pill-btn" id="radioBtn" style="flex:1">Radio: On</button></div>
+  <p class="hint" style="margin-top:10px">Radio keeps playing similar songs when the queue runs out. Similar songs come from InnerTube first, then Last.fm (if you add a key in Settings), Piped and Invidious — each row says where it came from.</p></div>
 </div>
 
 <!-- SETTINGS / MORE SHEET -->
@@ -256,10 +259,41 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
 <audio id="audio" preload="metadata" playsinline></audio>
 <script>
 "use strict";
-/* Flute v1.1 — black & white YouTube-music player via Piped + Invidious fallback (no API key)
-   v1.1 fixes: (a) unguarded localStorage at boot killed the whole script in sandboxed/file viewers
-   (b) sequential 9s failover (up to 36s) -> parallel race, 15s cap  (c) Piped /streams 500s -> Invidious fallback
-   (d) real per-attempt errors shown on screen + tap header for Diagnostics */
+/* Flute v2.0 — black & white YouTube-music player, InnerTube FIRST (RiMusic style).
+   How RiMusic does it, in plain terms: it does NOT ask a middleman server
+   (Piped/Invidious) for the song. It talks straight to YouTube Music's own
+   private API — POST music.youtube.com/youtubei/v1/search|player|next with
+   a JSON body saying which YouTube client it is — and YouTube answers with
+   the song list, and with the direct audio file URL inside the /player
+   answer (streamingData.adaptiveFormats). That URL goes straight to the
+   player (ExoPlayer on Android). No API key of its own, no Piped server.
+   v2 in this app:
+   - APK (native, main path): InnerTubeClient.java talks to InnerTube
+     directly (ANDROID_MUSIC first — the client that still returns direct
+     audio URLs — then ANDROID, then WEB_REMIX), picks the best audio-only
+     format (opus 251 / aac 140, ~128-160kbps) and hands it to ExoPlayer.
+     The bridge (flute-native-bridge.js) exposes it as
+     __fluteNativeInnerTube{Search,Play,StreamUrl,Similar}. Diagnostics
+     shows which backend served each song ("InnerTube/ANDROID_MUSIC · itag 251").
+   - WEB (browser): a browser CANNOT call InnerTube the same way — YouTube
+     does not send CORS headers, so fetch() is blocked by the browser.
+     The web player still ATTEMPTS it (innerTubePlayerWeb, 8s cap) and logs
+     the exact result in Diagnostics, then falls back to the v1.2 path.
+   - FALLBACK (kept, last resort only): Piped + Invidious candidate-list
+     playback, 3-min cache expiry, auto-skip to next/similar on failure.
+   v1.2 features kept unchanged: candidate-list playback, Similar songs /
+   radio (now InnerTube /next FIRST, then Last.fm with your own key, then
+   Piped/Invidious), Diagnostics sheet, safeLS, parallel instance race.
+   NO InnerTube API key is bundled: ?key= is optional (yt-dlp/NewPipe send
+   none — context.client + X-YouTube-Client-* headers authenticate it).
+   No poToken is bundled either (see InnerTubeClient.java). If a track
+   returns LOGIN_REQUIRED / UNPLAYABLE or SABR-only formats, that is logged
+   per-song and the fallback runs — never faked as a pass.
+   LIVE-TEST STATUS 2026-12-03: InnerTube was NOT verified live from this
+   VM — curl to music.youtube.com returned HTTP 000 (connection never
+   established; the approval for that network call timed out). The code
+   below is written against the documented shapes and parser-tested
+   against canned fixtures; the first real proof must be a phone test. */
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const audio=$('#audio');
 
@@ -327,10 +361,21 @@ async function piped(path){
   catch(e){setInstLabel(false,'all down');throw new Error('Piped failed — '+lastNetErrors.join(' | '));}
 }
 
-/* --- Invidious fallback backend (verified 2026-12-02): yt.chocolatemoo53.com
-   CORS *, api:true. Search returns 20 items; /videos returns audio itag 140
-   for songs where Piped /streams 500s on BOTH working instances. --- */
-const INV={name:'invidious',api:'https://yt.chocolatemoo53.com'};
+/* --- Invidious backends (verified 2026-12-03 with real /api/v1/videos calls):
+   ONLY yt.chocolatemoo53.com works right now. 13 others were tested the same
+   day and ALL failed — inv.nadeko.net / invidious.nerdvpn.de /
+   invidious.tiekoetter.com / yewtu.be -> HTTP 403 "Endpoint disabled";
+   invidious.f5.si -> 530; invidiou.sh / inv.in.projectsegfau.lt -> dead /
+   shutdown pages; vid.puffyan.us -> timeout; invidious.snopyta.org /
+   invidious.0011.lt / invidious.no-logs.com / inv.tux.pizza /
+   iv.datura.network -> connection closed. So this list has ONE working entry
+   today; the code tries every entry in parallel, so a new working instance
+   can be added with one line. The real multi-backend safety in v1.2 is the
+   candidate list: every stream shape from every backend is tried in turn. --- */
+const INVIDIOUS=[
+ {name:'chocolatemoo53',api:'https://yt.chocolatemoo53.com'},
+];
+const INV=INVIDIOUS[0];
 async function invSearch(q){
   const t0=Date.now();
   try{
@@ -345,13 +390,147 @@ async function invSearch(q){
     return{data:{items},api:INV.api,name:INV.name};
   }catch(e){const m='Invidious: '+(e.message||e);lastNetErrors.push(m);diag(m);throw new Error(m);}
 }
-async function invStream(videoId){
-  const st=await fetchJSON(INV.api+'/api/v1/videos/'+videoId,15000);
-  const aud=(st.adaptiveFormats||[]).filter(a=>(a.type||'').startsWith('audio'));
-  const pick=aud.find(a=>String(a.itag)==='140')||aud.find(a=>String(a.itag)==='251')||aud.sort((a,b)=>(b.bitrate||0)-(a.bitrate||0))[0]; /* Invidious sends itag as a string, not a number */
-  if(!pick||!pick.url)throw new Error('Invidious: no audio stream');
-  if(st.hlsUrl)diag('Invidious stream OK itag '+pick.itag);
-  return{url:pick.url,kind:'Invidious audio · itag '+pick.itag};
+/* Invidious: return EVERY usable stream shape for a video, best first, plus
+   its recommended videos (used for Similar songs). Shapes: adaptiveFormats
+   itag 140 (AAC) / 251 (Opus) audio-only; formatStreams itag 18/22
+   progressive video+audio; hlsUrl playlist. Each candidate is tagged with
+   backend+shape so Diagnostics shows exactly which shape failed with what. */
+async function invCandidates(videoId){
+  const jobs=INVIDIOUS.map(async inst=>{
+    const st=await fetchJSON(inst.api+'/api/v1/videos/'+videoId,15000);
+    const list=[];
+    const aud=(st.adaptiveFormats||[]).filter(a=>(a.type||'').startsWith('audio')&&a.url);
+    const a140=aud.find(a=>String(a.itag)==='140');
+    const a251=aud.find(a=>String(a.itag)==='251');
+    if(a140)list.push({url:a140.url,kind:'Invidious · audio itag 140',backend:inst.name,shape:'inv-140'});
+    if(a251)list.push({url:a251.url,kind:'Invidious · audio itag 251',backend:inst.name,shape:'inv-251'});
+    (st.formatStreams||[]).filter(f=>f.url).forEach(f=>list.push({url:f.url,kind:'Invidious · progressive itag '+f.itag,backend:inst.name,shape:'inv-'+f.itag}));
+    aud.filter(a=>a!==a140&&a!==a251).sort((a,b)=>(b.bitrate||0)-(a.bitrate||0)).slice(0,1).forEach(a=>list.push({url:a.url,kind:'Invidious · audio itag '+a.itag,backend:inst.name,shape:'inv-'+a.itag}));
+    if(st.hlsUrl)list.push({url:st.hlsUrl,kind:'Invidious · HLS',backend:inst.name,shape:'inv-hls'});
+    const recommended=(st.recommendedVideos||[]).map(r=>({videoId:r.videoId,title:r.title||'Unknown title',uploader:r.author||'Unknown artist',views:r.viewCount,duration:r.lengthSeconds,thumbnail:(r.videoThumbnails||[]).find(t=>t.quality==='medium')?.url||(r.videoThumbnails||[])[0]?.url||'',src:'Invidious'})).filter(t=>t.videoId);
+    return{list,recommended};
+  });
+  const results=await Promise.allSettled(jobs);
+  const out=[];let recommended=[];
+  results.forEach((r,i)=>{
+    if(r.status==='fulfilled'){out.push(...r.value.list);recommended.push(...r.value.recommended);}
+    else{const m='Invidious '+INVIDIOUS[i].name+': '+(r.reason.message||r.reason);lastNetErrors.push(m);diag(m);}
+  });
+  return{candidates:out,recommended};
+}
+async function invStream(videoId){ /* kept for callers that want one URL */
+  const{candidates}=await invCandidates(videoId);
+  if(!candidates.length)throw new Error('Invidious: no audio stream');
+  return candidates[0];
+}
+
+/* ---------- InnerTube (web attempt — CORS-blocked in browsers, see header) ----------
+   Same endpoints / clients as the native client, in JS. A browser fetch
+   to music.youtube.com has no Access-Control-Allow-Origin header, so this
+   normally fails fast with a CORS TypeError — that failure is LOGGED, not
+   hidden, and the Piped/Invidious fallback runs. In the APK the native
+   client does this job instead (no CORS in native code), so the web
+   attempt is skipped there when native InnerTube answers first. */
+const IT_HOSTS=['https://music.youtube.com/youtubei/v1/','https://www.youtube.com/youtubei/v1/','https://youtubei.googleapis.com/youtubei/v1/'];
+const IT_CLIENTS={
+  WEB_REMIX:{clientName:'WEB_REMIX',clientVersion:'1.20250407.01.00',clientNameHeader:'67',ua:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'},
+  ANDROID_MUSIC:{clientName:'ANDROID_MUSIC',clientVersion:'6.42.55',clientNameHeader:'71',ua:'com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip'},
+  ANDROID:{clientName:'ANDROID',clientVersion:'19.29.1',clientNameHeader:'3',ua:'com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip'}
+};
+let lastInnerTube={tried:false,ok:false,client:'',detail:''};
+function itContext(client){return{context:{client:{clientName:client.clientName,clientVersion:client.clientVersion,hl:'en',gl:'US',platform:'DESKTOP'}}}}
+async function innerTubePost(endpoint,body,client,timeoutMs){
+  const payload=JSON.stringify({...itContext(client),...body});
+  let lastErr=null;
+  for(const host of IT_HOSTS){
+    const c=new AbortController();const t=setTimeout(()=>c.abort(),timeoutMs||8000);const t0=Date.now();
+    try{
+      const r=await fetch(host+endpoint,{method:'POST',mode:'cors',signal:c.signal,
+        headers:{'Content-Type':'application/json','X-YouTube-Client-Name':client.clientNameHeader,'X-YouTube-Client-Version':client.clientVersion,'Origin':'https://music.youtube.com','Referer':'https://music.youtube.com/'},
+        body:payload});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const j=await r.json();diag('InnerTube '+endpoint+' '+client.clientName+' OK '+(Date.now()-t0)+'ms');return j;
+    }catch(e){lastErr=e;diag('InnerTube '+endpoint+' '+client.clientName+' via '+host+' FAIL: '+(e.name==='AbortError'?'timeout '+(timeoutMs||8000)+'ms':(e.message||e)));}
+    finally{clearTimeout(t);}
+  }
+  throw lastErr||new Error('InnerTube unreachable');
+}
+function itRunsText(o){if(!o)return'';if(o.simpleText)return o.simpleText;return (o.runs||[]).map(r=>r.text||'').join('').trim();}
+function itCollect(node,key,out){out=out||[];if(!node||typeof node!=='object')return out;
+  if(Array.isArray(node)){node.forEach(x=>itCollect(x,key,out));return out;}
+  if(node[key]&&typeof node[key]==='object')out.push(node[key]);
+  Object.values(node).forEach(v=>itCollect(v,key,out));return out;}
+function itFindVideoId(o){const eps=itCollect(o,'watchEndpoint');for(const ep of eps){if(ep.videoId)return ep.videoId;}return o.videoId||'';}
+function itLastThumb(o){if(!o||!o.thumbnails||!o.thumbnails.length)return'';return o.thumbnails[o.thumbnails.length-1].url||'';}
+function itTrackFromListItem(it){
+  const cols=it.flexColumns||[];const t={videoId:itFindVideoId(it),title:'',uploader:'',views:null,duration:0,thumbnail:'',src:'InnerTube'};
+  if(cols[0])t.title=itRunsText(cols[0].musicResponsiveListItemFlexColumnRenderer?.text);
+  if(cols[1])t.uploader=itRunsText(cols[1].musicResponsiveListItemFlexColumnRenderer?.text);
+  try{t.thumbnail=itLastThumb(it.thumbnail?.musicThumbnailRenderer?.thumbnail);}catch(e){}
+  return t.videoId?t:null;
+}
+function itPickAudio(res,clientName){
+  const sd=res.streamingData;const out={clientUsed:clientName,playabilityStatus:res.playabilityStatus?.status||'',playabilityReason:res.playabilityStatus?.reason||'',sabrOnly:false,cipherOnly:false};
+  if(!sd){out.error='no streamingData';return out;}
+  const fmts=(sd.adaptiveFormats&&sd.adaptiveFormats.length?sd.adaptiveFormats:(sd.formats||[]));
+  const rank=(itag,mime)=>({251:0,140:1,250:2,249:3,139:4,171:5}[itag]??((mime||'').includes('opus')?6:((mime||'').includes('mp4')?7:8)));
+  const audio=[];let sawCipher=false,sawSabr=false;
+  (fmts||[]).forEach(f=>{if(!(f.mimeType||'').startsWith('audio/'))return;
+    if(f.url)audio.push(f);else if(f.signatureCipher)sawCipher=true;else sawSabr=true;});
+  out.cipherOnly=sawCipher&&!audio.length;out.sabrOnly=sawSabr&&!audio.length&&!sawCipher;
+  if(!audio.length){out.error=out.sabrOnly?'SABR-only (no direct url)':(out.cipherOnly?'signatureCipher only (needs deciphering)':'no audio format');return out;}
+  audio.sort((a,b)=>rank(a.itag,a.mimeType)-rank(b.itag,b.mimeType)||(b.bitrate||0)-(a.bitrate||0));
+  const best=audio[0];
+  return{...out,url:best.url,itag:best.itag,mimeType:best.mimeType,bitrate:best.bitrate||0,
+    kind:'InnerTube · audio itag '+best.itag+' ('+(best.mimeType||'').split(';')[0]+')',backend:'InnerTube/'+clientName,shape:'it-'+best.itag};
+}
+async function innerTubeSearchWeb(q){
+  lastInnerTube={tried:true,ok:false,client:'',detail:''};
+  for(const name of ['WEB_REMIX','ANDROID_MUSIC']){
+    try{
+      const res=await innerTubePost('search',{query:q,params:'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'},IT_CLIENTS[name],8000);
+      const items=itCollect(res,'musicResponsiveListItemRenderer').map(itTrackFromListItem).filter(Boolean).slice(0,20);
+      if(items.length){lastInnerTube={tried:true,ok:true,client:name,detail:items.length+' results'};return{tracks:items,clientUsed:name};}
+      lastInnerTube.detail=name+': 0 results';
+    }catch(e){lastInnerTube.detail=name+': '+(e.message||e);}
+  }
+  throw new Error('InnerTube search failed — '+lastInnerTube.detail+' (browsers block this with CORS; the APK uses native InnerTube instead)');
+}
+async function innerTubePlayerWeb(videoId){
+  lastInnerTube={tried:true,ok:false,client:'',detail:''};
+  for(const name of ['ANDROID_MUSIC','ANDROID','WEB_REMIX']){
+    try{
+      const res=await innerTubePost('player',{videoId,contentCheckOk:true,racyCheckOk:true,playbackContext:{contentPlaybackContext:{html5Preference:'HTML5_PREF_WANTS',signatureTimestamp:20110}}},IT_CLIENTS[name],8000);
+      const picked=itPickAudio(res,name);
+      if(picked.url){lastInnerTube={tried:true,ok:true,client:name,detail:'itag '+picked.itag+' '+(picked.bitrate?Math.round(picked.bitrate/1000)+'kbps':'')};return picked;}
+      lastInnerTube.detail=name+': '+(picked.playabilityStatus||'')+' '+(picked.error||'');
+    }catch(e){lastInnerTube.detail=name+': '+(e.message||e);}
+  }
+  throw new Error('InnerTube player failed — '+lastInnerTube.detail);
+}
+async function innerTubeSimilarWeb(videoId){
+  for(const name of ['WEB_REMIX','ANDROID_MUSIC']){
+    try{
+      const res=await innerTubePost('next',{videoId,playlistId:'RDAMVM'+videoId},IT_CLIENTS[name],8000);
+      const items=itCollect(res,'playlistPanelVideoRenderer').map(v=>({videoId:v.videoId||'',title:itRunsText(v.title),uploader:itRunsText(v.shortBylineText),views:null,duration:0,thumbnail:itLastThumb(v.thumbnail),src:'InnerTube'})).filter(t=>t.videoId).slice(0,20);
+      if(items.length)return{tracks:items,clientUsed:name};
+    }catch(e){diag('InnerTube /next '+name+' FAIL: '+(e.message||e));}
+  }
+  throw new Error('InnerTube /next failed');
+}
+/* One helper for "try InnerTube anywhere first": native in the APK,
+   web attempt in a browser. Returns {tracks, clientUsed} or throws. */
+async function searchInnerTubeAny(q){
+  if(typeof window.__fluteNativeInnerTubeSearch==='function'){
+    try{const o=await window.__fluteNativeInnerTubeSearch(q);if(o.tracks&&o.tracks.length)return{tracks:o.tracks.map(t=>({...t,src:'InnerTube'})),clientUsed:o.clientUsed||'native'};}catch(e){diag('native InnerTube search failed: '+(e.message||e));}
+  }
+  return innerTubeSearchWeb(q);
+}
+async function similarInnerTubeAny(videoId){
+  if(typeof window.__fluteNativeInnerTubeSimilar==='function'){
+    try{const o=await window.__fluteNativeInnerTubeSimilar(videoId);if(o.tracks&&o.tracks.length)return o.tracks.map(t=>({...t,src:'InnerTube'}));}catch(e){diag('native InnerTube similar failed: '+(e.message||e));}
+  }
+  const o=await innerTubeSimilarWeb(videoId);return o.tracks;
 }
 
 /* ---------- helpers ---------- */
@@ -390,42 +569,126 @@ let queue=[],qi=-1,current=null,streamCache={},isSeeking=false;
 const playIco='<path d="M8 5v14l11-7z"/>',pauseIco='<path d="M6 5h14v3H6zM6 13h14v3H6z" transform="rotate(90 12 12)"/>';
 function setPlayIcons(playing){$('#miniPlayIco').innerHTML=playing?pauseIco:playIco;$('#pPlayIco').innerHTML=playing?pauseIco:playIco;$('#pPlayIco').setAttribute('fill','#000');}
 
-/* Pick a playable URL from a Piped /streams response.
-   1) best audio-only stream  2) progressive video stream with audio (itag 18/22)
-   3) HLS. Audio-only streams are currently empty on public instances, so (2) is the live path. */
-function pickStreamUrl(st){
-  const aud=(st.audioStreams||[]).filter(a=>a.url).sort((a,b)=>(b.bitrate||0)-(a.bitrate||0));
-  if(aud.length)return{url:aud[0].url,kind:'audio · '+(aud[0].format||aud[0].mimeType||'')};
-  const prog=(st.videoStreams||[]).filter(v=>v.url&&v.videoOnly===false);
-  const p18=prog.find(v=>v.itag===18)||prog.find(v=>v.itag===22)||prog.sort((a,b)=>(parseInt(a.quality)||0)-(parseInt(b.quality)||0))[0];
-  if(p18)return{url:p18.url,kind:'video '+p18.quality+' (audio inside)'};
-  if(st.hls)return{url:st.hls,kind:'HLS'};
-  return null;
-}
-async function resolveStream(videoId){
-  if(streamCache[videoId])return streamCache[videoId];
-  /* 1) Piped, all instances in parallel (one try each — a 500 is per-video,
-     retrying the same video on the same instance does not help). */
-  try{
-    const ctrls=[];const attempts=orderedInstances().map(inst=>{
-      const c=new AbortController();ctrls.push(c);
-      return fetchJSON(inst.api+'/streams/'+videoId,15000).then(st=>{
-        const pick=pickStreamUrl(st);
-        if(!pick)throw new Error('no playable stream on '+inst.name);
-        ctrls.forEach(x=>{try{x.abort();}catch(e){}});
-        workingApi=inst.api;workingName=inst.name;setInstLabel(true,inst.name);
-        streamCache[videoId]={...pick,api:inst.api};return streamCache[videoId];
-      });
-    });
-    return await Promise.any(attempts);
-  }catch(e){diag('Piped streams 500/failed for '+videoId+' — trying Invidious');}
-  /* 2) Invidious fallback — verified to return audio for Piped-500 songs. */
-  try{
-    const pick=await invStream(videoId);
-    streamCache[videoId]={...pick,api:INV.api};return streamCache[videoId];
-  }catch(e2){throw new Error('No stream: Piped 500 + '+e2.message);}
+/* Piped: collect EVERY usable shape from EVERY instance that answers, plus
+   its relatedStreams (used for Similar songs). v1.1 took only the first
+   instance to answer and only one shape — if that URL later failed, the
+   song was dead. Shapes: audioStreams (best first), itag 18/22 progressive,
+   HLS. */
+async function pipedCandidates(videoId){
+  const jobs=orderedInstances().map(async inst=>{
+    const st=await fetchJSON(inst.api+'/streams/'+videoId,15000);
+    const list=[];
+    (st.audioStreams||[]).filter(a=>a.url).sort((a,b)=>(b.bitrate||0)-(a.bitrate||0)).forEach(a=>list.push({url:a.url,kind:'Piped · audio '+(a.format||a.mimeType||''),backend:inst.name,shape:'piped-audio'}));
+    const prog=(st.videoStreams||[]).filter(v=>v.url&&v.videoOnly===false);
+    const p18=prog.find(v=>v.itag===18)||prog.find(v=>v.itag===22);
+    if(p18)list.push({url:p18.url,kind:'Piped · video '+p18.quality+' (audio inside)',backend:inst.name,shape:'piped-'+p18.itag});
+    if(st.hls)list.push({url:st.hls,kind:'Piped · HLS',backend:inst.name,shape:'piped-hls'});
+    return{list,related:(st.relatedStreams||[]).map(normItem).filter(t=>t.videoId)};
+  });
+  const results=await Promise.allSettled(jobs);
+  const out=[];let related=[];
+  results.forEach((r,i)=>{
+    if(r.status==='fulfilled'){out.push(...r.value.list);related.push(...r.value.related);
+      if(r.value.list.length){workingApi=orderedInstances()[i].api;workingName=orderedInstances()[i].name;setInstLabel(true,workingName);}}
+    else{const m='Piped '+orderedInstances()[i].name+': '+(r.reason.message||r.reason);lastNetErrors.push(m);diag(m);}
+  });
+  return{candidates:out,related};
 }
 
+/* v1.2: resolve ALL candidates in parallel across backends, best first.
+   Order: Piped audio > Piped itag 18/22 > Invidious itag 140 > Invidious 251 >
+   Invidious progressive 18/22 > Piped HLS > Invidious HLS. Deduped by URL.
+   lastStreamErrors records per-backend/shape failures for Diagnostics.
+   Stream URLs are SHORT-LIVED (Piped proxy URLs 500 minutes after they are
+   issued), so the cache expires after 3 minutes — a stale cached URL was
+   one way a song could fail on a second tap. */
+let lastStreamErrors=[];
+async function resolveStreamCandidates(videoId){
+  const cached=streamCache[videoId];
+  if(cached&&cached.candidates&&Date.now()-(cached.at||0)<180000)return cached.candidates;
+  lastStreamErrors=[];
+  /* v2: web InnerTube attempt first (fast CORS fail in browsers, real
+     answer only if YouTube ever allows it). Native InnerTube is tried
+     earlier, in playIndex, so this is the browser path. */
+  let itCand=null;
+  try{const picked=await innerTubePlayerWeb(videoId);itCand={url:picked.url,kind:picked.kind,backend:picked.backend,shape:picked.shape};window.__fluteBackendUsed=picked.backend+' · itag '+picked.itag+(picked.bitrate?' · '+Math.round(picked.bitrate/1000)+'kbps':'');}
+  catch(e){diag('InnerTube web player: '+(e.message||e)+' — falling back to Piped/Invidious');}
+  const[pr,ir]=await Promise.allSettled([pipedCandidates(videoId),invCandidates(videoId)]);
+  const pc=pr.status==='fulfilled'?pr.value.candidates:[];
+  const prel=pr.status==='fulfilled'?pr.value.related:[];
+  const ic=ir.status==='fulfilled'?ir.value.candidates:[];
+  const irec=ir.status==='fulfilled'?ir.value.recommended:[];
+  if(pr.status==='rejected')lastStreamErrors.push('Piped: '+(pr.reason.message||pr.reason));
+  if(ir.status==='rejected')lastStreamErrors.push('Invidious: '+(ir.reason.message||ir.reason));
+  const rank=s=>{if(s&&s.startsWith('it-'))return -1;return({'piped-audio':0,'piped-18':1,'piped-22':1,'inv-140':2,'inv-251':3,'inv-18':4,'inv-22':4,'piped-hls':5,'inv-hls':6}[s]??7);};
+  const seen=new Set();
+  const all=itCand?[itCand,...pc,...ic]:[...pc,...ic];
+  const cands=all.sort((a,b)=>rank(a.shape)-rank(b.shape)).filter(c=>{if(seen.has(c.url))return false;seen.add(c.url);return true;});
+  diag('streams '+videoId+': '+cands.length+' candidates ('+cands.map(c=>c.backend+'/'+c.shape).join(', ')+')');
+  streamCache[videoId]={candidates:cands,related:prel,recommended:irec,at:Date.now()};
+  return cands;
+}
+async function resolveStream(videoId){
+  const cands=await resolveStreamCandidates(videoId);
+  if(!cands.length)throw new Error('No stream: '+(lastStreamErrors.join(' | ')||'all backends failed'));
+  return cands[0];
+}
+
+/* --- v1.2 candidate playback: a song is a LIST of stream URLs, not one URL.
+   playCandidate hands one candidate to the player (native ExoPlayer in the
+   APK, plain <audio> in a browser). If it fails, tryNextCandidate walks the
+   list — next shape/backend first, then every shape once more through the
+   plain WebView player (covers ExoPlayer rejecting a URL the WebView plays,
+   e.g. Piped proxy URLs that 500 on ExoPlayer's requests). When the list is
+   exhausted, playFailedSkip names the song + what was tried and auto-plays
+   the next song / a similar song instead of stopping dead. --- */
+let curCandidates=[],curCandIdx=-1,curCandTried={},lastStreamAttempt='',candWalking=false;
+async function playCandidate(i,autostart,mode){
+  const c=curCandidates[i];if(!c)return false;
+  curCandIdx=i;
+  curCandTried[i+':'+(mode||'auto')]=true;
+  lastStreamAttempt=c.backend+' / '+c.shape+' ('+c.kind+')';
+  diag('trying candidate #'+i+' '+lastStreamAttempt);
+  audio.src=c.url;
+  window.__fluteForceWebAudio=(mode==='web');
+  if(autostart!==false){
+    try{await audio.play();setPlayIcons(true);return true;}
+    catch(e){diag('play() rejected: '+(e.message||e));toast('Tap play again — browser needs a tap first');return false;}
+  }
+  return true;
+}
+async function tryNextCandidate(reason){
+  if(!current||candWalking)return;
+  candWalking=true;
+  try{
+    diag('candidate failed: '+(reason||'unknown')+' — was trying '+lastStreamAttempt);
+    // 1) next candidate NOT yet tried natively, native first in the APK (auto mode)
+    for(let i=curCandIdx+1;i<curCandidates.length;i++){
+      if(curCandTried[i+':auto'])continue;
+      if(await playCandidate(i,true,'auto'))return;
+    }
+    // 2) every shape once more through the plain WebView <audio>
+    for(let i=0;i<curCandidates.length;i++){
+      if(curCandTried[i+':web'])continue;
+      toast('Native player failed — trying in-app player…');
+      if(await playCandidate(i,true,'web'))return;
+    }
+    playFailedSkip(new Error(reason||'all candidates failed'));
+  }finally{candWalking=false;}
+}
+/* Called by the native bridge when ExoPlayer errors (bridge.js forwards it). */
+window.__fluteTryNextCandidate=function(reason){tryNextCandidate(reason||'native player error');};
+/* Called by the bridge when the native queue runs out (radio continues). */
+window.__fluteRadioNext=function(){radioNext();};
+function playFailedSkip(e){
+  const t=current;const tried=lastStreamErrors.length?lastStreamErrors.join(' | '):(curCandidates.length?curCandidates.map(c=>c.backend+'/'+c.shape).join(', '):'no stream URLs found');
+  diag('PLAY FAILED “'+(t?t.title:'?')+'”: '+(e.message||e)+' — tried: '+tried);
+  toast('“'+(t?t.title:'song')+'” won’t play ('+tried.slice(0,80)+') — playing next…');
+  setPlayIcons(false);
+  // Don't stop dead: next song in the queue, else a similar song (radio).
+  if(qi+1<queue.length){playIndex(qi+1);return;}
+  radioNext(true).then(ok=>{if(!ok)setTimeout(()=>toast('That song won’t play on any server right now — try another song'),2600);});
+}
 async function playIndex(i,autostart){
   if(!queue.length||i<0||i>=queue.length)return;
   qi=i;current=queue[i];
@@ -434,20 +697,34 @@ async function playIndex(i,autostart){
   $('#miniArt').src=thumbOf(current);$('#miniTitle').textContent=current.title;$('#miniArtist').textContent=current.uploader;
   $('#pArt').src=thumbOf(current);$('#pTitle').textContent=current.title;$('#pArtist').textContent=current.uploader;
   $('#tCur').textContent='0:00';$('#tTot').textContent=fmtDur(current.duration);$('#seek').value=0;$('#miniProg').style.width='0%';
-  updateLikeBtn();updateDlBtn();renderQueue();markPlayingRow();
+  updateLikeBtn();updateDlBtn();renderQueue();renderSimilar();markPlayingRow();
   recent=[current,...recent.filter(t=>vidOf(t)!==id)].slice(0,20);store.set('recent',recent);renderRecent();
   setMediaSession();
   /* offline copy wins */
   try{const rec=await idb.get(id);if(rec&&rec.blob){audio.src=URL.createObjectURL(rec.blob);if(autostart!==false)await audio.play().catch(()=>{});setPlayIcons(!audio.paused);return;}}catch(e){}
+  curCandidates=[];curCandIdx=-1;curCandTried={};
+  /* v2: in the APK, try native InnerTube FIRST — direct YouTube Music
+     stream to ExoPlayer, no Piped/Invidious. On success the bridge sets
+     __fluteBackendUsed and playIndex returns early; on failure we fall
+     through to the v1.2 candidate list below. */
+  if(typeof window.__fluteNativeInnerTubePlay==='function'){
+    try{
+      const served=await window.__fluteNativeInnerTubePlay(current);
+      window.__fluteBackendUsed='InnerTube · '+(served&&served.backend?served.backend:'?');
+      diag('played via native InnerTube: '+window.__fluteBackendUsed);
+      setPlayIcons(true);return;
+    }catch(e){diag('native InnerTube play failed: '+(e.message||e)+' — falling back to Piped/Invidious candidates');}
+  }
   try{
-    const s=await resolveStream(id);
-    audio.src=s.url;
-    if(autostart!==false){await audio.play();setPlayIcons(true);}
-  }catch(e){diag('play failed '+id+': '+(e.message||e));toast('Could not play: '+(e.message||e).slice(0,90));setPlayIcons(false);}
+    const cands=await resolveStreamCandidates(id);
+    if(!cands.length)throw new Error('No stream: '+(lastStreamErrors.join(' | ')||'all backends failed'));
+    curCandidates=cands;
+    await playCandidate(0,autostart,'auto');
+  }catch(e){diag('play failed '+id+': '+(e.message||e));playFailedSkip(e);}
 }
 function playTrack(track,list){if(list&&list.length){queue=list.slice();qi=list.indexOf(track);}else{queue=[track];qi=0;}playIndex(qi);}
 function togglePlay(){if(!current)return;if(audio.paused){audio.play().catch(()=>toast('Tap play again — browser needs a tap first'));setPlayIcons(true);}else{audio.pause();setPlayIcons(false);}}
-function nextTrack(){if(!queue.length)return;playIndex((qi+1)%queue.length);}
+function nextTrack(){if(!queue.length)return;if(qi+1<queue.length){playIndex(qi+1);}else if(radioOn){radioNext();}else{playIndex(0);}}
 function prevTrack(){if(!queue.length)return;if(audio.currentTime>3){audio.currentTime=0;return;}playIndex((qi-1+queue.length)%queue.length);}
 
 audio.addEventListener('play',()=>setPlayIcons(true));
@@ -460,14 +737,16 @@ audio.addEventListener('timeupdate',()=>{
   if('mediaSession' in navigator&&navigator.mediaSession.setPositionState){try{navigator.mediaSession.setPositionState({duration:audio.duration,playbackRate:1,position:audio.currentTime});}catch(e){}}
 });
 audio.addEventListener('loadedmetadata',()=>{$('#tTot').textContent=fmtDur(audio.duration||current?.duration||0);});
-let invFallbackTried=false;
-audio.addEventListener('error',async()=>{
+audio.addEventListener('error',()=>{
   if(!audio.src||!current)return;
-  if(!invFallbackTried){invFallbackTried=true;toast('Stream failed — trying backup server…');
-    try{delete streamCache[vidOf(current)];const s=await invStream(vidOf(current));audio.src=s.url;await audio.play();setPlayIcons(true);return;}catch(e){}}
-  toast('Stream failed on all servers — try another song');
+  /* In the APK the WebView <audio> element only loads metadata while
+     ExoPlayer owns the sound — a metadata-load error there must NOT kill
+     native playback. (v1.1 had no such guard: a WebView load error could
+     fight the native player.) */
+  if(window.__fluteNativeActive&&audio.src===window.__fluteNativePlayingUrl){diag('web audio metadata error ignored — native is playing');return;}
+  const code=audio.error?('audio error code '+audio.error.code):'audio load error';
+  tryNextCandidate(code+' on '+(lastStreamAttempt||audio.src.slice(0,60)));
 });
-audio.addEventListener('play',()=>{invFallbackTried=false;});
 $('#seek').addEventListener('input',e=>{isSeeking=true;$('#tCur').textContent=fmtDur(audio.duration*(e.target.value/100)||0);});
 $('#seek').addEventListener('change',e=>{if(audio.duration){audio.currentTime=audio.duration*(e.target.value/100);}isSeeking=false;});
 
@@ -489,19 +768,20 @@ function setMediaSession(){
 
 /* ---------- rendering ---------- */
 function trackRow(t,list){
-  const id=vidOf(t);if(!id)return'';
+  const id=vidOf(t)||(t.lfm?('lfm:'+t.title+'|'+t.uploader):'');if(!id)return'';
   const dl=downloaded.has(id)?'flex':'none';
   return `<button class="track ${current&&vidOf(current)===id?'playing':''}" data-id="${esc(id)}">
     <span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"><span class="dl-badge" style="display:${dl}">↓</span></span>
-    <span class="tmeta"><b>${esc(t.title)}</b><span>${esc(t.uploader)}${fmtViews(t.views)?' · '+fmtViews(t.views):''}</span></span>
+    <span class="tmeta"><b>${esc(t.title)}</b><span>${esc(t.uploader)}${fmtViews(t.views)?' · '+fmtViews(t.views):''}${t.src?' · '+esc(t.src):''}</span></span>
     <span class="tdur">${fmtDur(t.duration)}</span>
     <span class="tact" data-act="menu" aria-label="Options">⋮</span></button>`;
 }
 function bindRows(container,list){
   container.querySelectorAll('.track').forEach(row=>{
     row.addEventListener('click',e=>{
-      const t=list.find(x=>vidOf(x)===row.dataset.id);if(!t)return;
+      const t=list.find(x=>vidOf(x)===row.dataset.id)||list.find(x=>x.lfm&&('lfm:'+x.title+'|'+x.uploader)===row.dataset.id);if(!t)return;
       if(e.target.closest('[data-act="menu"]')){openTrackMenu(t);return;}
+      if(t.lfm){playSimilarTrack(t);return;}
       playTrack(t,list);
     });
   });
@@ -519,6 +799,12 @@ async function loadTrending(){
   const box=$('#homeContent');
   /* Piped /trending is all livestreams right now (duration -1), so Home uses a
      music search instead — real songs with durations. Falls back to trending. */
+  try{
+    const it=await searchInnerTubeAny('top hindi songs 2026');
+    const items=it.tracks.filter(t=>t.videoId).slice(0,20);
+    if(!items.length)throw new Error('empty');
+    box.innerHTML='<h3>Popular right now <span style="color:#888;font-size:12px">· via InnerTube</span></h3>'+items.map(t=>trackRow(t,items)).join('');bindRows(box,items);return;
+  }catch(e){diag('InnerTube trending failed, trying Piped: '+(e.message||e));}
   try{
     const{data}=await piped('/search?q='+encodeURIComponent('top hindi songs 2026')+'&filter=music_songs');
     const items=(data.items||[]).map(normItem).filter(t=>t.videoId&&t.duration>0).slice(0,20);
@@ -548,6 +834,13 @@ async function doSearch(q){
   history=[q,...history.filter(x=>x!==q)].slice(0,10);store.set('history',history);renderHistory();
   const box=$('#searchResults');box.innerHTML='<div class="center">Searching…</div>';
   let via='';
+  /* v2: InnerTube first (native in the APK, web attempt in a browser),
+     then Piped, then Invidious — as before. */
+  try{
+    const it=await searchInnerTubeAny(q);
+    const items=it.tracks;via=' · via InnerTube/'+(it.clientUsed||'');
+    box.innerHTML='<h3 style="margin-top:6px">Results for “'+esc(q)+'”<span style="color:#888;font-size:12px">'+via+'</span></h3>'+items.map(t=>trackRow(t,items)).join('');bindRows(box,items);return;
+  }catch(e){diag('InnerTube search failed, trying Piped: '+(e.message||e));}
   try{
     let{data}=await piped('/search?q='+encodeURIComponent(q)+'&filter=music_songs');
     let items=(data.items||[]).map(normItem).filter(t=>t.videoId);
@@ -585,6 +878,121 @@ function renderQueue(){
   el.innerHTML=queue.map((t,i)=>`<button class="track ${i===qi?'playing':''}" data-id="${esc(vidOf(t))}"><span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"></span><span class="tmeta"><b>${esc(t.title)}</b><span>${esc(t.uploader)}</span></span><span class="tdur">${fmtDur(t.duration)}</span></button>`).join('');
   el.querySelectorAll('.track').forEach(r=>r.addEventListener('click',()=>{const i=queue.findIndex(x=>vidOf(x)===r.dataset.id);if(i>=0)playIndex(i);}));
 }
+
+/* ---------- similar songs / radio (v1.2) ----------
+   Sources, in order: (1) Last.fm track.getsimilar — ONLY if the user saved
+   an API key in Settings (stored on this phone only, never synced; no key
+   is bundled and none is invented). Last.fm returns names, not videoIds,
+   so its rows are resolved to a playable video lazily on tap.
+   (2) No-key sources, always tried in parallel: Piped relatedStreams
+   (from the /streams response) + Invidious recommendedVideos. Each row is
+   tagged with its source so the user can see where it came from. */
+let similarList=[],similarFor=null,similarCache={};
+let radioOn=store.get('radio',true);
+function lastfmKey(){return (safeLS.get('flute.lastfm')||'').trim();}
+async function fetchSimilar(t){
+  const id=vidOf(t);if(!id)return[];
+  if(similarCache[id])return similarCache[id];
+  const out=[];const seen=new Set([id]);
+  const push=(arr)=>{arr.forEach(x=>{if(x.lfm){out.push(x);return;}const v=vidOf(x);if(v&&!seen.has(v)){seen.add(v);out.push(x);}});};
+  /* v2: InnerTube /next first (native in the APK, web attempt in a browser). */
+  try{const it=await similarInnerTubeAny(id);push(it.map(x=>({...x,src:'InnerTube'})));diag('InnerTube similar: '+it.length+' for “'+t.title+'”');}
+  catch(e){diag('InnerTube similar failed ('+(e.message||e)+') — using Last.fm / Piped / Invidious instead');}
+  const key=lastfmKey();
+  if(key){
+    try{
+      const d=await fetchJSON('https://ws.audioscrobbler.com/2.0/?method=track.getsimilar&artist='+encodeURIComponent(t.uploader)+'&track='+encodeURIComponent(t.title)+'&api_key='+encodeURIComponent(key)+'&format=json&limit=12',12000);
+      const tracks=(d.similartracks&&d.similartracks.track)||[];
+      tracks.forEach(x=>{const a=x.artist&&(x.artist.name||x.artist);const n=x.name;if(a&&n)push([{videoId:'',title:n,uploader:a,views:null,duration:0,thumbnail:'',src:'Last.fm',lfm:true}]);});
+      diag('Last.fm similar: '+tracks.length+' for “'+t.title+'”');
+    }catch(e){diag('Last.fm similar failed ('+(e.message||e)+') — using Piped/Invidious instead');}
+  }
+  try{
+    const cached=streamCache[id];
+    let rel=cached&&cached.related?cached.related:[];
+    let rec=cached&&cached.recommended?cached.recommended:[];
+    if(!rel.length&&!rec.length){await resolveStreamCandidates(id);rel=(streamCache[id]&&streamCache[id].related)||[];rec=(streamCache[id]&&streamCache[id].recommended)||[];}
+    push(rel.map(x=>({...x,src:'Piped'})));
+    push(rec.map(x=>({...x,src:'Invidious'})));
+  }catch(e){diag('similar (Piped/Invidious) failed: '+(e.message||e));}
+  const list=out.slice(0,20);
+  similarCache[id]=list;
+  return list;
+}
+function renderSimilarListOnly(){
+  const box=$('#similarList');if(!box)return;
+  if(!similarList.length){box.innerHTML='<div class="empty">No similar songs found for this one.</div>';return;}
+  box.innerHTML=similarList.map(x=>trackRow(x,similarList)).join('');bindRows(box,similarList);
+}
+async function renderSimilar(){
+  const box=$('#similarList');const titleEl=$('#similarTitle');
+  if(!current){if(box)box.innerHTML='';if(titleEl)titleEl.style.display='none';return;}
+  const t=current;similarFor=vidOf(t);
+  if(titleEl){titleEl.style.display='block';titleEl.textContent='Similar to “'+t.title+'”';}
+  if(box)box.innerHTML='<div class="center" style="padding:14px">Finding similar songs…</div>';
+  const list=await fetchSimilar(t);
+  if(!current||vidOf(current)!==similarFor)return; // user moved on already
+  similarList=list;
+  renderSimilarListOnly();
+}
+/* A Last.fm row has no videoId yet — find its video on Piped (then Invidious)
+   and play it, replacing the placeholder row with the real video. */
+async function playSimilarTrack(t){
+  toast('Finding “'+t.title+'”…');
+  const q=t.uploader+' - '+t.title;
+  try{
+    const it=await searchInnerTubeAny(q);
+    if(!it.tracks.length)throw new Error('no match on InnerTube');
+    const found={...it.tracks[0],src:'Last.fm'};
+    const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;
+    renderSimilarListOnly();
+    playTrack(found,similarList.filter(x=>x.videoId));return;
+  }catch(e){diag('InnerTube similar-track search failed: '+(e.message||e));}
+  try{
+    const r=await piped('/search?q='+encodeURIComponent(q)+'&filter=music_songs');
+    const items=(r.data.items||[]).map(normItem).filter(x=>x.videoId);
+    if(!items.length)throw new Error('no match on Piped');
+    const found={...items[0],src:'Last.fm'};
+    const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;
+    renderSimilarListOnly();
+    playTrack(found,similarList.filter(x=>x.videoId));
+  }catch(e){
+    try{
+      const r=await invSearch(q);const items=r.data.items;
+      if(!items.length)throw new Error('no match');
+      const found={...items[0],src:'Last.fm'};
+      playTrack(found,[found]);
+    }catch(e2){toast('Couldn’t find “'+t.title+'” to play');}
+  }
+}
+async function playSimilarNow(){
+  if(!current)return;
+  toast('Finding similar songs…');
+  const list=await fetchSimilar(current);
+  const playable=list.filter(x=>x.videoId);
+  if(!playable.length){toast('No similar songs found');return;}
+  const add=playable.slice(0,10);
+  queue.push(...add);renderQueue();
+  playIndex(queue.length-add.length);
+}
+/* Radio: when the queue runs out (or a song won't play and there's no next
+   song), keep playing with similar songs. Returns true if it started one. */
+let radioBusy=false;
+async function radioNext(fromFailure){
+  if(!radioOn||!current||radioBusy)return false;
+  radioBusy=true;
+  try{
+    const list=await fetchSimilar(current);
+    const playable=list.filter(x=>x.videoId);
+    if(!playable.length)return false;
+    const add=playable.slice(0,10);
+    queue.push(...add);renderQueue();renderSimilarListOnly();
+    if(!fromFailure)toast('Radio: playing similar songs ♪');
+    playIndex(queue.length-add.length);
+    return true;
+  }catch(e){diag('radio failed: '+(e.message||e));return false;}
+  finally{radioBusy=false;}
+}
 function updateLikeBtn(){const b=$('#pLike');if(!current)return;const on=liked.has(vidOf(current));b.classList.toggle('on',on);b.textContent=on?'♥ Liked':'♡ Like';}
 function updateDlBtn(){const b=$('#pDl');if(!current)return;const on=downloaded.has(vidOf(current));b.classList.toggle('on',on);b.textContent=on?'↓ Saved':'⬇ Download';}
 
@@ -621,14 +1029,19 @@ function openDiagnostics(){
   <div class="diag-log">Opened as: ${esc(location.protocol)}${location.protocol==='file:'?' — ⚠️ downloaded files often block network/storage on Android. Open the link in Chrome instead.' : ''}
 Online: ${navigator.onLine} · Storage: ${storageOK?'OK':'BLOCKED — app will forget settings, but search should still work'}
 Working server: ${esc(workingName||'none yet')}
+Last song served by: ${esc(window.__fluteBackendUsed||'not played yet / Piped-Invidious fallback')}
+Native InnerTube (APK): ${typeof window.__fluteHasNativeInnerTube==='function'?(window.__fluteHasNativeInnerTube()?'available':'not in this APK build'):(window.FluteNative?'unknown — old bridge':'not present (browser/PWA)')}
+InnerTube web attempt: ${lastInnerTube.tried?(lastInnerTube.ok?'OK · '+lastInnerTube.client+' · '+lastInnerTube.detail:'FAILED · '+lastInnerTube.detail):'not tried yet'}
 ---
 ${esc(log)}</div>
   <div class="row"><button class="pill-btn primary" id="diagTest">Run connection test</button><button class="pill-btn" id="diagClose">Close</button></div>
-  <p class="hint">Connection test tries Piped (private.coffee + ducks.party) and Invidious in parallel and logs ms / HTTP error for each.</p>`);
+  <p class="hint">Connection test tries InnerTube (web attempt — expect a CORS block in browsers; the APK uses native InnerTube instead), Piped (private.coffee + ducks.party) and Invidious in parallel and logs ms / HTTP error for each.</p>`);
   $('#diagClose').onclick=closeSheet;
   $('#diagTest').onclick=async()=>{
     diag('--- manual connection test ---');
     const jobs=[
+      innerTubeSearchWeb('test').then(o=>diag('InnerTube web search OK · '+o.clientUsed)).catch(e=>diag('InnerTube web search FAIL (expected in browsers — CORS): '+e.message)),
+      innerTubePlayerWeb('dQw4w9WgXcQ').then(o=>diag('InnerTube web player OK · '+o.clientUsed+' itag '+o.itag)).catch(e=>diag('InnerTube web player FAIL: '+e.message)),
       fetchJSON('https://api.piped.private.coffee/search?q=test&filter=music_songs',15000).then(()=>diag('Piped private.coffee OK')).catch(e=>diag('Piped private.coffee FAIL: '+e.message)),
       fetchJSON('https://pipedapi.ducks.party/search?q=test&filter=music_songs',15000).then(()=>diag('Piped ducks.party OK')).catch(e=>diag('Piped ducks.party FAIL: '+e.message)),
       fetchJSON(INV.api+'/api/v1/search?q=test&type=video',15000).then(()=>diag('Invidious OK')).catch(e=>diag('Invidious FAIL: '+e.message)),
@@ -638,15 +1051,22 @@ ${esc(log)}</div>
 }
 function openSettings(){
   openSheet(`<h2>Settings</h2>
-  <p class="hint">Flute plays YouTube music through Piped — a privacy front-end, no Google account or API key. If one server is down, Flute tries the next one automatically.</p>
+  <p class="hint">Flute v2 plays YouTube music direct from YouTube Music (InnerTube) in the app — no middleman server, no Google account or API key. If InnerTube can't play a song, Flute falls back to Piped, then Invidious, automatically.</p>
   <h3>Server (Piped instance)</h3>
   <div id="instList">${INSTANCES.map(i=>`<div class="inst-row"><span class="dot ${i.api===workingApi?'ok':''}"></span><b>${esc(i.name)}</b><span class="st">${i.api===preferredApi?'preferred':''} ${i.api===workingApi?'· in use':''}</span><button class="pill-btn" data-use="${i.api}" style="min-height:40px;padding:8px 14px">Use</button></div>`).join('')}</div>
   <div class="row"><button class="pill-btn" id="testInst">Test all servers</button><button class="pill-btn" id="diagBtn">Diagnostics</button><button class="pill-btn" id="closeSheet">Close</button></div>
   <h3>Backup server (Invidious)</h3>
   <div class="inst-row"><span class="dot"></span><b>${esc(INV.name)} — yt.chocolatemoo53.com</b><span class="st" id="invTestSt">backup for search &amp; play</span></div>
   <p class="hint">If Piped returns “500” for a song, Flute automatically tries Invidious. Other Piped instances were tested on 2026-12-02 and are all down (404/410/502/timeout), so they are not listed.</p>
+  <h3>Last.fm — better similar songs (optional)</h3>
+  <p class="hint">Flute finds similar songs from Piped + Invidious without any key. If you add a free Last.fm API key, similar songs come from Last.fm first (usually better matches). Get one at last.fm/api → “Get an API account”. The key is stored only on this phone, never uploaded or synced.</p>
+  <div style="display:flex;gap:8px;margin-top:10px">
+    <input class="txt" id="lfmKey" placeholder="Last.fm API key…" value="${esc(lastfmKey())}" maxlength="64" autocomplete="off">
+    <button class="pill-btn primary" id="lfmSave" style="flex:none">Save</button>
+  </div>
+  <p class="hint" id="lfmState">${lastfmKey()?'✓ Key saved — Last.fm is the first similar source.':'No key saved — similar songs use Piped + Invidious.'}</p>
   <h3>About</h3>
-  <p class="hint">Flute v1.1 · Black &amp; white · PWA · Songs are streamed from YouTube via Piped, with Invidious as backup. Downloads are stored only on this device (IndexedDB). Background play works when installed as an app in Chrome/Brave — lock-screen controls come from the Media Session API.</p>`);
+  <p class="hint">Flute v2.0 · Black &amp; white · PWA · In the app, songs stream direct from YouTube Music (InnerTube → ExoPlayer); in a browser the same InnerTube call is blocked by CORS, so the browser uses Piped with Invidious as backup. If one stream URL fails, Flute tries every other shape and server, then the next song. Last song's backend is shown in Diagnostics (tap the header label). Downloads are stored only on this device (IndexedDB). Background play works when installed as an app in Chrome/Brave — lock-screen controls come from the Media Session API.</p>`);
   $('#closeSheet').onclick=closeSheet;
   const dg=$('#diagBtn');if(dg)dg.onclick=()=>{closeSheet();openDiagnostics();};
   $('#sheetBox').querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>{preferredApi=b.dataset.use;safeLS.set('flute.instance',preferredApi);toast('Server set — will be tried first');closeSheet();loadTrending();});
@@ -662,6 +1082,13 @@ function openSettings(){
     const invSt=$('#invTestSt');if(invSt){invSt.textContent='testing…';const t0=Date.now();
       try{await fetchJSON(INV.api+'/api/v1/search?q=test&type=video',15000);invSt.textContent='✓ working '+(Date.now()-t0)+'ms';}
       catch(e){invSt.textContent='✗ '+(e.message||'down');}}
+  };
+  const lfmSave=$('#lfmSave');if(lfmSave)lfmSave.onclick=()=>{
+    const v=($('#lfmKey').value||'').trim();
+    if(v)safeLS.set('flute.lastfm',v);else safeLS.del('flute.lastfm');
+    similarCache={}; // similar lists were built without/with the old key
+    const st=$('#lfmState');if(st)st.textContent=v?'✓ Key saved — Last.fm is the first similar source.':'Key removed — similar songs use Piped + Invidious.';
+    toast(v?'Last.fm key saved':'Last.fm key removed');
   };
 }
 function openTrackMenu(t){
@@ -732,6 +1159,11 @@ $('#pLike').addEventListener('click',()=>{
   saveAll();updateLikeBtn();renderPlaylists();
 });
 $('#pDl').addEventListener('click',()=>{if(!current)return;if(downloaded.has(vidOf(current)))deleteDownload(vidOf(current));else downloadTrack(current);});
+$('#playSimilarBtn').addEventListener('click',playSimilarNow);
+const radioBtn=$('#radioBtn');
+function syncRadioBtn(){if(radioBtn)radioBtn.textContent=radioOn?'Radio: On':'Radio: Off';}
+syncRadioBtn();
+radioBtn.addEventListener('click',()=>{radioOn=!radioOn;store.set('radio',radioOn);syncRadioBtn();toast(radioOn?'Radio on — similar songs will keep playing':'Radio off');});
 $('#pAdd').addEventListener('click',()=>{if(current)openAddToPlaylist(current);});
 $('#createPl').addEventListener('click',()=>{
   const name=$('#newPlName').value.trim();if(!name){toast('Type a playlist name first');return;}

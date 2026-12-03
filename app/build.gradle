@@ -34,5 +34,6 @@ dependencies {
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     implementation 'androidx.media3:media3-session:1.4.1'
     implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
+    // Added live 2026-12-03 (commit e49c128) — FlutePlaybackService / KeepAliveService use androidx.annotation.Nullable, build failed without this
     implementation 'androidx.annotation:annotation:1.8.2'
 }

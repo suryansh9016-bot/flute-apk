@@ -5,6 +5,7 @@ import android.content.ComponentName;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -92,6 +93,11 @@ public class MainActivity extends Activity {
         settings.setSupportZoom(false);
         // Let the site play audio without needing a first tap.
         settings.setMediaPlaybackRequiresUserGesture(false);
+        // v1.2: streams are https, but be explicit — never block mixed
+        // content from a stream host. A WebChromeClient keeps media
+        // playback from being silently dropped by the WebView.
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        webView.setWebChromeClient(new WebChromeClient());
 
         // The bridge the web app talks to: window.FluteNative.play(...) etc.
         // Only exists inside this APK — in a browser the same site just
@@ -233,7 +239,13 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
-            callJs("window.__fluteNativeError && window.__fluteNativeError('stream')");
+            // v1.2: pass the real error through instead of the literal
+            // 'stream' — the web player logs it and walks the candidates.
+            String msg = error.getMessage() != null ? error.getMessage() : "playback error";
+            String detail = (msg + " (code " + error.errorCode + ")")
+                    .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+            callJs("window.__fluteNativeError && window.__fluteNativeError('"
+                    + detail + "')");
         }
     };
 

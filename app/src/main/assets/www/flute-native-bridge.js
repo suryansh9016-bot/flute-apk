@@ -17,6 +17,19 @@
  * before </body>:
  *   <script src="flute-native-bridge.js"></script>
  * and ship this file next to index.html. See PATCH-NOTES.md.
+ *
+ * v2 (2026-12-03): InnerTube. The bridge now exposes Promise wrappers
+ * around the native InnerTube client (FluteBridge.innerTube*):
+ *   window.__fluteNativeInnerTubeSearch(query)  -> {tracks, clientUsed}
+ *   window.__fluteNativeInnerTubePlay(track)    -> served {backend, itag, ...}
+ *   window.__fluteNativeInnerTubeStreamUrl(id)  -> {url, itag, clientUsed}
+ *   window.__fluteNativeInnerTubeSimilar(id)    -> {tracks, clientUsed}
+ * Each call has a 15s timeout and rejects on failure, so the web player
+ * can fall back to its Piped/Invidious candidate list. The native side
+ * reports which backend served each song; the web side stores it in
+ * window.__fluteBackendUsed and shows it in Diagnostics. If the APK is
+ * old (no innerTube* methods on FluteNative) every wrapper rejects
+ * immediately and the v1.2 path runs unchanged.
  */
 (function () {
   'use strict';
@@ -28,6 +41,125 @@
     var nativeActive = false;      // true while ExoPlayer owns the sound
     var nativeActiveUrl = '';      // stream URL last handed to native
     var lastNativePos = 0;         // last position reported by native (ms)
+    window.__fluteBackendUsed = window.__fluteBackendUsed || '';
+
+    /* ---------- v2: native InnerTube (Promise wrappers) -------------- */
+    var itPending = {};            // requestId -> {resolve, reject, timer, kind}
+    var itSeq = 0;
+    function itHas(method) {
+      try { return !!(window.FluteNative && typeof window.FluteNative[method] === 'function'); } catch (e) { return false; }
+    }
+    function itCall(method, args, kind) {
+      return new Promise(function (resolve, reject) {
+        if (!itHas(method)) { reject(new Error('native InnerTube not available (old APK)')); return; }
+        var id = 'it' + (++itSeq) + '_' + Date.now();
+        var timer = setTimeout(function () {
+          if (itPending[id]) { delete itPending[id]; reject(new Error('InnerTube timeout 15s (' + kind + ')')); }
+        }, 15000);
+        itPending[id] = { resolve: resolve, reject: reject, timer: timer, kind: kind };
+        try {
+          /* Explicit calls, not .apply(): JavascriptInterface methods
+             are not guaranteed to support Function.prototype.apply in
+             every WebView. */
+          if (method === 'innerTubeSearch') window.FluteNative.innerTubeSearch(args[0], id);
+          else if (method === 'innerTubeStreamUrl') window.FluteNative.innerTubeStreamUrl(args[0], id);
+          else if (method === 'innerTubeSimilar') window.FluteNative.innerTubeSimilar(args[0], id);
+          else throw new Error('unknown native method ' + method);
+        }
+        catch (e) { clearTimeout(timer); delete itPending[id]; reject(e); }
+      });
+    }
+    function itSettle(id, err, value) {
+      var p = itPending[id]; if (!p) return;
+      clearTimeout(p.timer); delete itPending[id];
+      if (err) p.reject(new Error(err)); else p.resolve(value);
+    }
+    function itParse(jsonStr) {
+      try { return JSON.parse(jsonStr); } catch (e) { return null; }
+    }
+    window.__fluteNativeInnerTubeSearch = function (query) {
+      return itCall('innerTubeSearch', [String(query || '')], 'search').then(function (o) {
+        if (o && o.error) throw new Error(o.error);
+        return o;
+      });
+    };
+    window.__fluteNativeInnerTubeStreamUrl = function (videoId) {
+      return itCall('innerTubeStreamUrl', [String(videoId || '')], 'stream').then(function (o) {
+        if (!o || !o.url) throw new Error((o && o.error) || 'InnerTube: no stream URL');
+        return o;
+      });
+    };
+    window.__fluteNativeInnerTubeSimilar = function (videoId) {
+      return itCall('innerTubeSimilar', [String(videoId || '')], 'similar').then(function (o) {
+        if (o && o.error) throw new Error(o.error);
+        return o;
+      });
+    };
+    /* Play via native InnerTube: resolves the stream natively, hands it
+       straight to ExoPlayer, and reports the backend. Rejects on any
+       failure so the web player can fall back to Piped/Invidious. */
+    window.__fluteNativeInnerTubePlay = function (track) {
+      if (!track || !track.videoId) return Promise.reject(new Error('no videoId'));
+      return new Promise(function (resolve, reject) {
+        if (!itHas('innerTubePlay')) { reject(new Error('native InnerTube not available (old APK)')); return; }
+        var id = 'it' + (++itSeq) + '_' + Date.now();
+        var timer = setTimeout(function () {
+          if (itPending[id]) { delete itPending[id]; reject(new Error('InnerTube timeout 15s (play)')); }
+        }, 15000);
+        itPending[id] = { resolve: resolve, reject: reject, timer: timer, kind: 'play' };
+        try {
+          window.FluteNative.innerTubePlay(track.videoId, track.title || '', track.uploader || '',
+            track.thumbnail || '', Math.round((track.duration || 0) * 1000), id);
+        } catch (e) { clearTimeout(timer); delete itPending[id]; reject(e); }
+      });
+    };
+    window.__fluteNativeInnerTubeSetNext = function (track) {
+      try {
+        if (itHas('innerTubeSetNext') && track && track.videoId) {
+          window.FluteNative.innerTubeSetNext(track.videoId, track.title || '', track.uploader || '',
+            track.thumbnail || '', Math.round((track.duration || 0) * 1000));
+          return true;
+        }
+      } catch (e) { /* fall through to Piped prefetch */ }
+      return false;
+    };
+    /* Callbacks FROM native (called via evaluateJavascript). */
+    window.__fluteInnerTubeSearchResult = function (jsonStr) {
+      var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
+    };
+    window.__fluteInnerTubeStreamResult = function (jsonStr) {
+      var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
+    };
+    window.__fluteInnerTubeSimilarResult = function (jsonStr) {
+      var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
+    };
+    window.__fluteInnerTubeServed = function (jsonStr) {
+      var o = itParse(jsonStr);
+      if (o) {
+        window.__fluteBackendUsed = 'InnerTube/' + (o.clientUsed || o.backend || '?')
+          + ' · itag ' + (o.itag || '?') + (o.bitrate ? ' · ' + Math.round(o.bitrate / 1000) + 'kbps' : '');
+        nativeActive = true; nativeState = 'playing';
+        setNativeFlags(true, '');
+        try { if (typeof setPlayIcons === 'function') setPlayIcons(true); } catch (e) {}
+        itSettle(o.requestId, null, o);
+      }
+    };
+    window.__fluteInnerTubeFailed = function (requestId, reason) {
+      window.__fluteBackendUsed = '';
+      itSettle(requestId, reason || 'InnerTube failed');
+    };
+    window.__fluteHasNativeInnerTube = function () { return itHas('innerTubePlay'); };
+
+    /* v1.2: expose native state to the web player so it can tell a real
+       native failure apart from a harmless WebView metadata-load error.
+       The web audio-error handler ignores errors while native is playing
+       this exact URL. __fluteForceWebAudio is a one-shot flag the web
+       player sets when it wants a candidate played by the plain WebView
+       <audio> instead of ExoPlayer (after native failed on every shape). */
+    function setNativeFlags(active, url) {
+      window.__fluteNativeActive = active;
+      window.__fluteNativePlayingUrl = active ? url : '';
+    }
 
     function track() { return (typeof current !== 'undefined') ? current : null; }
 
@@ -38,6 +170,9 @@
         var n = queue[(qi + 1) % queue.length];
         if (!n || (track() && vidOf(n) === vidOf(track()))) return;
         var id = vidOf(n);
+        // v2: prefetch the next track via native InnerTube first; if that
+        // fails, fall back to the v1.2 Piped/Invidious resolver.
+        if (window.__fluteNativeInnerTubeSetNext && window.__fluteNativeInnerTubeSetNext(n)) return;
         resolveStream(id).then(function (s) {
           if (!nativeActive || !window.FluteNative) return;
           window.FluteNative.setNext(s.url, n.title, n.uploader, thumbOf(n),
@@ -53,6 +188,20 @@
     audio.play = function () {
       var url = audio.src || audio.currentSrc || '';
       var t = track();
+      /* v1.2 one-shot WebView fallback: the web player sets this when it
+         wants this candidate played by the plain <audio> element (native
+         already failed on every shape). Clear it and go straight to origPlay. */
+      if (window.__fluteForceWebAudio) {
+        window.__fluteForceWebAudio = false;
+        if (nativeActive) {
+          try { window.FluteNative.stop(); } catch (e) {}
+          nativeActive = false;
+          nativeState = 'idle';
+          nativeActiveUrl = '';
+          setNativeFlags(false, '');
+        }
+        return origPlay();
+      }
       if (window.FluteNative && url && url.indexOf('blob:') !== 0) {
         if (nativeState === 'playing' && url === nativeActiveUrl) {
           return Promise.resolve(); // already playing this one natively
@@ -61,11 +210,13 @@
           window.FluteNative.resume();
           nativeState = 'playing';
           setPlayIcons(true);
+          setNativeFlags(true, url);
           return Promise.resolve();
         }
         nativeActive = true;
         nativeActiveUrl = url;
         nativeState = 'playing';
+        setNativeFlags(true, url);
         window.FluteNative.play(url, t ? t.title : '', t ? t.uploader : '',
           t ? thumbOf(t) : '', Math.round(((t && t.duration) || 0) * 1000),
           t ? vidOf(t) : '');
@@ -82,11 +233,13 @@
           nativeActive = false;
           nativeState = 'idle';
           nativeActiveUrl = '';
+          setNativeFlags(false, '');
         }
         window.FluteNative.keepAliveStart(t ? t.title : 'Flute', t ? t.uploader : '');
       }
       nativeActive = false;
       nativeState = 'idle';
+      setNativeFlags(false, '');
       return origPlay();
     };
 
@@ -158,6 +311,7 @@
 
     window.__fluteNativePlaying = function (playing) {
       nativeState = playing ? 'playing' : 'paused';
+      setNativeFlags(!!playing, playing ? nativeActiveUrl : '');
       setPlayIcons(!!playing);
     };
 
@@ -180,23 +334,36 @@
           nativeState = 'playing';
           playIndex(idx, false);
           setPlayIcons(true);
+          setNativeFlags(true, audio.src || '');
           prefetchNext();
         }
       } catch (e) { /* ignore */ }
     };
 
-    // Native playlist ran out (no next track was queued).
+    // Native playlist ran out (no next track was queued) — radio keeps
+    // playing with similar songs if it is on.
     window.__fluteNativeEnded = function () {
       nativeActive = false;
       nativeState = 'idle';
+      setNativeFlags(false, '');
       setPlayIcons(false);
+      if (typeof window.__fluteRadioNext === 'function') window.__fluteRadioNext();
     };
 
-    window.__fluteNativeError = function () {
+    /* v1.2: a native error used to be a dead end ("Stream failed — try
+       another song"). Now it hands the real error detail to the web player,
+       which walks the candidate list (next shape/backend, then the plain
+       WebView player) and auto-plays the next song if nothing works. */
+    window.__fluteNativeError = function (detail) {
       nativeActive = false;
       nativeState = 'idle';
+      setNativeFlags(false, '');
       setPlayIcons(false);
-      if (typeof toast === 'function') toast('Stream failed — try another song');
+      if (typeof window.__fluteTryNextCandidate === 'function') {
+        window.__fluteTryNextCandidate('native: ' + (detail || 'ExoPlayer error'));
+      } else if (typeof toast === 'function') {
+        toast('Stream failed — try another song');
+      }
     };
 
     // Notification buttons while a downloaded song plays in the WebView.

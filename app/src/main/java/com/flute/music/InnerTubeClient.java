@@ -1,0 +1,640 @@
+package com.flute.music;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Flute v2 — direct InnerTube client (RiMusic / Kreate style).
+ *
+ * RiMusic does NOT go through Piped or Invidious. It talks straight to
+ * YouTube Music's own private API (InnerTube):
+ *   POST https://music.youtube.com/youtubei/v1/{search,player,next}
+ * with a JSON body { context: { client: {...} }, ... } and the
+ * X-YouTube-Client-Name / X-YouTube-Client-Version headers, and it reads
+ * the audio stream URL straight out of the /player response's
+ * streamingData.adaptiveFormats, then hands that URL to ExoPlayer.
+ *
+ * NO API KEY IS BUNDLED HERE. The ?key= param is optional: yt-dlp and
+ * NewPipe currently send no key at all — the request is authenticated by
+ * the context.client block + the X-YouTube-Client-* headers (see the
+ * MeeTube InnerTube reference, cross-verified against yt-dlp 2026-06).
+ * INNER_TUBE_API_KEY is therefore "" and is only appended if someone
+ * later sets it to the public WEB_REMIX key published in yt-dlp's
+ * source. Never invent a key, never paste a redacted one.
+ *
+ * Clients, tried in this order for /player (first success wins):
+ *   1. ANDROID_MUSIC — historically still returns direct audio URLs
+ *      (googlevideo.com, no SABR). This is the main path.
+ *   2. ANDROID — same family, also usually direct URLs.
+ *   3. WEB_REMIX — the YouTube Music web client (clientVersion
+ *      1.20250407.01.00, X-YouTube-Client-Name 67, as used by
+ *      RiMusic/Kreate). Modern WEB clients may return SABR-only
+ *      formats (adaptiveFormats with no direct url) — see
+ *      StreamResult.sabrOnly. If that happens we fall through to the
+ *      next client, and finally to the Piped/Invidious fallback in the
+ *      web player, which logs which backend served each song.
+ *
+ * poToken: Kreate's PlayerBody includes a hardcoded
+ * serviceIntegrityDimensions.poToken. We do NOT bundle one (it is a
+ * proof-of-origin token from their repo, not ours to copy). poToken is
+ * an empty, settable field: if a track comes back LOGIN_REQUIRED /
+ * UNPLAYABLE, the caller logs it and falls back. If YouTube starts
+ * requiring a poToken for ordinary music tracks, the fix is a
+ * poToken-refresh flow (fetch a fresh token from YouTube's botguard),
+ * not a hardcoded token.
+ *
+ * All network work runs on a single background thread; results are
+ * delivered on the main thread via the Callback. Uses only
+ * HttpURLConnection + org.json (both built into Android) — no new
+ * Gradle dependency.
+ *
+ * LIVE-TEST STATUS (2026-12-03, this VM): NOT verified live. A curl
+ * to music.youtube.com from this VM returned HTTP 000 (connection
+ * never established; the approval for that network call timed out),
+ * so no InnerTube response has been observed from here yet. The
+ * parsing below is written against the documented InnerTube shapes
+ * (yt-dlp / Kreate / MeeTube reference) and is unit-tested against
+ * canned fixtures in tools/InnerTubeParserTest — but the first real
+ * proof must be a phone test: search + play 8 songs in the new APK
+ * and read Diagnostics ("InnerTube / ANDROID_MUSIC · itag 251" etc).
+ */
+public class InnerTubeClient {
+
+    private static final String TAG = "FluteInnerTube";
+
+    /** Empty on purpose — see the class comment. Do not invent a key. */
+    private static final String INNER_TUBE_API_KEY = "";
+
+    private static final String[] HOSTS = {
+            "https://music.youtube.com/youtubei/v1/",
+            "https://www.youtube.com/youtubei/v1/",
+            "https://youtubei.googleapis.com/youtubei/v1/"
+    };
+
+    private static final int CONNECT_TIMEOUT_MS = 12000;
+    private static final int READ_TIMEOUT_MS = 15000;
+
+    /** Song filter params for /search (music_songs). From RiMusic/Kreate. */
+    private static final String SEARCH_SONG_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
+
+    /** Optional proof-of-origin token. Empty unless set at runtime. */
+    private String poToken = "";
+    /** Optional visitorData (from a music.youtube.com page fetch). */
+    private String visitorData = "";
+
+    public void setPoToken(String token) { poToken = token == null ? "" : token; }
+    public void setVisitorData(String v) { visitorData = v == null ? "" : v; }
+
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    // ------------------------------------------------------------------
+    // Data
+    // ------------------------------------------------------------------
+
+    public static class Track {
+        public String videoId = "";
+        public String title = "";
+        public String artist = "";
+        public long durationSec = 0;
+        public String thumbnail = "";
+        public String source = "InnerTube"; // filled by caller if needed
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("videoId", videoId);
+                o.put("title", title);
+                o.put("artist", artist);
+                o.put("uploader", artist);
+                o.put("duration", durationSec);
+                o.put("thumbnail", thumbnail);
+                o.put("src", source);
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+
+    public static class StreamResult {
+        public String url = "";
+        public int itag = 0;
+        public String mimeType = "";
+        public long bitrate = 0;
+        public String clientUsed = "";
+        /** e.g. "OK", "LOGIN_REQUIRED", "UNPLAYABLE", "ERROR" */
+        public String playabilityStatus = "";
+        public String playabilityReason = "";
+        /** True when adaptiveFormats existed but none had a direct url. */
+        public boolean sabrOnly = false;
+        /** True when formats only had signatureCipher (needs deciphering). */
+        public boolean cipherOnly = false;
+        public String error = "";
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("url", url);
+                o.put("itag", itag);
+                o.put("mimeType", mimeType);
+                o.put("bitrate", bitrate);
+                o.put("clientUsed", clientUsed);
+                o.put("playabilityStatus", playabilityStatus);
+                o.put("playabilityReason", playabilityReason);
+                o.put("sabrOnly", sabrOnly);
+                o.put("cipherOnly", cipherOnly);
+                o.put("error", error);
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+
+    public interface SearchCallback {
+        void onResult(List<Track> tracks, String clientUsed, String error);
+    }
+
+    public interface StreamCallback {
+        void onResult(StreamResult result);
+    }
+
+    public interface SimilarCallback {
+        void onResult(List<Track> tracks, String clientUsed, String error);
+    }
+
+    // ------------------------------------------------------------------
+    // Clients
+    // ------------------------------------------------------------------
+
+    private static class ClientDef {
+        final String name;          // InnerTube clientName
+        final String version;       // clientVersion
+        final String clientNameHeader; // X-YouTube-Client-Name
+        final String userAgent;
+        final String referer;
+
+        ClientDef(String n, String v, String h, String ua) {
+            name = n; version = v; clientNameHeader = h; userAgent = ua;
+            referer = "https://music.youtube.com/";
+        }
+    }
+
+    // ANDROID_MUSIC first: the client that historically still returns
+    // direct audio URLs. WEB_REMIX last: most likely SABR-only.
+    private static final ClientDef ANDROID_MUSIC = new ClientDef(
+            "ANDROID_MUSIC", "6.42.55", "71",
+            "com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip");
+    private static final ClientDef ANDROID = new ClientDef(
+            "ANDROID", "19.29.1", "3",
+            "com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip");
+    private static final ClientDef WEB_REMIX = new ClientDef(
+            "WEB_REMIX", "1.20250407.01.00", "67",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+
+    private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
+    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_MUSIC, ANDROID, WEB_REMIX};
+    private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
+
+    // ------------------------------------------------------------------
+    // Public API (async, main-thread callbacks)
+    // ------------------------------------------------------------------
+
+    public void search(final String query, final SearchCallback cb) {
+        executor.execute(() -> {
+            List<Track> out = null;
+            String used = "", lastErr = "";
+            for (ClientDef c : SEARCH_CLIENTS) {
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("query", query);
+                    body.put("params", SEARCH_SONG_PARAMS);
+                    JSONObject res = post("search", body, c);
+                    out = parseSearch(res);
+                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    lastErr = c.name + ": 0 results";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "search " + c.name + " failed", e);
+                }
+            }
+            final List<Track> fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(
+                    fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+        });
+    }
+
+    public void getStream(final String videoId, final StreamCallback cb) {
+        executor.execute(() -> {
+            StreamResult best = null;
+            String lastErr = "";
+            for (ClientDef c : PLAYER_CLIENTS) {
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("videoId", videoId);
+                    body.put("contentCheckOk", true);
+                    body.put("racyCheckOk", true);
+                    JSONObject playback = new JSONObject();
+                    playback.put("html5Preference", "HTML5_PREF_WANTS");
+                    playback.put("signatureTimestamp", 20110);
+                    JSONObject contentCtx = new JSONObject();
+                    contentCtx.put("contentPlaybackContext", playback);
+                    // playbackContext is a sibling of context, per Kreate.
+                    body.put("playbackContext", contentCtx);
+                    if (!poToken.isEmpty()) {
+                        JSONObject sid = new JSONObject();
+                        sid.put("poToken", poToken);
+                        body.put("serviceIntegrityDimensions", sid);
+                    }
+                    JSONObject res = post("player", body, c);
+                    StreamResult r = parsePlayer(res, c.name);
+                    if (r.url != null && !r.url.isEmpty()) { best = r; break; }
+                    // Remember the most informative failure (e.g. LOGIN_REQUIRED).
+                    if (best == null) best = r;
+                    else if (!"OK".equals(r.playabilityStatus)) best = r;
+                    lastErr = c.name + ": " + r.playabilityStatus
+                            + (r.sabrOnly ? " SABR-only" : "")
+                            + (r.cipherOnly ? " cipher-only" : "");
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "player " + c.name + " failed", e);
+                }
+            }
+            final StreamResult fBest = best == null ? new StreamResult() : best;
+            if (fBest.url == null || fBest.url.isEmpty()) fBest.error = lastErr;
+            mainHandler.post(() -> cb.onResult(fBest));
+        });
+    }
+
+    public void getSimilar(final String videoId, final SimilarCallback cb) {
+        executor.execute(() -> {
+            List<Track> out = null;
+            String used = "", lastErr = "";
+            for (ClientDef c : NEXT_CLIENTS) {
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("videoId", videoId);
+                    // playlistId "RDAMVM<videoId>" = radio/autoplay mix.
+                    body.put("playlistId", "RDAMVM" + videoId);
+                    JSONObject res = post("next", body, c);
+                    out = parseNext(res);
+                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    lastErr = c.name + ": 0 results";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "next " + c.name + " failed", e);
+                }
+            }
+            final List<Track> fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(
+                    fOut == null ? new ArrayList<>() : fOut, fUsed,
+                    fOut != null && !fOut.isEmpty() ? "" : fErr));
+        });
+    }
+
+    /** Best-effort visitorData fetch (GET music.youtube.com, scrape it). */
+    public void refreshVisitorData() {
+        executor.execute(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL("https://music.youtube.com/").openConnection();
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setRequestProperty("User-Agent", WEB_REMIX.userAgent);
+                if (conn.getResponseCode() == 200) {
+                    String html = readAll(conn.getInputStream());
+                    Matcher m = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
+                            .matcher(html);
+                    if (m.find()) visitorData = m.group(1);
+                }
+                conn.disconnect();
+            } catch (Exception e) {
+                Log.w(TAG, "visitorData refresh failed", e);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // HTTP + context
+    // ------------------------------------------------------------------
+
+    private JSONObject baseContext(ClientDef c) throws Exception {
+        JSONObject client = new JSONObject();
+        client.put("clientName", c.name);
+        client.put("clientVersion", c.version);
+        client.put("hl", "en");
+        client.put("gl", "US");
+        client.put("platform", "DESKTOP");
+        if (!visitorData.isEmpty()) client.put("visitorData", visitorData);
+        JSONObject context = new JSONObject();
+        context.put("client", client);
+        JSONObject body = new JSONObject();
+        body.put("context", context);
+        return body;
+    }
+
+    private JSONObject post(String endpoint, JSONObject body, ClientDef c) throws Exception {
+        Exception last = null;
+        for (String host : HOSTS) {
+            String urlStr = host + endpoint;
+            if (!INNER_TUBE_API_KEY.isEmpty()) urlStr += "?key=" + INNER_TUBE_API_KEY;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("User-Agent", c.userAgent);
+                conn.setRequestProperty("X-YouTube-Client-Name", c.clientNameHeader);
+                conn.setRequestProperty("X-YouTube-Client-Version", c.version);
+                if (!INNER_TUBE_API_KEY.isEmpty()) {
+                    conn.setRequestProperty("X-Goog-Api-Key", INNER_TUBE_API_KEY);
+                }
+                conn.setRequestProperty("Origin", "https://music.youtube.com");
+                conn.setRequestProperty("Referer", c.referer);
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setRequestProperty("Content-Length", String.valueOf(bytes.length));
+                try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
+                int code = conn.getResponseCode();
+                if (code != 200) throw new Exception("HTTP " + code + " from " + host + endpoint);
+                return new JSONObject(readAll(conn.getInputStream()));
+            } catch (Exception e) {
+                last = e;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        throw last != null ? last : new Exception("InnerTube unreachable");
+    }
+
+    private static String readAll(InputStream in) throws Exception {
+        BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------------
+    // Parsing (static where possible, so the Node fixture test can
+    // mirror the same shapes — see tools/InnerTubeParserTest.js)
+    // ------------------------------------------------------------------
+
+    /** Audio-only format preference: opus 251, aac 140, then bitrate. */
+    static int formatRank(int itag, String mime) {
+        if (itag == 251) return 0;
+        if (itag == 140) return 1;
+        if (itag == 250) return 2;
+        if (itag == 249) return 3;
+        if (itag == 139) return 4;
+        if (itag == 171) return 5;
+        if (mime != null && mime.contains("opus")) return 6;
+        if (mime != null && mime.contains("mp4")) return 7;
+        return 8;
+    }
+
+    static StreamResult parsePlayer(JSONObject res, String clientName) {
+        StreamResult r = new StreamResult();
+        r.clientUsed = clientName;
+        try {
+            JSONObject ps = res.optJSONObject("playabilityStatus");
+            if (ps != null) {
+                r.playabilityStatus = ps.optString("status", "");
+                r.playabilityReason = ps.optString("reason", "");
+            }
+            JSONObject sd = res.optJSONObject("streamingData");
+            if (sd == null) { r.error = "no streamingData"; return r; }
+            JSONArray fmts = sd.optJSONArray("adaptiveFormats");
+            if (fmts == null || fmts.length() == 0) {
+                // Progressive-only fallback (itag 18/22, video+audio).
+                JSONArray prog = sd.optJSONArray("formats");
+                if (prog != null) fmts = prog; else { r.sabrOnly = true; return r; }
+            }
+            List<JSONObject> audio = new ArrayList<>();
+            boolean sawCipher = false, sawSabr = false;
+            for (int i = 0; i < fmts.length(); i++) {
+                JSONObject f = fmts.optJSONObject(i);
+                if (f == null) continue;
+                String mime = f.optString("mimeType", "");
+                if (!mime.startsWith("audio/")) continue;
+                if (f.has("url")) audio.add(f);
+                else if (f.has("signatureCipher")) sawCipher = true;
+                else sawSabr = true;
+            }
+            r.cipherOnly = sawCipher && audio.isEmpty();
+            r.sabrOnly = sawSabr && audio.isEmpty() && !sawCipher;
+            if (audio.isEmpty()) return r;
+            Collections.sort(audio, new Comparator<JSONObject>() {
+                @Override public int compare(JSONObject a, JSONObject b) {
+                    int ra = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
+                    int rb = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
+                    if (ra != rb) return Integer.compare(ra, rb);
+                    return Long.compare(b.optLong("bitrate", 0), a.optLong("bitrate", 0));
+                }
+            });
+            JSONObject best = audio.get(0);
+            r.url = best.optString("url", "");
+            r.itag = best.optInt("itag", 0);
+            r.mimeType = best.optString("mimeType", "");
+            r.bitrate = best.optLong("bitrate", 0);
+            if (r.url.isEmpty() && best.has("signatureCipher")) {
+                // signatureCipher holds a url= param; the "s" signature
+                // needs the player JS to decipher, which we do NOT do in
+                // v2 — report it instead of serving a broken URL.
+                r.cipherOnly = true;
+            }
+        } catch (Exception e) {
+            r.error = e.getMessage();
+        }
+        return r;
+    }
+
+    /** Parse a signatureCipher value into its url= part (no deciphering). */
+    static String cipherUrl(String cipher) {
+        try {
+            for (String part : cipher.split("&")) {
+                int eq = part.indexOf('=');
+                if (eq > 0 && "url".equals(URLDecoder.decode(part.substring(0, eq), "UTF-8"))) {
+                    return URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    static List<Track> parseSearch(JSONObject res) {
+        List<Track> out = new ArrayList<>();
+        try {
+            List<JSONObject> items = new ArrayList<>();
+            collect(res, "musicResponsiveListItemRenderer", items);
+            for (JSONObject it : items) {
+                Track t = trackFromListItem(it);
+                if (t != null && !t.videoId.isEmpty()) out.add(t);
+                if (out.size() >= 20) break;
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    static List<Track> parseNext(JSONObject res) {
+        List<Track> out = new ArrayList<>();
+        try {
+            List<JSONObject> items = new ArrayList<>();
+            collect(res, "playlistPanelVideoRenderer", items);
+            for (JSONObject it : items) {
+                Track t = new Track();
+                t.videoId = it.optString("videoId", "");
+                t.title = runsText(it.optJSONObject("title"));
+                t.artist = runsText(it.optJSONObject("shortBylineText"));
+                String len = "";
+                JSONObject lt = it.optJSONObject("lengthText");
+                if (lt != null) len = lt.optString("simpleText", "");
+                t.durationSec = parseDuration(len);
+                t.thumbnail = lastThumb(it.optJSONObject("thumbnail"));
+                if (!t.videoId.isEmpty()) out.add(t);
+                if (out.size() >= 20) break;
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static Track trackFromListItem(JSONObject it) {
+        Track t = new Track();
+        try {
+            t.videoId = findVideoId(it);
+            JSONArray cols = it.optJSONArray("flexColumns");
+            if (cols != null && cols.length() > 0) {
+                t.title = runsText(deep(cols.optJSONObject(0), "musicResponsiveListItemFlexColumnRenderer", "text"));
+                if (cols.length() > 1) {
+                    t.artist = runsText(deep(cols.optJSONObject(1), "musicResponsiveListItemFlexColumnRenderer", "text"));
+                }
+            }
+            JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
+            t.thumbnail = lastThumb(thumb);
+            String len = "";
+            JSONObject fixed = it.optJSONObject("fixedColumns");
+            if (fixed != null) {
+                // duration lives in a fixed column's text runs.
+                List<JSONObject> texts = new ArrayList<>();
+                collect(fixed, "text", texts);
+                for (JSONObject tx : texts) {
+                    String s = runsText(tx);
+                    if (s.matches("\\d+:\\d+")) { len = s; break; }
+                }
+            }
+            t.durationSec = parseDuration(len);
+        } catch (Exception ignored) {}
+        return t;
+    }
+
+    // --- small JSON helpers ---
+
+    private static void collect(Object node, String key, List<JSONObject> out) {
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            if (o.has(key) && o.opt(key) instanceof JSONObject) out.add(o.optJSONObject(key));
+            JSONArray names = o.names();
+            if (names != null) {
+                for (int i = 0; i < names.length(); i++) {
+                    collect(o.opt(names.optString(i)), key, out);
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) collect(a.opt(i), key, out);
+        }
+    }
+
+    private static JSONObject deep(JSONObject o, String... path) {
+        JSONObject cur = o;
+        for (String p : path) {
+            if (cur == null) return null;
+            cur = cur.optJSONObject(p);
+        }
+        return cur;
+    }
+
+    private static String runsText(JSONObject textObj) {
+        if (textObj == null) return "";
+        JSONArray runs = textObj.optJSONArray("runs");
+        if (runs == null) return textObj.optString("simpleText", "");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < runs.length(); i++) {
+            sb.append(runs.optJSONObject(i).optString("text", ""));
+        }
+        return sb.toString().trim();
+    }
+
+    private static String findVideoId(JSONObject o) {
+        List<JSONObject> eps = new ArrayList<>();
+        collect(o, "watchEndpoint", eps);
+        for (JSONObject ep : eps) {
+            String id = ep.optString("videoId", "");
+            if (!id.isEmpty()) return id;
+        }
+        // navigationEndpoint.watchEndpoint is the same shape; collect()
+        // above already walks into it.
+        return o.optString("videoId", "");
+    }
+
+    private static String lastThumb(JSONObject thumbObj) {
+        if (thumbObj == null) return "";
+        JSONArray thumbs = thumbObj.optJSONArray("thumbnails");
+        if (thumbs == null || thumbs.length() == 0) return "";
+        return thumbs.optJSONObject(thumbs.length() - 1).optString("url", "");
+    }
+
+    static long parseDuration(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        String[] p = s.trim().split(":");
+        try {
+            if (p.length == 2) return Long.parseLong(p[0]) * 60 + Long.parseLong(p[1]);
+            if (p.length == 3) return Long.parseLong(p[0]) * 3600 + Long.parseLong(p[1]) * 60 + Long.parseLong(p[2]);
+            return Long.parseLong(p[0]);
+        } catch (Exception ignored) { return 0; }
+    }
+
+    /** Exposed for tests: parse a raw player JSON string. */
+    public static StreamResult parsePlayerJson(String json, String client) {
+        try { return parsePlayer(new JSONObject(json), client); }
+        catch (Exception e) {
+            StreamResult r = new StreamResult();
+            r.clientUsed = client; r.error = e.getMessage(); return r;
+        }
+    }
+
+    public static List<Track> parseSearchJson(String json) {
+        try { return parseSearch(new JSONObject(json)); }
+        catch (Exception e) { return new ArrayList<>(); }
+    }
+
+    public static List<Track> parseNextJson(String json) {
+        try { return parseNext(new JSONObject(json)); }
+        catch (Exception e) { return new ArrayList<>(); }
+    }
+}

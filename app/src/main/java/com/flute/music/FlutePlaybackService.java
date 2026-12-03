@@ -10,7 +10,11 @@ import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 
@@ -96,7 +100,16 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onCreate() {
         super.onCreate();
+        // v1.2: Piped's proxy returns HTTP 500 for ExoPlayer's default
+        // "ExoPlayerLib/..." User-Agent (verified 2026-12-03: the same
+        // stream URL 206s with a Chrome UA and 500s with the ExoPlayer UA).
+        // Use a Chrome mobile UA so proxied streams play in the native player.
+        DefaultHttpDataSource.Factory httpFactory =
+                new DefaultHttpDataSource.Factory()
+                        .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+                        .setAllowCrossProtocolRedirects(true);
         player = new ExoPlayer.Builder(this)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
                 .setAudioAttributes(
                         new AudioAttributes.Builder()
                                 .setUsage(C.USAGE_MEDIA)
@@ -106,6 +119,23 @@ public class FlutePlaybackService extends MediaSessionService {
                 .setHandleAudioBecomingNoisy(true) // pause when headphones unplug
                 .setWakeMode(C.WAKE_MODE_NETWORK)  // keep streaming with screen off
                 .build();
+        // v1.2: report player errors straight to the web UI with the real
+        // message. Previously only MainActivity's MediaController listener
+        // could report errors, and the controller may not be connected yet
+        // when the error happens — the failure was silent.
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                String msg = error.getMessage() != null ? error.getMessage() : "playback error";
+                String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
+                        .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+                MainActivity a = MainActivity.getCurrent();
+                if (a != null) {
+                    a.callJs("window.__fluteNativeError && window.__fluteNativeError('"
+                            + detail + "')");
+                }
+            }
+        });
         mediaSession = new MediaSession.Builder(this, player).build();
     }
 
