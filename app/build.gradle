@@ -2,6 +2,24 @@ plugins {
     id 'com.android.application'
 }
 
+// Release signing — fixed keystore so APKs update in place.
+// The keystore itself is NEVER committed (keystore/ is git-ignored; see
+// SIGNING.md). CI decodes it from the ANDROID_KEYSTORE_BASE64 GitHub secret
+// into a file and passes its path in KEYSTORE_FILE; local builds can use the
+// same env vars or a git-ignored keystore.properties file.
+// If no keystore is configured, the release build simply stays unsigned
+// (Gradle falls back to its default) and the debug build is unaffected.
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file("keystore.properties")
+if (keystorePropsFile.exists()) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+def ksFile = System.getenv("KEYSTORE_FILE") ?: keystoreProps.getProperty("KEYSTORE_FILE")
+def ksPassword = System.getenv("KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("KEYSTORE_PASSWORD")
+def ksAlias = System.getenv("KEY_ALIAS") ?: keystoreProps.getProperty("KEY_ALIAS")
+def ksKeyPassword = System.getenv("KEY_PASSWORD") ?: keystoreProps.getProperty("KEY_PASSWORD")
+def hasReleaseKey = ksFile != null && ksPassword != null && ksAlias != null && ksKeyPassword != null && file(ksFile).exists()
+
 android {
     namespace 'com.flute.music'
     compileSdk 34
@@ -14,9 +32,24 @@ android {
         versionName "1.0"
     }
 
+    signingConfigs {
+        if (hasReleaseKey) {
+            release {
+                storeFile file(ksFile)
+                storePassword ksPassword
+                keyAlias ksAlias
+                keyPassword ksKeyPassword
+                storeType "PKCS12"
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (hasReleaseKey) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

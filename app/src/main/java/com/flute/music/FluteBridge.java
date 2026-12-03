@@ -90,7 +90,8 @@ public class FluteBridge {
                     callJs("window.__fluteInnerTubeServed && window.__fluteInnerTubeServed("
                             + jsString(served.toString()) + ")");
                 } catch (Exception ignored) {}
-                a.playNative(result.url, title, artist, artworkUrl, durationMs, videoId);
+                a.playNative(result.url, title, artist, artworkUrl, durationMs, videoId,
+                        result.userAgent);
             } else {
                 String reason = "InnerTube: no stream (" + result.playabilityStatus
                         + (result.sabrOnly ? " SABR-only" : "")
@@ -132,7 +133,8 @@ public class FluteBridge {
         innerTube.getStream(videoId, result -> {
             MainActivity a = activityRef.get();
             if (a != null && result.url != null && !result.url.isEmpty()) {
-                a.setNativeNext(result.url, title, artist, artworkUrl, durationMs, videoId);
+                a.setNativeNext(result.url, title, artist, artworkUrl, durationMs, videoId,
+                        result.userAgent);
             }
             // On failure: no next URL — native just ends the track and
             // the web radio path takes over, as in v1.2.

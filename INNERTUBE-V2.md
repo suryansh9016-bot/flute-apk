@@ -157,3 +157,26 @@ Piped/Invidious fallback, which already runs automatically.
 4. If ANDROID_MUSIC returns SABR-only / LOGIN_REQUIRED for most songs
    on the phone, the next step is a poToken-refresh investigation —
    do not hardcode Kreate's token.
+
+
+## v2.7 (2026-12-03) — native playback fix, from Diagnostics
+
+Diagnostics proved search & RDAMVM radio work, but three things were
+broken: (1) the plain ANDROID /player payload returns HTTP 400 /
+LOGIN_REQUIRED (YouTube bot/PO-Token check) — ANDROID is out of the
+player ladder; ANDROID_VR now uses the exact 1.60.19 Oculus Quest 3
+payload (deviceMake Oculus, deviceModel Quest 3, osVersion 12L,
+androidSdkVersion 32, X-YouTube-Client-Name 28, the vr.oculus UA),
+with TVHTML5_SIMPLY_EMBEDDED_PLAYER 2.0 (+ thirdParty.embedUrl) as
+the next fallback. (2) ExoPlayer code 2004: the CDN 403s streams
+when the UA mismatches — ExoPlayer now sends the exact UA that
+fetched the stream (volatile per-request UA in the DataSource
+factory; `StreamResult.userAgent` flows through FluteBridge →
+MainActivity → FlutePlaybackService). (3) Invidious raw googlevideo
+URLs are IP-locked — proxied `/latest_version?...&local=true` URLs
+are tried first. Also: Piped instances that 500 on /streams are
+blacklisted for the session, Diagnostics' UP now requires a real
+/streams probe (a search ping is labelled "streams untested"), and
+alternate-upload retry queries strip `•` segments and timestamps.
+Needs a new APK build (native Java) + web push. Live verification
+still needs the phone.

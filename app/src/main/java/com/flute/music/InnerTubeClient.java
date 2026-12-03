@@ -45,23 +45,30 @@ import java.util.regex.Pattern;
  * later sets it to the public WEB_REMIX key published in yt-dlp's
  * source. Never invent a key, never paste a redacted one.
  *
- * v2.5 player ladder (v2.4 ladder, re-ordered per the user's prompt:
- * ANDROID_VR FIRST, then IOS — feed the direct audio URL straight to
- * ExoPlayer, and never waste time on dead Piped/Invidious streams
- * first). /player clients, tried in this order until one returns a
+ * v2.7 player ladder (Diagnostics proved the old one was blocked:
+ * the plain ANDROID client payload returns HTTP 400 / LOGIN_REQUIRED
+ * from YouTube's bot/PO-Token check, so ANDROID is OUT of the ladder
+ * entirely). /player clients, tried in this order until one returns a
  * DIRECT url (no signatureCipher):
- *   1. ANDROID_VR — returns direct unencrypted itag 251 Opus / 140 M4A
- *      most reliably (X-YouTube-Client-Name 54, version 1.56.40).
- *   2. IOS — direct URLs, second-best (X-YouTube-Client-Name 5,
- *      version 19.29.1).
- *   3. ANDROID_MUSIC — historically still returns direct audio URLs
+ *   1. ANDROID_VR 1.60.19 — the exact Oculus Quest 3 payload from the
+ *      prompt (deviceMake Oculus, deviceModel Quest 3, osVersion 12L,
+ *      androidSdkVersion 32, X-YouTube-Client-Name 28, the
+ *      com.google.android.apps.youtube.vr.oculus UA). ANDROID_VR does
+ *      not require a PO Token and returns direct unencrypted itag 251
+ *      Opus / 140 M4A most reliably.
+ *   2. TVHTML5_SIMPLY_EMBEDDED_PLAYER 2.0 — embedded-player client
+ *      with thirdParty.embedUrl https://www.youtube.com/ (the
+ *      yt-dlp embedded fallback).
+ *   3. IOS — direct URLs (X-YouTube-Client-Name 5, version 19.29.1).
+ *   4. ANDROID_MUSIC — historically still returns direct audio URLs
  *      (googlevideo.com, no SABR).
- *   4. ANDROID — same family, also usually direct URLs.
- * WEB_REMIX is NOT in the player ladder any more: modern WEB clients
- * most often return SABR-only formats (adaptiveFormats with no direct
- * url) — see StreamResult.sabrOnly. If every client fails we fall
- * through to the Piped/Invidious fallback in the web player, which
- * logs which backend served each song.
+ * WEB_REMIX is NOT in the player ladder: modern WEB clients most often
+ * return SABR-only formats (adaptiveFormats with no direct url) — see
+ * StreamResult.sabrOnly. StreamResult now also carries the exact
+ * User-Agent that fetched the stream, so ExoPlayer can send the SAME
+ * UA (fix for ExoPlayer code 2004 / HTTP 403). If every client fails
+ * we fall through to the web player's retry chain, which logs which
+ * backend served each song.
  *
  * poToken: Kreate's PlayerBody includes a hardcoded
  * serviceIntegrityDimensions.poToken. We do NOT bundle one (it is a
@@ -169,6 +176,10 @@ public class InnerTubeClient {
         /** True when formats only had signatureCipher (needs deciphering). */
         public boolean cipherOnly = false;
         public String error = "";
+        /** v2.7: the exact User-Agent that fetched this stream — ExoPlayer
+         *  MUST send this same UA, or YouTube's CDN rejects it with 403
+         *  (ExoPlayer code 2004). */
+        public String userAgent = "";
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -183,6 +194,7 @@ public class InnerTubeClient {
                 o.put("sabrOnly", sabrOnly);
                 o.put("cipherOnly", cipherOnly);
                 o.put("error", error);
+                o.put("userAgent", userAgent);
             } catch (Exception ignored) {}
             return o;
         }
@@ -272,35 +284,54 @@ public class InnerTubeClient {
         final String clientNameHeader; // X-YouTube-Client-Name
         final String userAgent;
         final String referer;
+        final String platform;      // DESKTOP for web clients, MOBILE otherwise
+        // Optional device fields, sent in context.client when present
+        // (ANDROID_VR needs the full Oculus payload or YouTube 400s).
+        final String deviceMake, deviceModel, osName, osVersion;
+        final int androidSdkVersion;
 
         ClientDef(String n, String v, String h, String ua) {
+            this(n, v, h, ua, "MOBILE", "", "", "", "", 0);
+        }
+        ClientDef(String n, String v, String h, String ua, String platform,
+                  String deviceMake, String deviceModel, String osName,
+                  String osVersion, int androidSdkVersion) {
             name = n; version = v; clientNameHeader = h; userAgent = ua;
+            this.platform = platform;
+            this.deviceMake = deviceMake; this.deviceModel = deviceModel;
+            this.osName = osName; this.osVersion = osVersion;
+            this.androidSdkVersion = androidSdkVersion;
             referer = "https://music.youtube.com/";
         }
     }
 
-    // v2.5 player ladder: ANDROID_VR first (direct unencrypted 251/140
-    // most reliably), then IOS, then ANDROID_MUSIC, ANDROID. WEB_REMIX
-    // is out of the player ladder: most likely SABR-only.
+    // v2.7 player ladder: ANDROID_VR 1.60.19 (exact Oculus Quest 3
+    // payload from the user's prompt) first, then the embedded-player
+    // fallback TVHTML5_SIMPLY_EMBEDDED_PLAYER, then IOS, ANDROID_MUSIC.
+    // The plain ANDROID client is GONE from the ladder: its payload
+    // returns HTTP 400 / LOGIN_REQUIRED (Diagnostics, 2026-12-03).
+    // WEB_REMIX is out of the player ladder: most likely SABR-only.
     private static final ClientDef ANDROID_VR = new ClientDef(
-            "ANDROID_VR", "1.56.40", "54",
-            "com.google.android.apps.youtube.vr/1.56.40 (Linux; U; Android 13; Pixel 7) gzip");
+            "ANDROID_VR", "1.60.19", "28",
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            "MOBILE", "Oculus", "Quest 3", "Android", "12L", 32);
+    private static final ClientDef TVHTML5 = new ClientDef(
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
     private static final ClientDef ANDROID_MUSIC = new ClientDef(
             "ANDROID_MUSIC", "6.42.55", "71",
             "com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip");
-    private static final ClientDef ANDROID = new ClientDef(
-            "ANDROID", "19.29.1", "3",
-            "com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip");
     private static final ClientDef IOS = new ClientDef(
             "IOS", "19.29.1", "5",
             "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)");
     private static final ClientDef WEB_REMIX = new ClientDef(
             "WEB_REMIX", "1.20250407.01.00", "67",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+                    + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            "DESKTOP", "", "", "", "", 0);
 
     private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
-    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS, ANDROID_MUSIC, ANDROID};
+    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, TVHTML5, IOS, ANDROID_MUSIC};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
     // ------------------------------------------------------------------
@@ -364,8 +395,14 @@ public class InnerTubeClient {
                         sid.put("poToken", poToken);
                         body.put("serviceIntegrityDimensions", sid);
                     }
+                    if ("TVHTML5_SIMPLY_EMBEDDED_PLAYER".equals(c.name)) {
+                        JSONObject thirdParty = new JSONObject();
+                        thirdParty.put("embedUrl", "https://www.youtube.com/");
+                        body.put("thirdParty", thirdParty);
+                    }
                     JSONObject res = post("player", body, c, PLAYER_DEADLINE_MS - (System.currentTimeMillis() - start));
                     StreamResult r = parsePlayer(res, c.name);
+                    r.userAgent = c.userAgent;
                     if (r.url != null && !r.url.isEmpty()) { best = r; break; }
                     // Remember the most informative failure (e.g. LOGIN_REQUIRED).
                     if (best == null) best = r;
@@ -511,7 +548,12 @@ public class InnerTubeClient {
         client.put("clientVersion", c.version);
         client.put("hl", "en");
         client.put("gl", "US");
-        client.put("platform", "DESKTOP");
+        client.put("platform", c.platform);
+        if (c.deviceMake != null && !c.deviceMake.isEmpty()) client.put("deviceMake", c.deviceMake);
+        if (c.deviceModel != null && !c.deviceModel.isEmpty()) client.put("deviceModel", c.deviceModel);
+        if (c.osName != null && !c.osName.isEmpty()) client.put("osName", c.osName);
+        if (c.osVersion != null && !c.osVersion.isEmpty()) client.put("osVersion", c.osVersion);
+        if (c.androidSdkVersion > 0) client.put("androidSdkVersion", c.androidSdkVersion);
         if (!visitorData.isEmpty()) client.put("visitorData", visitorData);
         JSONObject context = new JSONObject();
         context.put("client", client);

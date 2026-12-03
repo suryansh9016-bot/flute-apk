@@ -136,15 +136,27 @@ public class MainActivity extends Activity {
     /** Start (or switch to) a streamed track in the native player. */
     void playNative(String url, String title, String artist, String artworkUrl,
                     long durationMs, String videoId) {
+        playNative(url, title, artist, artworkUrl, durationMs, videoId, null);
+    }
+
+    /** v2.7: same, with the exact User-Agent that fetched the stream —
+     *  ExoPlayer sends that UA so YouTube's CDN does not 403 it (code 2004). */
+    void playNative(String url, String title, String artist, String artworkUrl,
+                    long durationMs, String videoId, String userAgent) {
         stopKeepAlive();
-        FlutePlaybackService.startPlay(this, url, title, artist, artworkUrl, videoId);
+        FlutePlaybackService.startPlay(this, url, title, artist, artworkUrl, videoId, userAgent);
         connectController();
     }
 
     /** Hand the next track to the native player so it can auto-advance. */
     void setNativeNext(String url, String title, String artist, String artworkUrl,
                        long durationMs, String videoId) {
-        FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId);
+        setNativeNext(url, title, artist, artworkUrl, durationMs, videoId, null);
+    }
+
+    void setNativeNext(String url, String title, String artist, String artworkUrl,
+                       long durationMs, String videoId, String userAgent) {
+        FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId, userAgent);
     }
 
     void pauseNative() {

@@ -11,3 +11,9 @@ local.properties
 app/build/
 *.apk
 *.aab
+# Release signing keystore + local signing config — NEVER commit these.
+# The keystore lives in keystore/ and its passwords in keystore/README-PRIVATE.md.
+# CI gets the keystore from the ANDROID_KEYSTORE_BASE64 GitHub secret instead.
+keystore/
+keystore.properties
+release.keystore

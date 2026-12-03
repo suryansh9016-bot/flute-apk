@@ -43,6 +43,10 @@ public class FlutePlaybackService extends MediaSessionService {
     public static final String ACTION_STOP = "com.flute.music.STOP";
 
     public static final String EXTRA_URL = "url";
+    /** v2.7: the exact User-Agent that fetched this stream — ExoPlayer
+     *  must send the SAME UA or YouTube's CDN rejects it with HTTP 403
+     *  (ExoPlayer code 2004). */
+    public static final String EXTRA_USER_AGENT = "userAgent";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_ARTIST = "artist";
     public static final String EXTRA_ARTWORK = "artwork";
@@ -52,19 +56,81 @@ public class FlutePlaybackService extends MediaSessionService {
     private ExoPlayer player;
     private MediaSession mediaSession;
 
+    /** v2.7: the UA for the CURRENT track, read by the DataSource
+     *  factory at request time. The factory is fixed at player creation,
+     *  but the UA it stamps on each request is volatile — so a track
+     *  fetched with the ANDROID_VR Oculus UA is played with that SAME UA
+     *  (YouTube's CDN 403s a mismatched UA with ExoPlayer code 2004),
+     *  without rebuilding the player or breaking the MediaSession /
+     *  MediaController binding. Defaults to Chrome mobile (v1.2 fix:
+     *  Piped's proxy 500s ExoPlayer's default "ExoPlayerLib/..." UA). */
+    private volatile String currentUserAgent =
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+    private static final String DEFAULT_UA =
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+    private void buildPlayer(String userAgent) {
+        if (userAgent != null && !userAgent.isEmpty()) currentUserAgent = userAgent;
+        if (player != null) return;
+        androidx.media3.datasource.DataSource.Factory httpFactory =
+                () -> new DefaultHttpDataSource.Builder()
+                        .setUserAgent(currentUserAgent)
+                        .setAllowCrossProtocolRedirects(true)
+                        .build();
+        player = new ExoPlayer.Builder(this)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
+                .setAudioAttributes(
+                        new AudioAttributes.Builder()
+                                .setUsage(C.USAGE_MEDIA)
+                                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                                .build(),
+                        /* handleAudioFocus= */ true)
+                .setHandleAudioBecomingNoisy(true) // pause when headphones unplug
+                .setWakeMode(C.WAKE_MODE_NETWORK)  // keep streaming with screen off
+                .build();
+        player.addListener(playerErrorListener);
+        mediaSession = new MediaSession.Builder(this, player).build();
+    }
+
+    private final Player.Listener playerErrorListener = new Player.Listener() {
+        @Override
+        public void onPlayerError(PlaybackException error) {
+            String msg = error.getMessage() != null ? error.getMessage() : "playback error";
+            String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
+                    .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+            MainActivity a = MainActivity.getCurrent();
+            if (a != null) {
+                a.callJs("window.__fluteNativeError && window.__fluteNativeError('"
+                        + detail + "')");
+            }
+        }
+    };
+
     // ---- entry points used by MainActivity / FluteBridge ----
 
     public static void startPlay(Context ctx, String url, String title, String artist,
                                  String artworkUrl, String videoId) {
+        startPlay(ctx, url, title, artist, artworkUrl, videoId, null);
+    }
+
+    public static void startPlay(Context ctx, String url, String title, String artist,
+                                 String artworkUrl, String videoId, String userAgent) {
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PLAY);
         putTrack(i, url, title, artist, artworkUrl, videoId);
+        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
         ctx.startService(i);
     }
 
     public static void startSetNext(Context ctx, String url, String title, String artist,
                                     String artworkUrl, String videoId) {
+        startSetNext(ctx, url, title, artist, artworkUrl, videoId, null);
+    }
+
+    public static void startSetNext(Context ctx, String url, String title, String artist,
+                                    String artworkUrl, String videoId, String userAgent) {
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
         putTrack(i, url, title, artist, artworkUrl, videoId);
+        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
         ctx.startService(i);
     }
 
@@ -100,43 +166,7 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onCreate() {
         super.onCreate();
-        // v1.2: Piped's proxy returns HTTP 500 for ExoPlayer's default
-        // "ExoPlayerLib/..." User-Agent (verified 2026-12-03: the same
-        // stream URL 206s with a Chrome UA and 500s with the ExoPlayer UA).
-        // Use a Chrome mobile UA so proxied streams play in the native player.
-        DefaultHttpDataSource.Factory httpFactory =
-                new DefaultHttpDataSource.Factory()
-                        .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
-                        .setAllowCrossProtocolRedirects(true);
-        player = new ExoPlayer.Builder(this)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
-                .setAudioAttributes(
-                        new AudioAttributes.Builder()
-                                .setUsage(C.USAGE_MEDIA)
-                                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                                .build(),
-                        /* handleAudioFocus= */ true)
-                .setHandleAudioBecomingNoisy(true) // pause when headphones unplug
-                .setWakeMode(C.WAKE_MODE_NETWORK)  // keep streaming with screen off
-                .build();
-        // v1.2: report player errors straight to the web UI with the real
-        // message. Previously only MainActivity's MediaController listener
-        // could report errors, and the controller may not be connected yet
-        // when the error happens — the failure was silent.
-        player.addListener(new Player.Listener() {
-            @Override
-            public void onPlayerError(PlaybackException error) {
-                String msg = error.getMessage() != null ? error.getMessage() : "playback error";
-                String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
-                        .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
-                MainActivity a = MainActivity.getCurrent();
-                if (a != null) {
-                    a.callJs("window.__fluteNativeError && window.__fluteNativeError('"
-                            + detail + "')");
-                }
-            }
-        });
-        mediaSession = new MediaSession.Builder(this, player).build();
+        buildPlayer(DEFAULT_UA);
     }
 
     @Override
@@ -144,6 +174,9 @@ public class FlutePlaybackService extends MediaSessionService {
         if (intent != null && intent.getAction() != null && player != null) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
+                    String ua = intent.getStringExtra(EXTRA_USER_AGENT);
+                    if (ua != null && !ua.isEmpty()) currentUserAgent = ua;
+                    buildPlayer(null);
                     MediaItem item = toMediaItem(intent);
                     if (item != null) {
                         player.setMediaItems(Collections.singletonList(item),

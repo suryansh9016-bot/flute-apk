@@ -31,6 +31,12 @@
  * window.__fluteBackendUsed and shows it in Diagnostics. If the APK is
  * old (no innerTube* methods on FluteNative) every wrapper rejects
  * immediately and the v1.2 path runs unchanged.
+ *
+ * v2.6: window.__fluteStopNative() lets the web player stop ExoPlayer
+ * explicitly when it switches to the YouTube IFrame player, so the two
+ * engines never sound at once. A native error hands off to the web
+ * player's no-skip retry chain (it parks on the track with Retry — it
+ * never auto-advances on its own).
  */
 (function () {
   'use strict';
@@ -193,6 +199,16 @@
       window.__fluteNativeActive = active;
       window.__fluteNativePlayingUrl = active ? url : '';
     }
+
+    /* v2.6: stop ExoPlayer explicitly when the web player switches to the
+       YouTube IFrame player, so the two engines never overlap. */
+    window.__fluteStopNative = function () {
+      try { if (window.FluteNative) window.FluteNative.stop(); } catch (e) {}
+      nativeActive = false;
+      nativeState = 'idle';
+      nativeActiveUrl = '';
+      setNativeFlags(false, '');
+    };
 
     function track() { return (typeof current !== 'undefined') ? current : null; }
 
@@ -386,7 +402,8 @@
     /* v1.2: a native error used to be a dead end ("Stream failed — try
        another song"). Now it hands the real error detail to the web player,
        which walks the candidate list (next shape/backend, then the plain
-       WebView player) and auto-plays the next song if nothing works. */
+       WebView player) and parks on the track with Retry if nothing works
+       (v2.6 no-skip: it never auto-advances on its own). */
     window.__fluteNativeError = function (detail) {
       nativeActive = false;
       nativeState = 'idle';
