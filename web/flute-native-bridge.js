@@ -23,7 +23,8 @@
  *   window.__fluteNativeInnerTubeSearch(query)  -> {tracks, clientUsed}
  *   window.__fluteNativeInnerTubePlay(track)    -> served {backend, itag, ...}
  *   window.__fluteNativeInnerTubeStreamUrl(id)  -> {url, itag, clientUsed}
- *   window.__fluteNativeInnerTubeSimilar(id)    -> {tracks, clientUsed}
+ *   window.__fluteNativeInnerTubeSimilar(id)    -> {tracks, continuation, clientUsed}
+ *   window.__fluteNativeInnerTubeRadioNext(cont) -> {tracks, continuation, clientUsed} (v2.4)
  * Each call has a 15s timeout and rejects on failure, so the web player
  * can fall back to its Piped/Invidious candidate list. The native side
  * reports which backend served each song; the web side stores it in
@@ -64,6 +65,7 @@
           if (method === 'innerTubeSearch') window.FluteNative.innerTubeSearch(args[0], id);
           else if (method === 'innerTubeStreamUrl') window.FluteNative.innerTubeStreamUrl(args[0], id);
           else if (method === 'innerTubeSimilar') window.FluteNative.innerTubeSimilar(args[0], id);
+          else if (method === 'innerTubeRadioNext') window.FluteNative.innerTubeRadioNext(args[0], id);
           else throw new Error('unknown native method ' + method);
         }
         catch (e) { clearTimeout(timer); delete itPending[id]; reject(e); }
@@ -119,9 +121,12 @@
       return new Promise(function (resolve, reject) {
         if (!itHas('innerTubePlay')) { reject(new Error('native InnerTube not available (old APK)')); return; }
         var id = 'it' + (++itSeq) + '_' + Date.now();
+        /* v2.4: 30s, not 15s — the player ladder now has 4 clients and the
+           native PLAYER_DEADLINE is 25s; a 15s bridge timeout would cut
+           the ladder short (ANDROID_VR usually answers first anyway). */
         var timer = setTimeout(function () {
-          if (itPending[id]) { delete itPending[id]; reject(new Error('InnerTube timeout 15s (play)')); }
-        }, 15000);
+          if (itPending[id]) { delete itPending[id]; reject(new Error('InnerTube timeout 30s (play)')); }
+        }, 30000);
         itPending[id] = { resolve: resolve, reject: reject, timer: timer, kind: 'play' };
         try {
           window.FluteNative.innerTubePlay(track.videoId, track.title || '', track.uploader || '',
@@ -147,6 +152,15 @@
       var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
     };
     window.__fluteInnerTubeSimilarResult = function (jsonStr) {
+      var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
+    };
+    /* v2.4 RDAMVM radio: spend a saved continuation token for the next
+       batch. Rejects on timeout so the web player falls back to
+       Piped/Invidious related videos. */
+    window.__fluteNativeInnerTubeRadioNext = function (continuation) {
+      return itCall('innerTubeRadioNext', [String(continuation || '')], 'radio-next');
+    };
+    window.__fluteInnerTubeRadioNextResult = function (jsonStr) {
       var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
     };
     window.__fluteInnerTubeProbeResult = function (jsonStr) {

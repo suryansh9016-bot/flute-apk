@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#000000">
-<meta name="description" content="Flute — a clean black & white music player. Search and play music, make playlists, download for offline.">
+<meta name="theme-color" content="#0D0E11">
+<meta name="description" content="Flute — Obsidian Vinyl music player. Search and play music, make playlists, download for offline.">
 <title>Flute — Music</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
@@ -133,7 +133,7 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
 .dl-progress{font-size:12.5px;color:var(--mut);text-align:center;padding:4px 0 0;min-height:18px}
 
 /* toast + sheet */
-#toast{position:fixed;left:50%;bottom:150px;transform:translateX(-50%) translateY(20px);background:#fff;color:#000;font-weight:600;font-size:14px;padding:12px 18px;border-radius:999px;z-index:80;opacity:0;pointer-events:none;transition:.2s;max-width:90vw;text-align:center}
+#toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%) translateY(20px);background:rgba(20,22,26,.92);color:#F5F6F8;border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);font-weight:600;font-size:13.5px;height:40px;display:flex;align-items:center;justify-content:center;padding:0 16px;border-radius:999px;z-index:80;opacity:0;pointer-events:none;transition:.2s;max-width:90vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #sheet{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center}
 #sheet.open{display:flex}
@@ -206,6 +206,125 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
 .lyrics-card .l-head{display:flex;align-items:center;justify-content:space-between}
 .lyrics-card .l-btn{width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;color:#fff}
 @media (min-width:520px){#app{border-left:1px solid var(--line);border-right:1px solid var(--line)}}
+
+/* ---------- v2.3 "Obsidian Vinyl" — UI ONLY, playback logic unchanged ---------- */
+@keyframes spinDisc{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+:root{--bg:#0D0E11;--fg:#F5F6F8;--mut:#9CA3AF;--dim:#6B7280;--card:rgba(255,255,255,.06);--card2:rgba(255,255,255,.09);--line:rgba(255,255,255,.08);--radius:16px;--green:#1ED760;--mint:#34D399;--green-dk:#169c46}
+html,body,#app{height:100dvh;margin:0;overflow:hidden;background:#0D0E11;color:#F5F6F8;font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+#app{max-width:480px;display:flex;flex-direction:column;padding-bottom:0;min-height:0}
+header{position:sticky;top:0;z-index:20;background:rgba(13,14,17,.82);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.view{display:none;flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 16px 100px;animation:fade .18s ease}
+.view.active{display:block}
+h2{color:#F5F6F8}
+h3{color:#E5E7EB}
+.icon-btn{background:var(--card);border:1px solid var(--line)}
+.icon-btn:active{background:var(--card2)}
+/* frosted glass cards */
+.card,.pl-card,.feature{background:var(--card);border:1px solid var(--line);border-radius:16px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.card:active{background:var(--card2)}
+.pl-card{border-radius:16px}
+.feature{border-radius:16px}
+.pill-btn{background:var(--card);border:1px solid var(--line);color:#F5F6F8}
+.pill-btn.primary{background:#fff;color:#000;border-color:#fff}
+.pill-btn.on{background:#fff;color:#000;font-weight:700}
+input.txt{background:var(--card);border:1px solid var(--line);color:#F5F6F8}
+input.txt:focus{border-color:var(--green)}
+.empty{border:1px dashed var(--line);color:var(--mut)}
+/* search: sticky frosted pill 48px + filter chips */
+.searchbar{position:sticky;top:0;z-index:5;background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:999px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);min-height:48px}
+.searchbar-spotify{background:rgba(255,255,255,.06);border:1px solid var(--line)}
+.searchbar-spotify input{color:#F5F6F8}
+.searchbar-spotify input::placeholder{color:var(--dim)}
+.searchbar-spotify .go-btn{background:#fff;color:#000}
+.clear-btn{flex:none;width:36px;height:36px;border-radius:50%;display:none;align-items:center;justify-content:center;color:#9CA3AF;font-size:18px}
+.clear-btn.show{display:flex}
+.chip{border:1px solid var(--line);background:var(--card);color:#E5E7EB}
+.chip.on{background:var(--green);color:#000;border-color:var(--green);font-weight:700}
+.fchip{background:rgba(255,255,255,.08);color:#F5F6F8}
+.fchip.on{background:var(--green);color:#000;font-weight:800}
+/* track rows: crisp 64px, 48x48 thumb, green cached check */
+.track{min-height:64px;border-bottom:1px solid rgba(255,255,255,.05)}
+.track:active{background:var(--card)}
+.thumb{width:48px;height:48px;border-radius:12px}
+.dl-badge{background:var(--green);color:#000;border:2px solid #0D0E11}
+.tdur{font-variant-numeric:tabular-nums}
+.recent-row img{width:48px;height:48px;border-radius:12px}
+.recent-row{border-bottom:1px solid rgba(255,255,255,.05)}
+.rbtn.green{color:var(--green)}
+/* carousels */
+.hscroll,.artist-row,.fchips,.chips{scrollbar-width:none}
+.mix-card img{border-radius:16px}
+.artist-card img{border:1px solid var(--line)}
+/* mini player: floating frosted, spinning 40px disc */
+#mini{bottom:78px}
+.mini-bar{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.08);border-radius:16px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 8px 30px rgba(0,0,0,.7)}
+.mini-bar img#miniArt{width:40px;height:40px;border-radius:50%;animation:spinDisc 18s linear infinite}
+.mini-bar img#miniArt.paused{animation-play-state:paused}
+.mini-prog{background:rgba(255,255,255,.15)}
+.mini-prog i{background:#fff}
+/* bottom nav: minimal 3-tab */
+#nav{background:rgba(13,14,17,.9);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid var(--line)}
+.nav-btn.on{color:#fff}
+.nav-btn.on svg{color:var(--green)}
+/* ---- full player: obsidian + ambient glow + vinyl disc ---- */
+#player{background:#0D0E11;display:none;flex-direction:column;height:100dvh;overflow:hidden}
+#player.open{display:flex}
+.p-glow{position:absolute;top:52px;left:50%;transform:translateX(-50%);width:340px;height:340px;border-radius:50%;background:radial-gradient(circle,var(--disc-glow,rgba(52,211,153,.55)) 0%,transparent 65%);opacity:.22;filter:blur(28px);pointer-events:none;z-index:0}
+.p-head,.p-scroll{position:relative;z-index:1}
+.p-scroll{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 0 40px}
+.p-disc-wrap{display:flex;justify-content:center;padding:4px 0 0}
+.p-disc{position:relative;width:250px;height:250px;margin:16px auto;border-radius:50%;overflow:hidden;flex:none;box-shadow:0 20px 60px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.08);animation:spinDisc 18s linear infinite}
+.p-disc.paused{animation-play-state:paused}
+.p-disc img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;box-shadow:none;max-width:none}
+.p-disc .groove{position:absolute;border:1px solid rgba(255,255,255,.16);border-radius:50%;pointer-events:none}
+.p-disc .g1{inset:4%}.p-disc .g2{inset:11%}.p-disc .g3{inset:18%}.p-disc .g4{inset:26%}
+.p-disc::after{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 210deg,transparent 0deg,rgba(255,255,255,.14) 40deg,transparent 90deg,transparent 180deg,rgba(255,255,255,.09) 230deg,transparent 280deg);pointer-events:none}
+.p-hole{position:absolute;top:50%;left:50%;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;background:#0D0E11;border:2px solid rgba(255,255,255,.25);z-index:3}
+/* strict vertical stack below the disc */
+.p-info{display:flex;align-items:center;gap:12px;padding:6px 26px 0}
+.p-info-text{flex:1;min-width:0}
+.p-info h1{font-size:20px;font-weight:800;line-height:1.3;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p-info p{color:#9CA3AF;font-size:14px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p-like{flex:none;width:48px;height:48px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:24px;color:#F5F6F8}
+.p-like.on{color:var(--green)}
+.p-like:active{transform:scale(1.12)}
+.p-seek{padding:18px 26px 0}
+input[type=range]::-webkit-slider-runnable-track{height:4px;background:linear-gradient(to right,#fff var(--p,0%),rgba(255,255,255,.18) var(--p,0%));border-radius:2px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;border-radius:50%;background:#fff;margin-top:-4px;border:0;box-shadow:0 1px 6px rgba(0,0,0,.5)}
+input[type=range]::-moz-range-track{height:4px;background:rgba(255,255,255,.18);border-radius:2px}
+input[type=range]::-moz-range-progress{height:4px;background:#fff;border-radius:2px}
+input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:0}
+.times{font-size:11px;font-variant-numeric:tabular-nums;color:#9CA3AF}
+.p-ctrl{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:18px 26px 6px}
+.p-ctrl button{width:56px;height:56px}
+.p-ctrl .big{width:62px;height:62px;background:#fff;color:#000}
+.p-ctrl .big svg{width:28px;height:28px}
+.p-ctrl .side{width:48px;height:48px;color:#9CA3AF}
+.p-ctrl .side.on{color:var(--green)}
+.p-ctrl .side.on svg{stroke:var(--green)}
+.p-actions{display:flex;justify-content:center;gap:10px;padding:8px 20px 4px;flex-wrap:wrap}
+.p-actions .pill-btn{display:flex;align-items:center;gap:7px}
+.p-actions .pill-btn.on{background:#fff;color:#000;font-weight:700}
+/* player bottom tabs: Lyrics / Up Next — one panel at a time, never crammed */
+.p-tabs{display:flex;gap:8px;padding:14px 20px 0}
+.p-tab{flex:1;min-height:44px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:#E5E7EB;font-size:14px;font-weight:600}
+.p-tab.on{background:#fff;color:#000;font-weight:700;border-color:#fff}
+.p-panel{padding:12px 20px 10px}
+.p-queue{flex:none;overflow:visible;padding:0;min-height:0}
+.p-queue h3{margin:8px 0 4px}
+.lyrics-card{margin:0;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.08);border-radius:16px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);padding:16px;min-height:120px}
+.lyrics-card h4{font-size:19px;font-weight:800;color:#F5F6F8}
+.lyrics-card p{color:#D1D5DB;font-size:15px;line-height:1.6;margin-top:10px}
+.lyrics-card .l-btn{background:rgba(255,255,255,.08)}
+/* library tabs */
+.lib-tabs{display:flex;gap:8px;overflow-x:auto;padding:4px 2px 12px;scrollbar-width:none}
+/* toast + sheet: frosted dark (toast keeps its own dark frosted rule above) */
+#sheet{background:rgba(0,0,0,.6)}
+.sheet-box{background:#14161A;border:1px solid var(--line);border-bottom:0}
+.sheet-box .card{background:var(--card)}
+.inst-row{border-bottom:1px solid rgba(255,255,255,.06)}
+.diag-log{background:#0D0E11;border:1px solid var(--line);color:#D1D5DB}
+@media (min-width:520px){#app{border-left:1px solid var(--line);border-right:1px solid var(--line)}}
 </style>
 </head>
 <body>
@@ -233,8 +352,9 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
     <div class="chips" id="quickChips"></div>
     <div id="homeGridSec"><div class="pl-grid" id="homePlGrid"></div></div>
     <div id="homeFeaturedSec"><div id="homeFeatured" style="margin-top:14px"></div></div>
-    <div id="homeMixesSec"><h3 style="margin-top:22px">Your top mixes</h3><div class="hscroll" id="homeMixes"></div></div>
+    <div id="homeMixesSec"><h3 style="margin-top:22px">Quick Picks</h3><div class="hscroll" id="homeMixes"></div></div>
     <div id="homeArtistsSec" style="display:none"><h3 style="margin-top:22px">Artists</h3><div class="artist-row" id="homeArtists"></div></div>
+    <div id="homeRecentSec"><h3 style="margin-top:22px">Recently Played</h3><div class="hscroll" id="homeRecentCarousel"></div></div>
     <div id="homePopularSec"><div id="homeContent"><div class="center">Loading trending music…</div></div></div>
     <div id="historyWrap"></div>
   </main>
@@ -244,7 +364,15 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
     <div class="searchbar searchbar-spotify" role="search">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#555" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       <input id="searchInput" type="search" placeholder="What do you want to listen to?" enterkeyhint="search" autocomplete="off">
+      <button class="clear-btn" id="searchClear" aria-label="Clear search">×</button>
       <button class="go-btn" id="searchGo">Search</button>
+    </div>
+    <div class="fchips" id="searchFilters" role="tablist" aria-label="Search filter">
+      <button class="fchip on" data-sfilter="all">All</button>
+      <button class="fchip" data-sfilter="songs">Songs</button>
+      <button class="fchip" data-sfilter="albums">Albums</button>
+      <button class="fchip" data-sfilter="artists">Artists</button>
+      <button class="fchip" data-sfilter="cached">Cached</button>
     </div>
     <div id="searchRecentsSec"><h3 style="margin-top:20px">Recents</h3><div id="searchRecents"></div></div>
     <div class="chips" id="searchChips"></div>
@@ -254,10 +382,15 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
   <!-- LIBRARY -->
   <main class="view" id="view-library">
     <h2>Your Library</h2>
+    <div class="lib-tabs" role="tablist" aria-label="Library sections">
+      <button class="fchip on" id="libTabPlaylists" data-libtab="playlists">Playlists</button>
+      <button class="fchip" id="libTabCached" data-libtab="cached">Downloads · Cached</button>
+    </div>
     <div class="grid2" style="margin-bottom:6px">
       <button class="card" id="installCard"><b>⬇ Install Flute</b><span>Add to home screen for background play &amp; lock-screen controls.</span></button>
       <button class="card" id="dlCard"><b>Downloads</b><span id="dlCount">0 songs saved offline</span></button>
     </div>
+    <div id="libPlaylistsSec">
     <h3>Playlists</h3>
     <div id="playlistList"></div>
     <div style="display:flex;gap:8px;margin-top:12px">
@@ -266,8 +399,12 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
     </div>
     <h3>Recently played</h3>
     <div id="recentList"><div class="empty">Nothing played yet. Search a song and tap play.</div></div>
-    <h3>Downloads</h3>
+    </div>
+    <div id="libDownloadsSec" style="display:none">
+    <h3>Downloads · Cached</h3>
+    <p class="hint" style="margin-bottom:10px">Offline-ready tracks on this device — green ✓ means saved. Tap one to play it without any server.</p>
     <div id="downloadList"><div class="empty">No downloads yet. Tap ⬇ on a song to save it offline.</div></div>
+    </div>
   </main>
 </div>
 
@@ -280,23 +417,24 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
   <button class="mini-btn" id="miniNext" aria-label="Next"><svg width="26" height="26" viewBox="0 0 24 24" fill="#fff"><path d="M16 5h2v14h-2zM4 5v14l10.5-7z"/></svg></button>
 </div></div></div>
 
-<!-- BOTTOM NAV — Spotify-style: Home / Search / Your Library / Create -->
+<!-- BOTTOM NAV — v2.3: 3 tabs only (Home / Search / Library); Create lives in Library -->
 <nav id="nav"><div class="inner">
   <button class="nav-btn on" data-view="home"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 9-8 9 8"/><path d="M5 10v10h14V10"/></svg>Home</button>
   <button class="nav-btn" data-view="search"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Search</button>
   <button class="nav-btn" data-view="library"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 1 0 4 14.5c.5 0 1 .15 1.4.42V4l11-2.5V15"/><circle cx="6.5" cy="17.5" r="1.4"/></svg>Your Library</button>
-  <button class="nav-btn" id="navCreate" aria-label="Create playlist"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Create</button>
 </div></nav>
 
 <!-- FULL PLAYER -->
 <div id="player" role="dialog" aria-label="Now playing">
+  <div class="p-glow" id="pGlow" aria-hidden="true"></div>
   <div class="p-head">
     <button class="icon-btn" id="pClose" aria-label="Close player"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
     <span>Now Playing</span>
     <button class="icon-btn" id="pMenu" aria-label="More options"><svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>
   </div>
-  <div class="p-art"><img id="pArt" src="" alt="Album art"></div>
-  <div class="p-info"><h1 id="pTitle">—</h1><p id="pArtist">—</p></div>
+  <div class="p-scroll" id="pScroll">
+  <div class="p-disc-wrap"><div class="p-disc" id="pDisc"><img id="pArt" src="" alt="Album art"><span class="groove g1"></span><span class="groove g2"></span><span class="groove g3"></span><span class="groove g4"></span><span class="p-hole"></span></div></div>
+  <div class="p-info"><div class="p-info-text"><h1 id="pTitle">—</h1><p id="pArtist">—</p></div><button class="p-like" id="pLike" aria-label="Like">♡</button></div>
   <div class="p-seek">
     <input type="range" id="seek" min="0" max="100" value="0" step="0.1" aria-label="Seek">
     <div class="times"><span id="tCur">0:00</span><span id="tTot">0:00</span></div>
@@ -308,11 +446,17 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
     <button id="pNext" aria-label="Next"><svg width="34" height="34" viewBox="0 0 24 24" fill="#fff"><path d="M16 5h2v14h-2zM4 5v14l10.5-7z"/></svg></button>
     <button class="side" id="pRepeat" aria-label="Repeat"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg></button>
   </div>
-  <div class="p-device">
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
-    <span>This device</span>
-    <button class="dev-btn" id="pShare" aria-label="Share"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg></button>
+  <div class="p-actions">
+    <button class="pill-btn" id="pDl">⬇ Download</button>
+    <button class="pill-btn" id="pAdd">＋ Playlist</button>
+    <button class="pill-btn" id="pShare">Share</button>
   </div>
+  <div class="dl-progress" id="dlProgress"></div>
+  <div class="p-tabs" role="tablist" aria-label="Now playing panels">
+    <button class="p-tab on" id="pTabQueue" role="tab">Up Next</button>
+    <button class="p-tab" id="pTabLyrics" role="tab">Lyrics</button>
+  </div>
+  <div class="p-panel" id="pPanelLyrics" style="display:none">
   <div class="lyrics-card" id="lyricsCard">
     <div class="l-head"><h4>Lyrics</h4>
       <span style="display:flex;gap:8px">
@@ -322,25 +466,46 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
     </div>
     <p id="lyricsText">Lyrics not available for this song yet.</p>
   </div>
-  <div class="p-actions">
-    <button class="pill-btn" id="pLike">♡ Like</button>
-    <button class="pill-btn" id="pDl">⬇ Download</button>
-    <button class="pill-btn" id="pAdd">＋ Playlist</button>
   </div>
-  <div class="dl-progress" id="dlProgress"></div>
+  <div class="p-panel" id="pPanelQueue">
   <div class="p-queue"><h3>Up next</h3><div id="queueList"></div>
   <h3 id="similarTitle" style="display:none">Similar songs</h3><div id="similarList"></div>
   <div style="display:flex;gap:8px;margin-top:14px"><button class="pill-btn primary" id="playSimilarBtn" style="flex:1">▶ Play similar</button><button class="pill-btn" id="radioBtn" style="flex:1">Radio: On</button></div>
-  <p class="hint" style="margin-top:10px">Radio keeps playing similar songs when the queue runs out. Similar songs come from InnerTube first, then Last.fm (if you add a key in Settings), Piped and Invidious — each row says where it came from.</p></div>
+  <p class="hint" style="margin-top:10px">Radio keeps playing similar songs when the queue runs out. Similar songs come from YouTube Music radio (RDAMVM) first, then Piped and Invidious — each row says where it came from. Last.fm is tried too if you add a key in Settings, but Last.fm similar songs now need a Pro subscription, so Flute never waits on it.</p></div>
+  </div>
+  </div>
 </div>
 
 <!-- SETTINGS / MORE SHEET -->
 <div id="sheet"><div class="sheet-box" id="sheetBox"></div></div>
 <div id="toast"></div>
 <audio id="audio" preload="metadata" playsinline></audio>
+<div id="ytWrap" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;overflow:hidden" aria-hidden="true"><div id="ytPlayer"></div></div>
 <script>
 "use strict";
-/* Flute v2.2 — black & white YouTube-music player, InnerTube FIRST (RiMusic style).
+/* Flute v2.4 (2026-12-03) — "no playable stream" fix. UI is v2.3 Obsidian Vinyl, unchanged.
+   (1) InnerTube ladder ANDROID_VR -> ANDROID_MUSIC -> ANDROID -> IOS (native + web
+   attempt); ANDROID_VR returns direct unencrypted itag 251/140 most reliably.
+   (2) Alternate-upload retry: if a videoId has no playable stream, search
+   "{cleanTitle} {artist} audio" and try the 2nd/3rd matches (Topic/Official Audio).
+   (3) Browser fallback: hidden YouTube IFrame player (YT.Player) when every stream
+   candidate fails. (4) Error toast is now a compact dark frosted pill (40px).
+   (5) Last.fm: VERIFIED 2026-12-03 — key is valid (auth works) but track.getSimilar,
+   artist.getSimilar and artist.getTopTracks all return HTTP 403 error 33 "Pro
+   Required": since 1 Dec 2026 Last.fm similar songs need a Pro subscription
+   (~$5/mo). The key field stays in Settings and is tried if present, but Last.fm
+   NEVER blocks the queue: YouTube /next + Piped/Invidious related are the
+   primary similar source, and a 403 disables Last.fm for the session.
+   Do NOT bundle any API key.
+/* Flute v2.3 "Obsidian Vinyl" (2026-12-03) — UI ONLY. Playback logic is v2.2 unchanged
+   (InnerTube FIRST, Piped/Invidious fallback, candidate walking, radio/similar,
+   Last.fm key, IndexedDB downloads, Media Session, Diagnostics).
+   v2.3 fixes the Now Playing pile-up from the user screenshot (title/art/progress
+   overlaid on the art, Lyrics + pills + Up Next jammed on one non-scrolling
+   viewport, queue sliced in half): vinyl disc centrepiece, strict vertical stack,
+   Lyrics / Up Next as bottom tabs inside a scrollable player, 3-tab nav, frosted
+   obsidian glass throughout. See the v2.3 block at the end of the <style>.
+   Flute v2.2 — black & white YouTube-music player, InnerTube FIRST (RiMusic style).
    v2.2 ("server not connect" fix, 2026-12-03): InnerTube is no longer tried
    serially first (that hung every search/play up to 48-72s when
    music.youtube.com was slow/blocked, before Piped was even tried). All
@@ -594,7 +759,9 @@ const IT_HOSTS=['https://music.youtube.com/youtubei/v1/','https://www.youtube.co
 const IT_CLIENTS={
   WEB_REMIX:{clientName:'WEB_REMIX',clientVersion:'1.20250407.01.00',clientNameHeader:'67',ua:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'},
   ANDROID_MUSIC:{clientName:'ANDROID_MUSIC',clientVersion:'6.42.55',clientNameHeader:'71',ua:'com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip'},
-  ANDROID:{clientName:'ANDROID',clientVersion:'19.29.1',clientNameHeader:'3',ua:'com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip'}
+  ANDROID:{clientName:'ANDROID',clientVersion:'19.29.1',clientNameHeader:'3',ua:'com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip'},
+  ANDROID_VR:{clientName:'ANDROID_VR',clientVersion:'1.56.40',clientNameHeader:'54',ua:'com.google.android.apps.youtube.vr/1.56.40 (Linux; U; Android 13; Pixel 7) gzip'},
+  IOS:{clientName:'IOS',clientVersion:'19.29.1',clientNameHeader:'5',ua:'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)'}
 };
 let lastInnerTube={tried:false,ok:false,client:'',detail:''};
 function itContext(client){return{context:{client:{clientName:client.clientName,clientVersion:client.clientVersion,hl:'en',gl:'US',platform:'DESKTOP'}}}}
@@ -677,7 +844,9 @@ async function innerTubeSearchWeb(q){
 async function innerTubePlayerWeb(videoId){
   lastInnerTube={tried:true,ok:false,client:'',detail:''};
   backendState('innertube','checking',null,'resolving stream…');
-  const attempts=['ANDROID_MUSIC','ANDROID','WEB_REMIX'].map(async name=>{
+  /* v2.4 ladder: ANDROID_VR first (direct unencrypted 251/140 most reliably),
+     then ANDROID_MUSIC, ANDROID, IOS. WEB_REMIX is out: most likely SABR-only. */
+  const attempts=['ANDROID_VR','ANDROID_MUSIC','ANDROID','IOS'].map(async name=>{
     const res=await innerTubePost('player',{videoId,contentCheckOk:true,racyCheckOk:true,playbackContext:{contentPlaybackContext:{html5Preference:'HTML5_PREF_WANTS',signatureTimestamp:20110}}},IT_CLIENTS[name],5000);
     const picked=itPickAudio(res,name);
     if(!picked.url)throw new Error(name+': '+(picked.playabilityStatus||'')+' '+(picked.error||''));
@@ -694,15 +863,42 @@ async function innerTubePlayerWeb(videoId){
     throw new Error('InnerTube player failed — all clients failed');
   }
 }
+/* v2.4 — RDAMVM Song Radio (RiMusic/Kreate method): POST /next with
+   clientName WEB_REMIX, videoId AND playlistId 'RDAMVM'+videoId, parse
+   playlistPanelRenderer.contents for YouTube Music's curated radio tracks
+   (current song skipped), and keep the continuation token so the queue can
+   be topped up forever (see fetchRadioMore). */
+function itRadioContinuation(res){
+  const cds=itCollect(res,'nextContinuationData');
+  for(const c of cds){if(c.continuation)return c.continuation;}
+  return null;
+}
+function itRadioTracks(res,videoId){
+  return itCollect(res,'playlistPanelVideoRenderer').map(v=>({videoId:v.videoId||'',title:itRunsText(v.title),uploader:itRunsText(v.shortBylineText),views:null,duration:0,thumbnail:itLastThumb(v.thumbnail),src:'InnerTube'})).filter(t=>t.videoId&&t.videoId!==videoId).slice(0,20);
+}
 async function innerTubeSimilarWeb(videoId){
   const attempts=['WEB_REMIX','ANDROID_MUSIC'].map(async name=>{
     const res=await innerTubePost('next',{videoId,playlistId:'RDAMVM'+videoId},IT_CLIENTS[name],5000);
-    const items=itCollect(res,'playlistPanelVideoRenderer').map(v=>({videoId:v.videoId||'',title:itRunsText(v.title),uploader:itRunsText(v.shortBylineText),views:null,duration:0,thumbnail:itLastThumb(v.thumbnail),src:'InnerTube'})).filter(t=>t.videoId).slice(0,20);
+    const items=itRadioTracks(res,videoId);
     if(!items.length)throw new Error(name+': 0 results');
-    return{tracks:items,clientUsed:name};
+    return{tracks:items,continuation:itRadioContinuation(res),clientUsed:name};
   });
   try{return await Promise.any(attempts);}
   catch(e){diag('InnerTube /next FAIL (all clients): '+classifyNetError(e));throw new Error('InnerTube /next failed');}
+}
+/* Next radio batch: POST /next with just {continuation}. The response
+   carries more playlistPanelVideoRenderer items under
+   onResponseReceivedActions[].appendContinuationItemsAction.continuationItems
+   plus a fresh continuation token. */
+async function innerTubeNextContinuationWeb(continuation){
+  const attempts=['WEB_REMIX','ANDROID_MUSIC'].map(async name=>{
+    const res=await innerTubePost('next',{continuation},IT_CLIENTS[name],5000);
+    const items=itRadioTracks(res,'');
+    if(!items.length)throw new Error(name+': 0 results');
+    return{tracks:items,continuation:itRadioContinuation(res),clientUsed:name};
+  });
+  try{return await Promise.any(attempts);}
+  catch(e){diag('InnerTube /next continuation FAIL: '+classifyNetError(e));throw new Error('InnerTube radio continuation failed');}
 }
 /* One helper for "try InnerTube anywhere first": native in the APK,
    web attempt in a browser. Returns {tracks, clientUsed} or throws. */
@@ -714,9 +910,17 @@ async function searchInnerTubeAny(q){
 }
 async function similarInnerTubeAny(videoId){
   if(typeof window.__fluteNativeInnerTubeSimilar==='function'){
-    try{const o=await window.__fluteNativeInnerTubeSimilar(videoId);if(o.tracks&&o.tracks.length)return o.tracks.map(t=>({...t,src:'InnerTube'}));}catch(e){diag('native InnerTube similar failed: '+(e.message||e));}
+    try{const o=await window.__fluteNativeInnerTubeSimilar(videoId);if(o.tracks&&o.tracks.length)return{tracks:o.tracks.map(t=>({...t,src:'InnerTube'})),continuation:o.continuation||null,clientUsed:o.clientUsed||'native'};}catch(e){diag('native InnerTube similar failed: '+(e.message||e));}
   }
-  const o=await innerTubeSimilarWeb(videoId);return o.tracks;
+  return innerTubeSimilarWeb(videoId);
+}
+/* Next radio batch, native first (APK) then web attempt. Returns
+   {tracks, continuation, clientUsed} or throws. */
+async function radioContinuationInnerTubeAny(continuation){
+  if(typeof window.__fluteNativeInnerTubeRadioNext==='function'){
+    try{const o=await window.__fluteNativeInnerTubeRadioNext(continuation);if(o.tracks&&o.tracks.length)return{tracks:o.tracks.map(t=>({...t,src:'InnerTube'})),continuation:o.continuation||null,clientUsed:o.clientUsed||'native'};}catch(e){diag('native radio continuation failed: '+(e.message||e));}
+  }
+  return innerTubeNextContinuationWeb(continuation);
 }
 
 /* ---------- helpers ---------- */
@@ -726,6 +930,63 @@ const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;'
 const vidOf=t=>t.videoId||(t.url||'').split('v=')[1]||'';
 const thumbOf=t=>t.thumbnail||t.thumbnailUrl||'';
 function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>el.classList.remove('show'),2400);}
+/* ---------- v2.4: hidden YouTube IFrame player (browser fallback) ----------
+   When native InnerTube + every Piped/Invidious candidate fails, the web
+   player can still play through YouTube's own embed player (YT.Player) —
+   it is not subject to the CORS block on InnerTube fetch, and YouTube
+   does not block its own embeds the way it blocks Piped's extraction.
+   The player is a 1x1 iframe off-screen; its state is wired into the
+   existing controls (play/pause/seek/progress/ended). Loaded only when
+   needed, never at boot. */
+let ytApiPromise=null,ytPlayer=null,ytActive=false,ytTriedFor='';
+function loadYTAPI(){
+  if(ytApiPromise)return ytApiPromise;
+  ytApiPromise=new Promise((res,rej)=>{
+    if(window.YT&&window.YT.Player){res();return;}
+    const prev=window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady=()=>{try{if(prev)prev();}catch(e){}res();};
+    const sc=document.createElement('script');sc.src='https://www.youtube.com/iframe_api';
+    sc.onerror=()=>rej(new Error('YT IFrame API failed to load'));
+    document.head.appendChild(sc);
+    setTimeout(()=>rej(new Error('YT IFrame API timeout 15s')),15000);
+  });
+  return ytApiPromise;
+}
+function ytStop(){if(ytPlayer&&ytActive){try{ytPlayer.stopVideo();}catch(e){}}ytActive=false;}
+async function ytPlayVideo(videoId){
+  if(!videoId)return false;
+  try{
+    await loadYTAPI();
+    if(!ytPlayer){
+      ytPlayer=new YT.Player('ytPlayer',{width:'1',height:'1',playerVars:{playsinline:1,rel:0,modestbranding:1},events:{
+        onStateChange:(e)=>{
+          if(!ytActive)return;
+          if(e.data===YT.PlayerState.PLAYING)setPlayIcons(true);
+          else if(e.data===YT.PlayerState.PAUSED)setPlayIcons(false);
+          else if(e.data===YT.PlayerState.ENDED){if(repeatMode===2){try{ytPlayer.seekTo(0,true);ytPlayer.playVideo();}catch(err){}}else nextTrack();}
+        },
+        onError:(e)=>{
+          diag('YT IFrame player error '+(e&&e.data));
+          ytActive=false;setPlayIcons(false);
+          if(qi+1<queue.length)playIndex(qi+1);else radioNext(true);
+        }
+      }});
+      await new Promise((res)=>{const iv=setInterval(()=>{try{if(ytPlayer&&typeof ytPlayer.loadVideoById==='function'){clearInterval(iv);res();}}catch(e){}},100);setTimeout(()=>{clearInterval(iv);res();},5000);});
+    }
+    try{audio.pause();}catch(e){}
+    ytPlayer.loadVideoById(videoId);ytActive=true;setPlayIcons(true);
+    diag('playing via hidden YouTube IFrame player: '+videoId);
+    return true;
+  }catch(e){diag('YT IFrame fallback failed: '+(e.message||e));ytActive=false;return false;}
+}
+/* YT progress ticker: the <audio> element doesn't advance while YT plays. */
+setInterval(()=>{
+  if(!ytActive||!ytPlayer)return;
+  try{
+    const d=ytPlayer.getDuration(),c=ytPlayer.getCurrentTime();
+    if(d>0){const p=c/d*100;$('#seek').value=p;$('#seek').style.setProperty('--p',p+'%');$('#miniProg').style.width=p+'%';$('#tCur').textContent=fmtDur(c);$('#tTot').textContent=fmtDur(d);}
+  }catch(e){}
+},1000);
 function normItem(it){return{videoId:vidOf(it),title:it.title||'Unknown title',uploader:it.uploaderName||it.uploader||'Unknown artist',views:it.views,duration:it.duration,thumbnail:thumbOf(it),uploadedDate:it.uploadedDate};}
 
 /* ---------- local storage ---------- */
@@ -753,11 +1014,13 @@ async function refreshDownloads(){try{downloaded=new Set(await idb.keys());}catc
 /* ---------- player state ---------- */
 let queue=[],qi=-1,current=null,streamCache={},isSeeking=false;
 let shuffleOn=false,repeatMode=0; /* repeat: 0 off, 1 all, 2 one */
-const PLAYER_TINTS=['linear-gradient(180deg,#123a4a 0%,#0b1f2a 38%,#000 78%)','linear-gradient(180deg,#1d3a2a 0%,#0e2418 38%,#000 78%)','linear-gradient(180deg,#3a1d3a 0%,#241028 38%,#000 78%)','linear-gradient(180deg,#3a2a12 0%,#241a0b 38%,#000 78%)','linear-gradient(180deg,#1d2a5a 0%,#101736 38%,#000 78%)'];
-function setPlayerTint(id){let h=0;const s=String(id||'');for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;$('#player').style.background=PLAYER_TINTS[h%PLAYER_TINTS.length];}
+/* v2.3: no more teal/purple gradients — the player stays obsidian #0D0E11 and only
+   the ambient glow behind the disc is tinted, from the same track-id hash. */
+const PLAYER_TINTS=['rgba(52,211,153,.55)','rgba(30,215,96,.5)','rgba(167,139,250,.5)','rgba(251,191,36,.5)','rgba(96,165,250,.5)','rgba(244,114,182,.45)'];
+function setPlayerTint(id){let h=0;const s=String(id||'');for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;const pl=$('#player');if(pl)pl.style.setProperty('--disc-glow',PLAYER_TINTS[h%PLAYER_TINTS.length]);}
 function renderLyrics(){const el=$('#lyricsText');if(!el)return;el.textContent=(current&&current.lyrics)?current.lyrics:'Lyrics not available for this song yet.';}
 const playIco='<path d="M8 5v14l11-7z"/>',pauseIco='<path d="M6 5h14v3H6zM6 13h14v3H6z" transform="rotate(90 12 12)"/>';
-function setPlayIcons(playing){$('#miniPlayIco').innerHTML=playing?pauseIco:playIco;$('#pPlayIco').innerHTML=playing?pauseIco:playIco;$('#pPlayIco').setAttribute('fill','#000');}
+function setPlayIcons(playing){$('#miniPlayIco').innerHTML=playing?pauseIco:playIco;$('#pPlayIco').innerHTML=playing?pauseIco:playIco;$('#pPlayIco').setAttribute('fill','#000');/* v2.3: vinyl disc spins while playing, freezes in place when paused (no snap-back) */const d=$('#pDisc');if(d)d.classList.toggle('paused',!playing);const m=$('#miniArt');if(m)m.classList.toggle('paused',!playing);}
 
 /* Piped: collect EVERY usable shape from EVERY instance that answers, plus
    its relatedStreams (used for Similar songs). v1.1 took only the first
@@ -870,22 +1133,68 @@ async function tryNextCandidate(reason){
 window.__fluteTryNextCandidate=function(reason){tryNextCandidate(reason||'native player error');};
 /* Called by the bridge when the native queue runs out (radio continues). */
 window.__fluteRadioNext=function(){radioNext();};
-function playFailedSkip(e){
+async function playFailedSkip(e){
   const t=current;const tried=lastStreamErrors.length?lastStreamErrors.join(' | '):(curCandidates.length?curCandidates.map(c=>c.backend+'/'+c.shape).join(', '):'no stream URLs found');
-  diag('PLAY FAILED “'+(t?t.title:'?')+'”: '+(e.message||e)+' — tried: '+tried);
+  diag('PLAY FAILED \u201c'+(t?t.title:'?')+'\u201d: '+(e.message||e)+' — tried: '+tried);
   /* v2.2: say whether this was "no stream for this song" or "no server
      reachable at all" — the two need different fixes from the user. */
   const v=backendVerdict();
   const why=v.ok?' — search works ('+v.text+'), this song just has no playable stream':(navigator.onLine?' — no server reachable from this phone (see Diagnostics)':' — phone is offline');
-  toast('“'+(t?t.title:'song')+'” won’t play'+why.slice(0,90)+' — playing next…');
+  /* v2.4: last resort — hidden YouTube IFrame player. Once per track. */
+  if(t&&ytTriedFor!==vidOf(t)){
+    ytTriedFor=vidOf(t);
+    toast('Trying YouTube player\u2026');
+    if(await ytPlayVideo(vidOf(t))){toast('Playing via YouTube player');return;}
+  }
+  toast('\u201c'+(t?t.title:'song')+'\u201d won\u2019t play'+why.slice(0,90)+' — playing next\u2026');
   setPlayIcons(false);
   // Don't stop dead: next song in the queue, else a similar song (radio).
   if(qi+1<queue.length){playIndex(qi+1);return;}
-  radioNext(true).then(ok=>{if(!ok)setTimeout(()=>toast('That song won’t play on any server right now — try another song'),2600);});
+  radioNext(true).then(ok=>{if(!ok)setTimeout(()=>toast('That song won\u2019t play on any server right now — try another song'),2600);});
+}
+/* v2.4: alternate-upload retry — if the first videoId has no playable stream,
+   search "{cleanTitle} {artist} audio" and try the 2nd/3rd matches (usually
+   Topic / Official Audio uploads). Once per track (altTriedFor guard).
+   current/queue are only swapped AFTER an alternate actually plays, so a
+   failed retry never corrupts the original track. */
+let altTriedFor='';
+function swapCurrentTo(alt){
+  current=alt;if(qi>=0)queue[qi]=alt;
+  $('#miniArt').src=thumbOf(alt);$('#miniTitle').textContent=alt.title;$('#miniArtist').textContent=alt.uploader;
+  $('#pArt').src=thumbOf(alt);$('#pTitle').textContent=alt.title;$('#pArtist').textContent=alt.uploader;
+  setPlayerTint(vidOf(alt));renderLyrics();updateLikeBtn();updateDlBtn();setMediaSession();
+}
+async function tryAlternateUploads(t){
+  const id=vidOf(t);if(!id||altTriedFor===id)return false;altTriedFor=id;
+  const q=cleanTitleForLfm(t.title)+' '+cleanArtistForLfm(t.uploader)+' audio';
+  diag('alternate upload retry: searching "'+q+'"');
+  let alts=[];
+  try{
+    const res=await searchInnerTubeAny(q);
+    alts=(res.tracks||[]).filter(x=>x.videoId&&x.videoId!==id).slice(0,2);
+  }catch(e){diag('alternate upload search failed: '+(e.message||e));return false;}
+  for(const alt of alts){
+    diag('alternate upload: trying '+alt.videoId+' "'+alt.title+'"');
+    if(typeof window.__fluteNativeInnerTubePlay==='function'){
+      try{
+        const served=await window.__fluteNativeInnerTubePlay(alt);
+        swapCurrentTo(alt);
+        window.__fluteBackendUsed='InnerTube \u00b7 '+(served&&served.backend?served.backend:'?');
+        diag('alternate upload played via native InnerTube: '+window.__fluteBackendUsed);
+        setPlayIcons(true);return true;
+      }catch(e){diag('alternate upload native failed: '+(e.message||e));}
+    }
+    try{
+      const cands=await resolveStreamCandidates(alt.videoId);
+      if(cands.length){curCandidates=cands;if(await playCandidate(0,true,'auto')){swapCurrentTo(alt);return true;}}
+    }catch(e){diag('alternate upload candidates failed: '+(e.message||e));}
+  }
+  return false;
 }
 async function playIndex(i,autostart){
   if(!queue.length||i<0||i>=queue.length)return;
   qi=i;current=queue[i];
+  ytStop(); /* v2.4: stop the hidden YouTube player when a normal track starts */
   const id=vidOf(current);
   $('#mini').classList.add('show');
   $('#miniArt').src=thumbOf(current);$('#miniTitle').textContent=current.title;$('#miniArtist').textContent=current.uploader;
@@ -908,8 +1217,10 @@ async function playIndex(i,autostart){
       window.__fluteBackendUsed='InnerTube · '+(served&&served.backend?served.backend:'?');
       diag('played via native InnerTube: '+window.__fluteBackendUsed);
       setPlayIcons(true);return;
-    }catch(e){diag('native InnerTube play failed: '+(e.message||e)+' — falling back to Piped/Invidious candidates');}
+    }catch(e){diag('native InnerTube play failed: '+(e.message||e)+' — trying alternate uploads, then Piped/Invidious candidates');}
   }
+  /* v2.4: alternate-upload retry before the Piped/Invidious candidate list. */
+  if(await tryAlternateUploads(current))return;
   try{
     const cands=await resolveStreamCandidates(id);
     if(!cands.length)throw new Error('No stream: '+(lastStreamErrors.join(' | ')||'all backends failed'));
@@ -918,8 +1229,8 @@ async function playIndex(i,autostart){
   }catch(e){diag('play failed '+id+': '+(e.message||e));playFailedSkip(e);}
 }
 function playTrack(track,list){if(list&&list.length){queue=list.slice();qi=list.indexOf(track);}else{queue=[track];qi=0;}playIndex(qi);}
-function togglePlay(){if(!current)return;if(audio.paused){audio.play().catch(()=>toast('Tap play again — browser needs a tap first'));setPlayIcons(true);}else{audio.pause();setPlayIcons(false);}}
-function nextTrack(){if(!queue.length)return;if(shuffleOn&&queue.length>1){let n=qi;while(n===qi)n=Math.floor(Math.random()*queue.length);playIndex(n);return;}if(qi+1<queue.length){playIndex(qi+1);}else if(radioOn){radioNext();}else{playIndex(0);}}
+function togglePlay(){if(!current)return;if(ytActive&&ytPlayer){try{const st=ytPlayer.getPlayerState();if(st===YT.PlayerState.PLAYING){ytPlayer.pauseVideo();setPlayIcons(false);}else{ytPlayer.playVideo();setPlayIcons(true);}}catch(e){}return;}if(audio.paused){audio.play().catch(()=>toast('Tap play again — browser needs a tap first'));setPlayIcons(true);}else{audio.pause();setPlayIcons(false);}}
+function nextTrack(){if(!queue.length)return;if(shuffleOn&&queue.length>1){let n=qi;while(n===qi)n=Math.floor(Math.random()*queue.length);playIndex(n);return;}if(qi+1<queue.length){playIndex(qi+1);}else if(radioOn){radioNext();}else{playIndex(0);}maybeTopUpRadio();}
 function prevTrack(){if(!queue.length)return;if(audio.currentTime>3){audio.currentTime=0;return;}playIndex((qi-1+queue.length)%queue.length);}
 
 audio.addEventListener('play',()=>setPlayIcons(true));
@@ -928,7 +1239,7 @@ audio.addEventListener('ended',()=>{if(repeatMode===2&&current){audio.currentTim
 audio.addEventListener('timeupdate',()=>{
   if(!audio.duration||isSeeking)return;
   const p=audio.currentTime/audio.duration*100;
-  $('#seek').value=p;$('#miniProg').style.width=p+'%';$('#tCur').textContent=fmtDur(audio.currentTime);
+  $('#seek').value=p;$('#seek').style.setProperty('--p',p+'%');$('#miniProg').style.width=p+'%';$('#tCur').textContent=fmtDur(audio.currentTime);
   if('mediaSession' in navigator&&navigator.mediaSession.setPositionState){try{navigator.mediaSession.setPositionState({duration:audio.duration,playbackRate:1,position:audio.currentTime});}catch(e){}}
 });
 audio.addEventListener('loadedmetadata',()=>{$('#tTot').textContent=fmtDur(audio.duration||current?.duration||0);});
@@ -942,8 +1253,8 @@ audio.addEventListener('error',()=>{
   const code=audio.error?('audio error code '+audio.error.code):'audio load error';
   tryNextCandidate(code+' on '+(lastStreamAttempt||audio.src.slice(0,60)));
 });
-$('#seek').addEventListener('input',e=>{isSeeking=true;$('#tCur').textContent=fmtDur(audio.duration*(e.target.value/100)||0);});
-$('#seek').addEventListener('change',e=>{if(audio.duration){audio.currentTime=audio.duration*(e.target.value/100);}isSeeking=false;});
+$('#seek').addEventListener('input',e=>{isSeeking=true;const d=(ytActive&&ytPlayer)?(ytPlayer.getDuration()||0):audio.duration;$('#tCur').textContent=fmtDur(d*(e.target.value/100)||0);});
+$('#seek').addEventListener('change',e=>{if(ytActive&&ytPlayer){try{ytPlayer.seekTo((ytPlayer.getDuration()||0)*(e.target.value/100),true);}catch(err){}}else if(audio.duration){audio.currentTime=audio.duration*(e.target.value/100);}isSeeking=false;});
 
 /* ---------- Media Session (lock-screen / notification controls) ---------- */
 function setMediaSession(){
@@ -966,7 +1277,7 @@ function trackRow(t,list){
   const id=vidOf(t)||(t.lfm?('lfm:'+t.title+'|'+t.uploader):'');if(!id)return'';
   const dl=downloaded.has(id)?'flex':'none';
   return `<button class="track ${current&&vidOf(current)===id?'playing':''}" data-id="${esc(id)}">
-    <span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"><span class="dl-badge" style="display:${dl}">↓</span></span>
+    <span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"><span class="dl-badge" style="display:${dl}">✓</span></span>
     <span class="tmeta"><b>${esc(t.title)}</b><span>${esc(t.uploader)}${fmtViews(t.views)?' · '+fmtViews(t.views):''}${t.src?' · '+esc(t.src):''}</span></span>
     <span class="tdur">${fmtDur(t.duration)}</span>
     <span class="tact" data-act="menu" aria-label="Options">⋮</span></button>`;
@@ -1045,6 +1356,7 @@ function setHomeFilter(f){
   show('#homeArtistsSec',f==='artists');
   show('#homePopularSec',f==='all'||f==='songs');
   show('#historyWrap',f==='all');
+  show('#homeRecentSec',f==='all');
 }
 /* Search Recents: recently PLAYED tracks (not search words) — Spotify-style
    rows with thumb, "Song • Artist", and ✓ / ＋ / ✕ on the right. */
@@ -1144,7 +1456,7 @@ async function doSearch(q){
   ];
   try{
     const o=await Promise.any(attempts.map(p=>p.then(v=>{if(!v.items.length)throw new Error(v.via+': 0 results');return v;})));
-    const items=o.items;
+    const items=o.items;lastSearchItems=items;
     box.innerHTML='<h3 style="margin-top:6px">Results for “'+esc(q)+'”<span style="color:#888;font-size:12px"> · via '+esc(o.via)+'</span></h3>'+items.map(t=>trackRow(t,items)).join('');bindRows(box,items);
   }catch(e){
     diag('search failed on all backends: '+(e.message||e));
@@ -1158,7 +1470,7 @@ function renderPlaylists(){
   el.innerHTML=playlists.map(p=>`<button class="card" data-pl="${p.id}" style="margin-bottom:10px"><span class="row-between"><b>${esc(p.name)}</b><span>${p.tracks.length} song${p.tracks.length===1?'':'s'}</span></span><span>Tap to play · long list inside</span></button>`).join('');
   el.querySelectorAll('[data-pl]').forEach(c=>c.addEventListener('click',()=>openPlaylist(c.dataset.pl)));
 }
-function renderRecent(){renderListInto($('#recentList'),recent,'Nothing played yet. Search a song and tap play.');renderSearchRecents();renderHomeGrid();}
+function renderRecent(){renderListInto($('#recentList'),recent,'Nothing played yet. Search a song and tap play.');renderSearchRecents();renderHomeGrid();renderHomeRecent();}
 async function renderDownloads(){
   const el=$('#downloadList');if(!el)return;
   try{const recs=await idb.all();
@@ -1173,34 +1485,53 @@ function renderQueue(){
   el.querySelectorAll('.track').forEach(r=>r.addEventListener('click',()=>{const i=queue.findIndex(x=>vidOf(x)===r.dataset.id);if(i>=0)playIndex(i);}));
 }
 
-/* ---------- similar songs / radio (v1.2) ----------
-   Sources, in order: (1) Last.fm track.getsimilar — ONLY if the user saved
-   an API key in Settings (stored on this phone only, never synced; no key
-   is bundled and none is invented). Last.fm returns names, not videoIds,
-   so its rows are resolved to a playable video lazily on tap.
-   (2) No-key sources, always tried in parallel: Piped relatedStreams
-   (from the /streams response) + Invidious recommendedVideos. Each row is
-   tagged with its source so the user can see where it came from. */
+/* ---------- similar songs / radio ----------
+   v2.4 order (Last.fm is PRO-GATED — verified 2026-12-03: a valid key gets
+   HTTP 403 error 33 "Pro Required" for track.getSimilar / artist.getSimilar
+   / artist.getTopTracks since 1 Dec 2026, so Last.fm similar songs need a
+   Pro subscription): (1) YouTube Music RDAMVM Song Radio via /next (native
+   in the APK, web attempt in a browser) — the RiMusic method, with the
+   continuation token saved per song so the queue tops itself up forever,
+   (2) Piped relatedStreams + Invidious recommendedVideos (fallback only),
+   (3) Last.fm track.getSimilar — ONLY if the user saved a key in Settings,
+   tried LAST, and a 403 disables it for the session (lastfmProBlocked) so
+   it can never empty or block the queue. Last.fm returns names, not
+   videoIds, so its rows are resolved to a playable video lazily on tap
+   (resolveSimilarTrack) or pre-fetched one ahead (renderSimilar). */
 let similarList=[],similarFor=null,similarCache={};
+/* v2.4 RDAMVM radio: continuation token per videoId — the key to infinite
+   playback. When the queue runs low, fetchRadioMore spends this token on
+   /next {continuation} and stores the fresh one. */
+let radioCont={};
 let radioOn=store.get('radio',true);
 function lastfmKey(){return (safeLS.get('flute.lastfm')||'').trim();}
+let lastfmProBlocked=false; /* v2.4: set on first 403 error 33 — stop asking Last.fm */
+/* v2.4: clean a YouTube title/artist before querying Last.fm (or searching
+   for an alternate upload): strip (From "..."), (Official Video/Audio),
+   [Lyrics], | ..., feat./ft. ... — otherwise Last.fm won't match
+   Bollywood/YouTube titles. */
+function cleanTitleForLfm(s){
+  s=String(s||'');
+  s=s.replace(/\s*\|\s.*/,'');
+  s=s.replace(/\s*\([^)]*(?:official|lyric|audio|video|from|feat\.?|ft\.?)[^)]*\)/gi,'');
+  s=s.replace(/\s*\[[^\]]*(?:official|lyric|audio|video|lyrics)[^\]]*\]/gi,'');
+  s=s.replace(/\s*(?:feat\.?|ft\.?)\s+.*/i,'');
+  return s.replace(/\s+/g,' ').trim();
+}
+function cleanArtistForLfm(s){
+  s=String(s||'').replace(/\s*-\s*Topic$/i,'').replace(/\s*(?:feat\.?|ft\.?)\s+.*/i,'').trim();
+  return s;
+}
 async function fetchSimilar(t){
   const id=vidOf(t);if(!id)return[];
   if(similarCache[id])return similarCache[id];
   const out=[];const seen=new Set([id]);
   const push=(arr)=>{arr.forEach(x=>{if(x.lfm){out.push(x);return;}const v=vidOf(x);if(v&&!seen.has(v)){seen.add(v);out.push(x);}});};
-  /* v2: InnerTube /next first (native in the APK, web attempt in a browser). */
-  try{const it=await similarInnerTubeAny(id);push(it.map(x=>({...x,src:'InnerTube'})));diag('InnerTube similar: '+it.length+' for “'+t.title+'”');}
-  catch(e){diag('InnerTube similar failed ('+(e.message||e)+') — using Last.fm / Piped / Invidious instead');}
-  const key=lastfmKey();
-  if(key){
-    try{
-      const d=await fetchJSON('https://ws.audioscrobbler.com/2.0/?method=track.getsimilar&artist='+encodeURIComponent(t.uploader)+'&track='+encodeURIComponent(t.title)+'&api_key='+encodeURIComponent(key)+'&format=json&limit=12',12000);
-      const tracks=(d.similartracks&&d.similartracks.track)||[];
-      tracks.forEach(x=>{const a=x.artist&&(x.artist.name||x.artist);const n=x.name;if(a&&n)push([{videoId:'',title:n,uploader:a,views:null,duration:0,thumbnail:'',src:'Last.fm',lfm:true}]);});
-      diag('Last.fm similar: '+tracks.length+' for “'+t.title+'”');
-    }catch(e){diag('Last.fm similar failed ('+(e.message||e)+') — using Piped/Invidious instead');}
-  }
+  /* (1) YouTube Music RDAMVM Song Radio — primary similar source.
+     Only if this fails do Piped/Invidious related videos fill the queue. */
+  try{const it=await similarInnerTubeAny(id);radioCont[id]=it.continuation||null;push(it.tracks.map(x=>({...x,src:'InnerTube'})));diag('RDAMVM radio: '+it.tracks.length+' for \u201c'+t.title+'\u201d'+(it.continuation?' · continuation saved':''));}
+  catch(e){radioCont[id]=null;diag('RDAMVM radio failed ('+(e.message||e)+') — using Piped/Invidious instead');}
+  /* (2) Piped related + Invidious recommended. */
   try{
     const cached=streamCache[id];
     let rel=cached&&cached.related?cached.related:[];
@@ -1209,9 +1540,58 @@ async function fetchSimilar(t){
     push(rel.map(x=>({...x,src:'Piped'})));
     push(rec.map(x=>({...x,src:'Invidious'})));
   }catch(e){diag('similar (Piped/Invidious) failed: '+(e.message||e));}
+  /* (3) Last.fm — LAST, only with a key, never blocking. Raw fetch (not
+     fetchJSON) so the 403/error-33 body can be read: a 403 means the key
+     needs Last.fm Pro, and we stop asking for the rest of the session. */
+  const key=lastfmKey();
+  if(key&&!lastfmProBlocked){
+    try{
+      const url='https://ws.audioscrobbler.com/2.0/?method=track.getSimilar&artist='+encodeURIComponent(cleanArtistForLfm(t.uploader))+'&track='+encodeURIComponent(cleanTitleForLfm(t.title))+'&autocorrect=1&limit=15&api_key='+encodeURIComponent(key)+'&format=json';
+      const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),12000);
+      let r;try{r=await fetch(url,{signal:ctl.signal,mode:'cors',headers:{'Accept':'application/json'}});}finally{clearTimeout(tm);}
+      if(r.status===403){lastfmProBlocked=true;diag('Last.fm similar: HTTP 403 error 33 "Pro Required" — Last.fm similar songs need a Pro subscription; disabled for this session');}
+      else if(!r.ok){diag('Last.fm similar: HTTP '+r.status+' — skipped');}
+      else{
+        const d=await r.json();
+        if(d.error){if(+d.error===33){lastfmProBlocked=true;diag('Last.fm similar: error 33 "Pro Required" — disabled for this session');}else diag('Last.fm similar error '+d.error+': '+(d.message||''));}
+        else{
+          const tracks=(d.similartracks&&d.similartracks.track)||[];
+          tracks.forEach(x=>{const a=x.artist&&(x.artist.name||x.artist);const n=x.name;if(a&&n)push([{videoId:'',title:n,uploader:a,views:null,duration:0,thumbnail:'',src:'Last.fm',lfm:true}]);});
+          diag('Last.fm similar: '+tracks.length+' for \u201c'+t.title+'\u201d');
+        }
+      }
+    }catch(e){diag('Last.fm similar failed ('+(e.message||e)+')');}
+  }
   const list=out.slice(0,20);
   similarCache[id]=list;
   return list;
+}
+/* v2.4: spend the saved RDAMVM continuation token to fetch the next batch
+   of radio tracks and append them to Up Next AND to the play queue, so
+   playback never runs dry. Called when the queue runs low (maybeTopUpRadio).
+   Returns true if tracks were added. */
+let radioMoreBusy=false;
+async function fetchRadioMore(){
+  if(radioMoreBusy||!current||!radioOn)return false;
+  const id=vidOf(current);const cont=radioCont[id];
+  if(!cont)return false;
+  radioMoreBusy=true;
+  try{
+    const res=await radioContinuationInnerTubeAny(cont);
+    const fresh=(res.tracks||[]).filter(x=>x.videoId&&x.videoId!==id&&!similarList.some(y=>vidOf(y)===x.videoId)&&!queue.some(y=>vidOf(y)===x.videoId));
+    if(!fresh.length){radioCont[id]=null;diag('radio continuation: 0 new tracks — token spent');return false;}
+    radioCont[id]=res.continuation||null;
+    fresh.forEach(x=>similarList.push({...x,src:'InnerTube'}));
+    renderSimilarListOnly();
+    queue.push(...fresh);renderQueue();
+    diag('radio continuation: +'+fresh.length+' tracks'+(radioCont[id]?' · next token saved':' · no more tokens'));
+    return true;
+  }catch(e){diag('radio continuation failed: '+(e.message||e));return false;}
+  finally{radioMoreBusy=false;}
+}
+function maybeTopUpRadio(){
+  if(!radioOn||!current)return;
+  if(queue.length-qi<=3&&radioCont[vidOf(current)])fetchRadioMore();
 }
 function renderSimilarListOnly(){
   const box=$('#similarList');if(!box)return;
@@ -1228,43 +1608,48 @@ async function renderSimilar(){
   if(!current||vidOf(current)!==similarFor)return; // user moved on already
   similarList=list;
   renderSimilarListOnly();
+  maybeTopUpRadio(); /* v2.4: queue is short (radio mode) — top it up from RDAMVM now */
+  /* v2.4: prefetch the next Last.fm row's videoId so tapping it plays instantly. */
+  const lfmNext=list.find(x=>x.lfm);
+  if(lfmNext){resolveSimilarTrack(lfmNext).then(f=>{if(f&&current&&vidOf(current)===similarFor){const i=similarList.findIndex(x=>x===lfmNext);if(i>=0){similarList[i]=f;renderSimilarListOnly();}}}).catch(()=>{});}
 }
-/* A Last.fm row has no videoId yet — find its video on Piped (then Invidious)
-   and play it, replacing the placeholder row with the real video. */
-async function playSimilarTrack(t){
-  toast('Finding “'+t.title+'”…');
-  const q=t.uploader+' - '+t.title;
+/* A Last.fm row has no videoId yet — resolve it to a real video, then play
+   it, replacing the placeholder row. resolveSimilarTrack does the finding
+   (InnerTube, then Piped, then Invidious) without playing, so radio and
+   the Up Next prefetch can reuse it. */
+async function resolveSimilarTrack(t){
+  const q=cleanTitleForLfm(t.title)+' '+cleanArtistForLfm(t.uploader)+' audio';
   try{
     const it=await searchInnerTubeAny(q);
-    if(!it.tracks.length)throw new Error('no match on InnerTube');
-    const found={...it.tracks[0],src:'Last.fm'};
-    const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;
-    renderSimilarListOnly();
-    playTrack(found,similarList.filter(x=>x.videoId));return;
-  }catch(e){diag('InnerTube similar-track search failed: '+(e.message||e));}
+    if(it.tracks&&it.tracks.length)return{...it.tracks[0],src:'Last.fm'};
+  }catch(e){diag('resolve similar (InnerTube) failed: '+(e.message||e));}
   try{
     const r=await piped('/search?q='+encodeURIComponent(q)+'&filter=music_songs');
     const items=(r.data.items||[]).map(normItem).filter(x=>x.videoId);
-    if(!items.length)throw new Error('no match on Piped');
-    const found={...items[0],src:'Last.fm'};
-    const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;
-    renderSimilarListOnly();
-    playTrack(found,similarList.filter(x=>x.videoId));
-  }catch(e){
-    try{
-      const r=await invSearch(q);const items=r.data.items;
-      if(!items.length)throw new Error('no match');
-      const found={...items[0],src:'Last.fm'};
-      playTrack(found,[found]);
-    }catch(e2){toast('Couldn’t find “'+t.title+'” to play');}
-  }
+    if(items.length)return{...items[0],src:'Last.fm'};
+  }catch(e){diag('resolve similar (Piped) failed: '+(e.message||e));}
+  try{
+    const r=await invSearch(q);const items=r.data.items||[];
+    if(items.length)return{...items[0],src:'Last.fm'};
+  }catch(e){diag('resolve similar (Invidious) failed: '+(e.message||e));}
+  return null;
+}
+async function playSimilarTrack(t){
+  toast('Finding \u201c'+t.title+'\u201d\u2026');
+  const found=await resolveSimilarTrack(t);
+  if(found){const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;renderSimilarListOnly();playTrack(found,similarList.filter(x=>x.videoId));return;}
+  toast('Couldn\u2019t find \u201c'+t.title+'\u201d to play');
 }
 async function playSimilarNow(){
   if(!current)return;
   toast('Finding similar songs…');
   const list=await fetchSimilar(current);
   const playable=list.filter(x=>x.videoId);
-  if(!playable.length){toast('No similar songs found');return;}
+  if(!playable.length){
+    const lfm=list.find(x=>x.lfm);
+    if(lfm){toast('Finding \u201c'+lfm.title+'\u201d\u2026');const found=await resolveSimilarTrack(lfm);if(found){playTrack(found,[found]);return;}}
+    toast('No similar songs found');return;
+  }
   const add=playable.slice(0,10);
   queue.push(...add);renderQueue();
   playIndex(queue.length-add.length);
@@ -1278,7 +1663,11 @@ async function radioNext(fromFailure){
   try{
     const list=await fetchSimilar(current);
     const playable=list.filter(x=>x.videoId);
-    if(!playable.length)return false;
+    if(!playable.length){
+      const lfm=list.find(x=>x.lfm);
+      if(lfm){const found=await resolveSimilarTrack(lfm);if(found){queue.push(found);renderQueue();if(!fromFailure)toast('Radio: playing similar songs \u266a');playIndex(queue.length-1);return true;}}
+      return false;
+    }
     const add=playable.slice(0,10);
     queue.push(...add);renderQueue();renderSimilarListOnly();
     if(!fromFailure)toast('Radio: playing similar songs ♪');
@@ -1287,7 +1676,7 @@ async function radioNext(fromFailure){
   }catch(e){diag('radio failed: '+(e.message||e));return false;}
   finally{radioBusy=false;}
 }
-function updateLikeBtn(){const b=$('#pLike');if(!current)return;const on=liked.has(vidOf(current));b.classList.toggle('on',on);b.textContent=on?'♥ Liked':'♡ Like';}
+function updateLikeBtn(){const b=$('#pLike');if(!current)return;const on=liked.has(vidOf(current));b.classList.toggle('on',on);b.textContent=on?'♥':'♡';}
 function updateDlBtn(){const b=$('#pDl');if(!current)return;const on=downloaded.has(vidOf(current));b.classList.toggle('on',on);b.textContent=on?'↓ Saved':'⬇ Download';}
 
 /* ---------- downloads ---------- */
@@ -1393,7 +1782,7 @@ ${esc(log)}</div>
 }
 function openSettings(){
   openSheet(`<h2>Settings</h2>
-  <p class="hint">Flute v2 plays YouTube music direct from YouTube Music (InnerTube) in the app — no middleman server, no Google account or API key. If InnerTube can't play a song, Flute falls back to Piped, then Invidious, automatically.</p>
+  <p class="hint">Flute v2.4 plays YouTube music direct from YouTube Music (InnerTube) in the app — no middleman server, no Google account or API key. If InnerTube can't play a song, Flute tries alternate uploads, then Piped, then Invidious, and finally a hidden YouTube player in the browser, automatically.</p>
   <h3>Server (Piped instance)</h3>
   <div id="instList">${INSTANCES.map(i=>`<div class="inst-row"><span class="dot ${i.api===workingApi?'ok':''}"></span><b>${esc(i.name)}</b><span class="st">${i.api===preferredApi?'preferred':''} ${i.api===workingApi?'· in use':''}</span><button class="pill-btn" data-use="${i.api}" style="min-height:40px;padding:8px 14px">Use</button></div>`).join('')}</div>
   <div class="row"><button class="pill-btn" id="testInst">Test all servers</button><button class="pill-btn" id="diagBtn">Diagnostics</button><button class="pill-btn" id="closeSheet">Close</button></div>
@@ -1401,14 +1790,14 @@ function openSettings(){
   <div class="inst-row"><span class="dot"></span><b>${esc(INV.name)} — yt.chocolatemoo53.com</b><span class="st" id="invTestSt">backup for search &amp; play</span></div>
   <p class="hint">If Piped returns “500” for a song, Flute automatically tries Invidious. Other Piped instances were tested on 2026-12-02 and are all down (404/410/502/timeout), so they are not listed.</p>
   <h3>Last.fm — better similar songs (optional)</h3>
-  <p class="hint">Flute finds similar songs from Piped + Invidious without any key. If you add a free Last.fm API key, similar songs come from Last.fm first (usually better matches). Get one at last.fm/api → “Get an API account”. The key is stored only on this phone, never uploaded or synced.</p>
+  <p class="hint">Flute finds similar songs from YouTube, Piped + Invidious without any key. You can still add a Last.fm API key (free at last.fm/api → “Get an API account”) — but since 1 Dec 2026 Last.fm similar songs need a Pro subscription, so Flute only tries it last and never waits on it. The key is stored only on this phone, never uploaded or synced.</p>
   <div style="display:flex;gap:8px;margin-top:10px">
     <input class="txt" id="lfmKey" placeholder="Last.fm API key…" value="${esc(lastfmKey())}" maxlength="64" autocomplete="off">
     <button class="pill-btn primary" id="lfmSave" style="flex:none">Save</button>
   </div>
-  <p class="hint" id="lfmState">${lastfmKey()?'✓ Key saved — Last.fm is the first similar source.':'No key saved — similar songs use Piped + Invidious.'}</p>
+  <p class="hint" id="lfmState">${lastfmKey()?'✓ Key saved — Last.fm is tried as an extra similar source (needs Pro for similar songs).':'No key saved — similar songs use YouTube + Piped + Invidious.'}</p>
   <h3>About</h3>
-  <p class="hint">Flute v2.2 · Black &amp; white · PWA · In the app, songs stream direct from YouTube Music (InnerTube → ExoPlayer); in a browser the same InnerTube call is blocked by CORS, so the browser uses Piped with Invidious as backup. All servers are tried in parallel — if one is blocked on your network, the others take over. If one stream URL fails, Flute tries every other shape and server, then the next song. Tap the header label for Diagnostics: it shows per-server status and a verdict. Downloads are stored only on this device (IndexedDB). Background play works when installed as an app in Chrome/Brave — lock-screen controls come from the Media Session API.</p>`);
+  <p class="hint">Flute v2.4 · Obsidian Vinyl · PWA · In the app, songs stream direct from YouTube Music (InnerTube → ExoPlayer); in a browser the same InnerTube call is blocked by CORS, so the browser uses Piped/Invidious, with a hidden YouTube player as a last resort. All servers are tried in parallel — if one is blocked on your network, the others take over. If one stream URL fails, Flute tries every other shape and server, then the next song. Tap the header label for Diagnostics: it shows per-server status and a verdict. Downloads are stored only on this device (IndexedDB). Background play works when installed as an app in Chrome/Brave — lock-screen controls come from the Media Session API.</p>`);
   $('#closeSheet').onclick=closeSheet;
   const dg=$('#diagBtn');if(dg)dg.onclick=()=>{closeSheet();openDiagnostics();};
   $('#sheetBox').querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>{preferredApi=b.dataset.use;safeLS.set('flute.instance',preferredApi);toast('Server set — will be tried first');closeSheet();loadTrending();});
@@ -1429,7 +1818,7 @@ function openSettings(){
     const v=($('#lfmKey').value||'').trim();
     if(v)safeLS.set('flute.lastfm',v);else safeLS.del('flute.lastfm');
     similarCache={}; // similar lists were built without/with the old key
-    const st=$('#lfmState');if(st)st.textContent=v?'✓ Key saved — Last.fm is the first similar source.':'Key removed — similar songs use Piped + Invidious.';
+    const st=$('#lfmState');if(st)st.textContent=v?'✓ Key saved — Last.fm is tried as an extra similar source (needs Pro for similar songs).':'Key removed — similar songs use YouTube + Piped + Invidious.';
     toast(v?'Last.fm key saved':'Last.fm key removed');
   };
 }
@@ -1471,6 +1860,59 @@ function openPlaylist(pid){
   const del=$('#plDel');if(del)del.onclick=()=>{playlists=playlists.filter(x=>x.id!==pid);saveAll();renderPlaylists();closeSheet();toast('Playlist deleted');};
 }
 
+/* ---------- v2.3 UI helpers (layout only — no playback logic) ---------- */
+/* Player bottom tabs: Lyrics / Up Next, one panel at a time. */
+function setPlayerTab(name){
+  const lyrics=name==='lyrics';
+  $('#pTabLyrics').classList.toggle('on',lyrics);
+  $('#pTabQueue').classList.toggle('on',!lyrics);
+  $('#pPanelLyrics').style.display=lyrics?'':'none';
+  $('#pPanelQueue').style.display=lyrics?'none':'';
+  if(lyrics)renderLyrics();
+}
+/* Search filter chips. All/Songs show the last search results; Artists shows
+   one row per artist (tap to search that artist); Cached shows downloads;
+   Albums has no album metadata from any backend, so it shows the song list. */
+let lastSearchItems=[];
+function setSearchFilter(f){
+  $$('#searchFilters .fchip').forEach(b=>b.classList.toggle('on',b.dataset.sfilter===f));
+  const box=$('#searchResults');if(!box)return;
+  if(f==='cached'){idb.all().then(recs=>{
+    const list=recs.map(r=>r.meta);
+    box.innerHTML='<h3 style="margin-top:6px">Cached on this device</h3>'+(list.length?list.map(t=>trackRow(t,list)).join(''):'<div class="empty">Nothing cached yet. Tap ⬇ on a song to save it offline.</div>');
+    if(list.length)bindRows(box,list);
+  }).catch(()=>{box.innerHTML='<div class="empty">Downloads unavailable in this browser.</div>';});return;}
+  if(f==='artists'&&lastSearchItems.length){
+    const seen=new Map();lastSearchItems.forEach(t=>{if(t.uploader&&!seen.has(t.uploader))seen.set(t.uploader,t);});
+    const arts=[...seen.values()];
+    box.innerHTML='<h3 style="margin-top:6px">Artists</h3>'+arts.map((t,i)=>`<button class="track" data-art="${i}"><span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"></span><span class="tmeta"><b>${esc(t.uploader)}</b><span>Artist</span></span><span class="tact">›</span></button>`).join('');
+    box.querySelectorAll('[data-art]').forEach(b=>b.addEventListener('click',()=>{const t=arts[+b.dataset.art];if(t)doSearch(t.uploader);}));
+    return;
+  }
+  if(lastSearchItems.length){
+    box.innerHTML='<h3 style="margin-top:6px">Results</h3>'+lastSearchItems.map(t=>trackRow(t,lastSearchItems)).join('');bindRows(box,lastSearchItems);
+  }
+}
+/* Library tabs: Playlists / Downloads (Cached). Create playlist stays in the Playlists tab. */
+function setLibTab(name){
+  const cached=name==='cached';
+  const a=$('#libTabPlaylists'),b=$('#libTabCached');
+  if(a)a.classList.toggle('on',!cached);if(b)b.classList.toggle('on',cached);
+  const ps=$('#libPlaylistsSec'),ds=$('#libDownloadsSec');
+  if(ps)ps.style.display=cached?'none':'';
+  if(ds)ds.style.display=cached?'':'none';
+  if(cached)renderDownloads();
+}
+/* Home Recently Played carousel (horizontal, mix-card style). */
+function renderHomeRecent(){
+  const box=$('#homeRecentCarousel');if(!box)return;
+  if(!recent.length){box.innerHTML='';return;}
+  box.innerHTML=recent.slice(0,10).map((t,i)=>`<button class="mix-card" data-hr="${i}">
+    <img src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0">
+    <b>${esc(t.title)}</b><span>${esc(t.uploader)}</span></button>`).join('');
+  box.querySelectorAll('[data-hr]').forEach(b=>b.addEventListener('click',()=>{const t=recent[+b.dataset.hr];if(t)playTrack(t,recent);}));
+}
+
 /* ---------- navigation ---------- */
 function showView(name){
   $$('.view').forEach(v=>v.classList.remove('active'));
@@ -1479,7 +1921,6 @@ function showView(name){
   window.scrollTo({top:0});
 }
 $$('.nav-btn').forEach(b=>b.addEventListener('click',()=>{if(!b.dataset.view)return;showView(b.dataset.view);}));
-$('#navCreate').addEventListener('click',openCreateSheet);
 $$('#homeFilters .fchip').forEach(b=>b.addEventListener('click',()=>setHomeFilter(b.dataset.filter)));
 $('#pShuffle').addEventListener('click',()=>{shuffleOn=!shuffleOn;$('#pShuffle').classList.toggle('on',shuffleOn);toast(shuffleOn?'Shuffle on':'Shuffle off');});
 $('#pRepeat').addEventListener('click',()=>{repeatMode=(repeatMode+1)%3;const b=$('#pRepeat');b.classList.toggle('on',repeatMode>0);b.setAttribute('aria-label',repeatMode===2?'Repeat one':repeatMode===1?'Repeat all':'Repeat off');toast(repeatMode===2?'Repeat one':repeatMode===1?'Repeat all':'Repeat off');});
@@ -1495,6 +1936,13 @@ $('#instLabel').addEventListener('click',openDiagnostics);
    worked, exactly like "server not connect". Home has no search bar in
    the Spotify design; search lives in the Search tab (#searchInput). */
 $('#searchGo').addEventListener('click',()=>doSearch($('#searchInput').value));
+/* v2.3: search clear × + filter chips */
+const _sc=$('#searchClear'),_si=$('#searchInput');
+if(_sc&&_si){_si.addEventListener('input',()=>_sc.classList.toggle('show',!!_si.value));_sc.addEventListener('click',()=>{_si.value='';_sc.classList.remove('show');_si.focus();});}
+$$('#searchFilters .fchip').forEach(b=>b.addEventListener('click',()=>setSearchFilter(b.dataset.sfilter)));
+$$('#libTabPlaylists,#libTabCached').forEach(b=>b.addEventListener('click',()=>setLibTab(b.dataset.libtab)));
+$('#pTabLyrics').addEventListener('click',()=>setPlayerTab('lyrics'));
+$('#pTabQueue').addEventListener('click',()=>setPlayerTab('queue'));
 [$('#searchInput')].forEach(inp=>{if(inp)inp.addEventListener('keydown',e=>{if(e.key==='Enter')doSearch(inp.value);});});
 $('#miniMeta').addEventListener('click',()=>{if(current)$('#player').classList.add('open');});
 $('#miniPlay').addEventListener('click',togglePlay);
@@ -1524,7 +1972,7 @@ $('#createPl').addEventListener('click',()=>{
   playlists.push({id:'pl'+Date.now(),name,tracks:[]});$('#newPlName').value='';saveAll();renderPlaylists();toast('Playlist “'+name+'” created');
 });
 $('#installCard').addEventListener('click',()=>{if(deferredPrompt){deferredPrompt.prompt();deferredPrompt.userChoice.then(()=>{deferredPrompt=null;});}else{toast('In Chrome/Brave: menu ⋮ → Add to Home screen');}});
-$('#dlCard').addEventListener('click',()=>{document.getElementById('downloadList').scrollIntoView({behavior:'smooth',block:'center'});});
+$('#dlCard').addEventListener('click',()=>{setLibTab('cached');document.getElementById('downloadList').scrollIntoView({behavior:'smooth',block:'center'});});
 
 /* ---------- PWA install + service worker ---------- */
 let deferredPrompt=null;

@@ -31,12 +31,16 @@ NewPipe currently send no key at all.
 - **NEW `app/src/main/java/com/flute/music/InnerTubeClient.java`**
   (pure Java, `HttpURLConnection` + built-in `org.json`, no new Gradle
   dependency). Search / player / next, with these clients in order:
-  - `/player`: ANDROID_MUSIC first, then ANDROID, then WEB_REMIX.
-    ANDROID_MUSIC is first because it historically still returns direct
-    audio URLs; modern WEB clients may return SABR-only formats
-    (a list with no direct URL) — that case is detected and reported,
+  - `/player`: v2.4 ladder ANDROID_VR first, then ANDROID_MUSIC, then
+    ANDROID, then IOS (WEB_REMIX removed — SABR-only most often).
+    ANDROID_VR returns direct unencrypted itag 251/140 most reliably;
+    a client returning only signatureCipher is reported ("cipher-only"),
     not served as a broken link.
   - `/search` and `/next`: WEB_REMIX first, then ANDROID_MUSIC.
+  - `/next` is the RDAMVM Song Radio (v2.4): playlistId "RDAMVM"+videoId,
+    playlistPanelRenderer.contents fill Up Next (current song skipped),
+    and the continuation token is saved per song so the queue tops
+    itself up forever via /next {continuation} when it runs low.
   - Picks the best audio-only format: opus itag 251 (~160 kbps) first,
     then aac itag 140 (~128 kbps), then 250 / 249 / 139 / 171.
   - Handles `signatureCipher` (reports "cipher-only", does not serve a

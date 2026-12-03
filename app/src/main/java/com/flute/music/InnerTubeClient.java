@@ -45,17 +45,22 @@ import java.util.regex.Pattern;
  * later sets it to the public WEB_REMIX key published in yt-dlp's
  * source. Never invent a key, never paste a redacted one.
  *
- * Clients, tried in this order for /player (first success wins):
- *   1. ANDROID_MUSIC — historically still returns direct audio URLs
- *      (googlevideo.com, no SABR). This is the main path.
- *   2. ANDROID — same family, also usually direct URLs.
- *   3. WEB_REMIX — the YouTube Music web client (clientVersion
- *      1.20250407.01.00, X-YouTube-Client-Name 67, as used by
- *      RiMusic/Kreate). Modern WEB clients may return SABR-only
- *      formats (adaptiveFormats with no direct url) — see
- *      StreamResult.sabrOnly. If that happens we fall through to the
- *      next client, and finally to the Piped/Invidious fallback in the
- *      web player, which logs which backend served each song.
+ * v2.4 player ladder (Gemini's diagnosis matches the failure mode:
+ * search works but streams fail, because YouTube blocks Piped/Invidious
+ * extraction and WEB_REMIX/ANDROID return signatureCipher or 403s).
+ * /player clients, tried in this order until one returns a DIRECT url
+ * (no signatureCipher):
+ *   1. ANDROID_VR — returns direct unencrypted itag 251 Opus / 140 M4A
+ *      most reliably (X-YouTube-Client-Name 54, version 1.56.40).
+ *   2. ANDROID_MUSIC — historically still returns direct audio URLs
+ *      (googlevideo.com, no SABR).
+ *   3. ANDROID — same family, also usually direct URLs.
+ *   4. IOS — last resort (X-YouTube-Client-Name 5, version 19.29.1).
+ * WEB_REMIX is NOT in the player ladder any more: modern WEB clients
+ * most often return SABR-only formats (adaptiveFormats with no direct
+ * url) — see StreamResult.sabrOnly. If every client fails we fall
+ * through to the Piped/Invidious fallback in the web player, which
+ * logs which backend served each song.
  *
  * poToken: Kreate's PlayerBody includes a hardcoded
  * serviceIntegrityDimensions.poToken. We do NOT bundle one (it is a
@@ -194,6 +199,34 @@ public class InnerTubeClient {
         void onResult(List<Track> tracks, String clientUsed, String error);
     }
 
+    /** v2.4 RDAMVM Song Radio result: the radio tracks PLUS the
+     *  continuation token for the next batch. The web side stores the
+     *  token per videoId (radioCont) and spends it on /next
+     *  {continuation} when the queue runs low, for infinite playback. */
+    public static class RadioResult {
+        public List<Track> tracks = new ArrayList<>();
+        public String continuation = "";
+        public String clientUsed = "";
+        public String error = "";
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("continuation", continuation);
+                o.put("clientUsed", clientUsed);
+                o.put("error", error);
+                JSONArray arr = new JSONArray();
+                for (Track t : tracks) arr.put(t.toJson());
+                o.put("tracks", arr);
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+
+    public interface RadioCallback {
+        void onResult(RadioResult result);
+    }
+
     /** v2.2: native connection probe for Diagnostics. Result JSON:
      *  {reachable, ms, detail} — reachable means a real InnerTube search
      *  answered; detail names the failure (HTTP code / timeout / DNS). */
@@ -245,21 +278,28 @@ public class InnerTubeClient {
         }
     }
 
-    // ANDROID_MUSIC first: the client that historically still returns
-    // direct audio URLs. WEB_REMIX last: most likely SABR-only.
+    // v2.4 player ladder: ANDROID_VR first (direct unencrypted 251/140
+    // most reliably), then ANDROID_MUSIC, ANDROID, IOS. WEB_REMIX is out
+    // of the player ladder: most likely SABR-only.
+    private static final ClientDef ANDROID_VR = new ClientDef(
+            "ANDROID_VR", "1.56.40", "54",
+            "com.google.android.apps.youtube.vr/1.56.40 (Linux; U; Android 13; Pixel 7) gzip");
     private static final ClientDef ANDROID_MUSIC = new ClientDef(
             "ANDROID_MUSIC", "6.42.55", "71",
             "com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip");
     private static final ClientDef ANDROID = new ClientDef(
             "ANDROID", "19.29.1", "3",
             "com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip");
+    private static final ClientDef IOS = new ClientDef(
+            "IOS", "19.29.1", "5",
+            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)");
     private static final ClientDef WEB_REMIX = new ClientDef(
             "WEB_REMIX", "1.20250407.01.00", "67",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
 
     private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
-    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_MUSIC, ANDROID, WEB_REMIX};
+    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, ANDROID_MUSIC, ANDROID, IOS};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
     // ------------------------------------------------------------------
@@ -343,11 +383,71 @@ public class InnerTubeClient {
         });
     }
 
+    /** v2.4 RDAMVM Song Radio (RiMusic/Kreate method): POST /next with
+     *  clientName WEB_REMIX, videoId AND playlistId "RDAMVM"+videoId, parse
+     *  playlistPanelRenderer.contents, skip the currently playing song,
+     *  and keep the continuation token for the next batch. */
     public void getSimilar(final String videoId, final SimilarCallback cb) {
+        getRadio(videoId, result -> cb.onResult(
+                result.tracks, result.clientUsed,
+                result.tracks != null && !result.tracks.isEmpty() ? "" : result.error));
+    }
+
+    public void getRadio(final String videoId, final RadioCallback cb) {
+        executor.execute(() -> {
+            RadioResult result = fetchRadio(videoId);
+            final RadioResult fResult = result;
+            mainHandler.post(() -> cb.onResult(fResult));
+        });
+    }
+
+    private RadioResult fetchRadio(final String videoId) {
+        long start = System.currentTimeMillis();
+        RadioResult result = new RadioResult();
+        String lastErr = "";
+        for (ClientDef c : NEXT_CLIENTS) {
+            if (System.currentTimeMillis() - start > SIMILAR_DEADLINE_MS) {
+                lastErr = "deadline " + SIMILAR_DEADLINE_MS + "ms exceeded";
+                break;
+            }
+            try {
+                JSONObject body = baseContext(c);
+                body.put("videoId", videoId);
+                // playlistId "RDAMVM<videoId>" = radio/autoplay mix.
+                body.put("playlistId", "RDAMVM" + videoId);
+                JSONObject res = post("next", body, c, SIMILAR_DEADLINE_MS - (System.currentTimeMillis() - start));
+                List<Track> tracks = parseNext(res);
+                // Skip the currently playing song.
+                List<Track> filtered = new ArrayList<>();
+                for (Track t : tracks) {
+                    if (!videoId.equals(t.videoId)) filtered.add(t);
+                }
+                if (!filtered.isEmpty()) {
+                    result.tracks = filtered;
+                    result.continuation = parseNextContinuation(res);
+                    result.clientUsed = c.name;
+                    return result;
+                }
+                lastErr = c.name + ": 0 results";
+            } catch (Exception e) {
+                lastErr = c.name + ": " + e.getMessage();
+                Log.w(TAG, "next " + c.name + " failed", e);
+            }
+        }
+        result.error = lastErr;
+        return result;
+    }
+
+    /** v2.4: spend a saved RDAMVM continuation token — POST /next with
+     *  just {continuation}. The response carries more
+     *  playlistPanelVideoRenderer items under
+     *  onResponseReceivedActions[].appendContinuationItemsAction
+     *  .continuationItems, plus a fresh continuation token. */
+    public void getRadioContinuation(final String continuation, final RadioCallback cb) {
         executor.execute(() -> {
             long start = System.currentTimeMillis();
-            List<Track> out = null;
-            String used = "", lastErr = "";
+            RadioResult result = new RadioResult();
+            String lastErr = "";
             for (ClientDef c : NEXT_CLIENTS) {
                 if (System.currentTimeMillis() - start > SIMILAR_DEADLINE_MS) {
                     lastErr = "deadline " + SIMILAR_DEADLINE_MS + "ms exceeded";
@@ -355,23 +455,26 @@ public class InnerTubeClient {
                 }
                 try {
                     JSONObject body = baseContext(c);
-                    body.put("videoId", videoId);
-                    // playlistId "RDAMVM<videoId>" = radio/autoplay mix.
-                    body.put("playlistId", "RDAMVM" + videoId);
+                    body.put("continuation", continuation);
                     JSONObject res = post("next", body, c, SIMILAR_DEADLINE_MS - (System.currentTimeMillis() - start));
-                    out = parseNext(res);
-                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    List<Track> tracks = parseNext(res);
+                    if (tracks != null && !tracks.isEmpty()) {
+                        result.tracks = tracks;
+                        result.continuation = parseNextContinuation(res);
+                        result.clientUsed = c.name;
+                        break;
+                    }
                     lastErr = c.name + ": 0 results";
                 } catch (Exception e) {
                     lastErr = c.name + ": " + e.getMessage();
-                    Log.w(TAG, "next " + c.name + " failed", e);
+                    Log.w(TAG, "next-continuation " + c.name + " failed", e);
                 }
             }
-            final List<Track> fOut = out;
-            final String fUsed = used, fErr = lastErr;
-            mainHandler.post(() -> cb.onResult(
-                    fOut == null ? new ArrayList<>() : fOut, fUsed,
-                    fOut != null && !fOut.isEmpty() ? "" : fErr));
+            if ((result.tracks == null || result.tracks.isEmpty()) && result.error.isEmpty()) {
+                result.error = lastErr;
+            }
+            final RadioResult fResult = result;
+            mainHandler.post(() -> cb.onResult(fResult));
         });
     }
 
@@ -586,6 +689,22 @@ public class InnerTubeClient {
         return out;
     }
 
+    /** v2.4: pull the RDAMVM continuation token out of a /next response —
+     *  playlistPanelRenderer.continuations[0].nextContinuationData
+     *  .continuation, or the same shape under appendContinuationItemsAction
+     *  in a continuation response. "" when there is no next batch. */
+    static String parseNextContinuation(JSONObject res) {
+        try {
+            List<JSONObject> cds = new ArrayList<>();
+            collect(res, "nextContinuationData", cds);
+            for (JSONObject c : cds) {
+                String token = c.optString("continuation", "");
+                if (!token.isEmpty()) return token;
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
     private static Track trackFromListItem(JSONObject it) {
         Track t = new Track();
         try {
@@ -699,5 +818,12 @@ public class InnerTubeClient {
     public static List<Track> parseNextJson(String json) {
         try { return parseNext(new JSONObject(json)); }
         catch (Exception e) { return new ArrayList<>(); }
+    }
+
+    /** Exposed for tests: pull the RDAMVM continuation token from a raw
+     *  /next JSON string. */
+    public static String parseNextContinuationJson(String json) {
+        try { return parseNextContinuation(new JSONObject(json)); }
+        catch (Exception e) { return ""; }
     }
 }

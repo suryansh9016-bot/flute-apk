@@ -139,19 +139,30 @@ public class FluteBridge {
         });
     }
 
-    /** Similar / radio tracks via InnerTube /next. Callback: __fluteInnerTubeSimilarResult. */
+    /** Similar / radio tracks via InnerTube /next (RDAMVM). Callback:
+     *  __fluteInnerTubeSimilarResult. v2.4: the JSON also carries the
+     *  RDAMVM continuation token so the web side can top the queue up. */
     @JavascriptInterface
     public void innerTubeSimilar(final String videoId, final String requestId) {
-        innerTube.getSimilar(videoId, (tracks, clientUsed, error) -> {
+        innerTube.getRadio(videoId, result -> {
             try {
-                JSONObject out = new JSONObject();
+                JSONObject out = result.toJson();
                 out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
-                out.put("error", error == null ? "" : error);
-                JSONArray arr = new JSONArray();
-                for (InnerTubeClient.Track t : tracks) { t.source = "InnerTube"; arr.put(t.toJson()); }
-                out.put("tracks", arr);
                 callJs("window.__fluteInnerTubeSimilarResult && window.__fluteInnerTubeSimilarResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /** v2.4: spend a saved RDAMVM continuation token for the next radio
+     *  batch. Callback: __fluteInnerTubeRadioNextResult(json). */
+    @JavascriptInterface
+    public void innerTubeRadioNext(final String continuation, final String requestId) {
+        innerTube.getRadioContinuation(continuation, result -> {
+            try {
+                JSONObject out = result.toJson();
+                out.put("requestId", requestId);
+                callJs("window.__fluteInnerTubeRadioNextResult && window.__fluteInnerTubeRadioNextResult("
                         + jsString(out.toString()) + ")");
             } catch (Exception ignored) {}
         });
