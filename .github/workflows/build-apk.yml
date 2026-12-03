@@ -1,0 +1,55 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The app loads the hosted Flute site, so a dead site means a dead
+      # app (it falls back to the bundled copy, but that copy goes stale).
+      # This check only warns — it never fails the build.
+      - name: Check hosted Flute site is up
+        continue-on-error: true
+        run: |
+          if curl -fsS -m 15 -o /dev/null https://suryansh9016-bot.github.io/flute/; then
+            echo "Flute site is up"
+          else
+            echo "::warning::Flute site did not answer — the APK will fall back to its bundled copy"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: flute-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
