@@ -50,7 +50,7 @@ jobs:
       # in the ANDROID_KEYSTORE_BASE64 secret. If the secret is missing,
       # this step is skipped and only the debug APK is built.
       - name: Decode release keystore
-        if: secrets.ANDROID_KEYSTORE_BASE64 != ''
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
