@@ -50,11 +50,15 @@ jobs:
       # in the ANDROID_KEYSTORE_BASE64 secret. If the secret is missing,
       # this step is skipped and only the debug APK is built.
       - name: Decode release keystore
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        if: secrets.ANDROID_KEYSTORE_BASE64 != ''
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+          # Strip ALL whitespace first: the secret was pasted into GitHub's
+          # textarea and may carry spaces/newlines from wrapping, which
+          # base64 -d rejects as "invalid input" (runs #15/#16).
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > release.keystore
+          ls -l release.keystore
           echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/release.keystore" >> $GITHUB_ENV
 
       - name: Build debug APK
