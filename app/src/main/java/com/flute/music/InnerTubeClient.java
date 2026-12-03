@@ -94,8 +94,19 @@ public class InnerTubeClient {
             "https://youtubei.googleapis.com/youtubei/v1/"
     };
 
-    private static final int CONNECT_TIMEOUT_MS = 12000;
-    private static final int READ_TIMEOUT_MS = 15000;
+    /* v2.2 ("server not connect" fix): timeouts were 12s connect + 15s
+       read PER HOST, tried serially across 3 hosts × 2-3 clients — a
+       blocked music.youtube.com could hold a search/play for 2-4 minutes.
+       Now 5s/8s per host with an OVERALL deadline per call (see post()).
+       Also the executor was a SINGLE thread: a call that outlived the
+       web bridge's 15s timeout kept running and queued every later
+       InnerTube call behind it, so the app looked dead for minutes after
+       one slow request. Cached pool = each call runs on its own thread. */
+    private static final int CONNECT_TIMEOUT_MS = 5000;
+    private static final int READ_TIMEOUT_MS = 8000;
+    private static final long SEARCH_DEADLINE_MS = 20000;
+    private static final long PLAYER_DEADLINE_MS = 25000;
+    private static final long SIMILAR_DEADLINE_MS = 20000;
 
     /** Song filter params for /search (music_songs). From RiMusic/Kreate. */
     private static final String SEARCH_SONG_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
@@ -108,7 +119,7 @@ public class InnerTubeClient {
     public void setPoToken(String token) { poToken = token == null ? "" : token; }
     public void setVisitorData(String v) { visitorData = v == null ? "" : v; }
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     // ------------------------------------------------------------------
@@ -183,6 +194,40 @@ public class InnerTubeClient {
         void onResult(List<Track> tracks, String clientUsed, String error);
     }
 
+    /** v2.2: native connection probe for Diagnostics. Result JSON:
+     *  {reachable, ms, detail} — reachable means a real InnerTube search
+     *  answered; detail names the failure (HTTP code / timeout / DNS). */
+    public interface ProbeCallback {
+        void onResult(JSONObject result);
+    }
+
+    public void probe(final ProbeCallback cb) {
+        executor.execute(() -> {
+            long start = System.currentTimeMillis();
+            JSONObject out = new JSONObject();
+            try {
+                JSONObject body = baseContext(WEB_REMIX);
+                body.put("query", "test");
+                body.put("params", SEARCH_SONG_PARAMS);
+                JSONObject res = post("search", body, WEB_REMIX, 8000);
+                List<Track> tracks = parseSearch(res);
+                out.put("reachable", tracks != null && !tracks.isEmpty());
+                out.put("ms", System.currentTimeMillis() - start);
+                out.put("detail", tracks != null && !tracks.isEmpty()
+                        ? "WEB_REMIX · " + tracks.size() + " results"
+                        : "WEB_REMIX answered but 0 results");
+            } catch (Exception e) {
+                try {
+                    out.put("reachable", false);
+                    out.put("ms", System.currentTimeMillis() - start);
+                    out.put("detail", e.getMessage());
+                } catch (Exception ignored) {}
+            }
+            final JSONObject fOut = out;
+            mainHandler.post(() -> cb.onResult(fOut));
+        });
+    }
+
     // ------------------------------------------------------------------
     // Clients
     // ------------------------------------------------------------------
@@ -223,14 +268,19 @@ public class InnerTubeClient {
 
     public void search(final String query, final SearchCallback cb) {
         executor.execute(() -> {
+            long start = System.currentTimeMillis();
             List<Track> out = null;
             String used = "", lastErr = "";
             for (ClientDef c : SEARCH_CLIENTS) {
+                if (System.currentTimeMillis() - start > SEARCH_DEADLINE_MS) {
+                    lastErr = "deadline " + SEARCH_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
                 try {
                     JSONObject body = baseContext(c);
                     body.put("query", query);
                     body.put("params", SEARCH_SONG_PARAMS);
-                    JSONObject res = post("search", body, c);
+                    JSONObject res = post("search", body, c, SEARCH_DEADLINE_MS - (System.currentTimeMillis() - start));
                     out = parseSearch(res);
                     if (out != null && !out.isEmpty()) { used = c.name; break; }
                     lastErr = c.name + ": 0 results";
@@ -248,9 +298,14 @@ public class InnerTubeClient {
 
     public void getStream(final String videoId, final StreamCallback cb) {
         executor.execute(() -> {
+            long start = System.currentTimeMillis();
             StreamResult best = null;
             String lastErr = "";
             for (ClientDef c : PLAYER_CLIENTS) {
+                if (System.currentTimeMillis() - start > PLAYER_DEADLINE_MS) {
+                    lastErr = "deadline " + PLAYER_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
                 try {
                     JSONObject body = baseContext(c);
                     body.put("videoId", videoId);
@@ -268,7 +323,7 @@ public class InnerTubeClient {
                         sid.put("poToken", poToken);
                         body.put("serviceIntegrityDimensions", sid);
                     }
-                    JSONObject res = post("player", body, c);
+                    JSONObject res = post("player", body, c, PLAYER_DEADLINE_MS - (System.currentTimeMillis() - start));
                     StreamResult r = parsePlayer(res, c.name);
                     if (r.url != null && !r.url.isEmpty()) { best = r; break; }
                     // Remember the most informative failure (e.g. LOGIN_REQUIRED).
@@ -290,15 +345,20 @@ public class InnerTubeClient {
 
     public void getSimilar(final String videoId, final SimilarCallback cb) {
         executor.execute(() -> {
+            long start = System.currentTimeMillis();
             List<Track> out = null;
             String used = "", lastErr = "";
             for (ClientDef c : NEXT_CLIENTS) {
+                if (System.currentTimeMillis() - start > SIMILAR_DEADLINE_MS) {
+                    lastErr = "deadline " + SIMILAR_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
                 try {
                     JSONObject body = baseContext(c);
                     body.put("videoId", videoId);
                     // playlistId "RDAMVM<videoId>" = radio/autoplay mix.
                     body.put("playlistId", "RDAMVM" + videoId);
-                    JSONObject res = post("next", body, c);
+                    JSONObject res = post("next", body, c, SIMILAR_DEADLINE_MS - (System.currentTimeMillis() - start));
                     out = parseNext(res);
                     if (out != null && !out.isEmpty()) { used = c.name; break; }
                     lastErr = c.name + ": 0 results";
@@ -356,16 +416,19 @@ public class InnerTubeClient {
         return body;
     }
 
-    private JSONObject post(String endpoint, JSONObject body, ClientDef c) throws Exception {
+    private JSONObject post(String endpoint, JSONObject body, ClientDef c, long deadlineMs) throws Exception {
+        long start = System.currentTimeMillis();
         Exception last = null;
         for (String host : HOSTS) {
+            long remaining = deadlineMs - (System.currentTimeMillis() - start);
+            if (remaining <= 0) throw new Exception("deadline " + deadlineMs + "ms exceeded");
             String urlStr = host + endpoint;
             if (!INNER_TUBE_API_KEY.isEmpty()) urlStr += "?key=" + INNER_TUBE_API_KEY;
             HttpURLConnection conn = null;
             try {
                 conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setConnectTimeout((int) Math.min(CONNECT_TIMEOUT_MS, remaining));
+                conn.setReadTimeout((int) Math.min(READ_TIMEOUT_MS, remaining));
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");

@@ -5,7 +5,20 @@ the offline fallback copy in `app/src/main/assets/www/` plus the reference
 copy in `web/`. This file records what was synced, so the morning push can
 tell at a glance whether the fallback is stale.
 
-## Current sync — 2026-12-03 (v2.0, InnerTube — PREVIEW ONLY, NOT pushed)
+## Current sync — 2026-12-03 (v2.2, "server not connect" fix — PREVIEW ONLY, NOT pushed)
+
+- Source: Flute **v2.2** (connection/diagnostics fix on top of v2.1 Spotify UI + v2 InnerTube playback).
+- `~/workspace/flute/index.html` — md5 `903548f22b0287697c538c00255c0b5e` (109,310 bytes). Copied to both places below, with the one-line bridge `<script src="flute-native-bridge.js">` added before `</body>` in each:
+  - `web/index.html` — md5 `7bd7a53c43c9ebd1f4d1fa32026acfa6`
+  - `app/src/main/assets/www/index.html` — same content as `web/index.html` (byte-identical)
+- `web/flute-native-bridge.js` — md5 `ef3f84ce5567f06251bd687ba2dd0d6f`, copied identical to `app/src/main/assets/www/flute-native-bridge.js`.
+- Preview (single file, NOT in this repo): `~/workspace/flute-preview-v6.html` — md5 `470399616182b59a3c6af93f994cb491` (source minus manifest/icon links, service worker disabled).
+- **Root causes found:** (1) InnerTube was tried FIRST, serially, with huge timeouts — web up to 48s search / 72s stream, native up to 162–243s — before Piped was even tried; on a phone where music.youtube.com is slow/blocked every search/play hung for a minute and looked like "server not connect". (2) Native InnerTubeClient used a single-thread executor; a call outliving the bridge's 15s timeout kept running and queued every later call behind it. (3) Header label only tracked Piped — stuck on "connecting…" while InnerTube hung, then "all down" when Piped failed even if Invidious/InnerTube was fine. (4) **Boot crash (found by the new test): the v2.1 Spotify redesign removed #homeSearch/#homeGo/#quickChips from the HTML but left the JS bindings — `$('#homeGo').addEventListener` on null threw at boot and killed the ENTIRE script, so Home never loaded and nothing played while the UI looked fine. This hit the v2.1 preview (v5) and the APK's bundled fallback copy (v2.1); the live site (v2) still had those ids so it was unaffected.**
+- Web changes in v2.2: per-backend status table (innertube/piped/invidious, state/ms/detail), truthful header label (green + working backend name, red "no server" only if ALL down, yellow "checking…"), fetchJSON 20s timeout + 1 retry on timeout/network errors, InnerTube web calls race in parallel (Promise.any, 5s cap), search/trending race all 3 backends in parallel, stream candidates resolve InnerTube concurrently with Piped/Invidious, Diagnostics with VERDICT line + per-backend table + "Copy diagnostics", boot probe at 300ms (not awaited), truthful play-failure toasts (search-works-but-no-stream vs no-server vs offline). v2.1 Spotify UI and v2 InnerTube playback logic unchanged otherwise.
+- Native changes in v2.2 (need a NEW APK build — web-only push does NOT carry them): `InnerTubeClient.java` (timeouts 5s connect / 8s read; overall deadlines SEARCH 20s / PLAYER 25s / SIMILAR 20s; `newCachedThreadPool()` instead of single-thread executor; new `probe()` returning {reachable, ms, detail}); `FluteBridge.java` (+ `innerTubeProbe`); `flute-native-bridge.js` (+ `__fluteNativeInnerTubeProbe`, 10s timeout). `MainActivity.java` unchanged — WebView settings already correct (JS, DOM storage, mixed content always allowed). `app/build.gradle` unchanged.
+- Tests: jsdom smoke test `/tmp/flute-test-v22/test-v22.js` **13/13 PASS** (phone scenario: InnerTube hangs, Piped+Invidious OK — search returns in <2s, label names a working backend, Diagnostics shows InnerTube DOWN/Piped UP; all-down scenario — label "no server", verdict "No server reachable from this phone"). New structural test `tools/FluteStructureTest.js` **12/12 PASS** (script parses, all 91 JS-referenced ids exist in HTML, tags balanced, APK copies byte-match source + bridge line, bridge parses). **Live InnerTube still NOT verified from this VM** (music.youtube.com curl returned 000; network approval timed out) — first real proof must be the phone Diagnostics test.
+
+## Previous sync — 2026-12-03 (v2.0, InnerTube — PREVIEW ONLY, NOT pushed)
 
 - Source: Flute **v2.0** (direct InnerTube first, RiMusic style; Piped/Invidious kept as last-resort fallback).
 - `~/workspace/flute/index.html` — md5 `2b5e868093efed8f3dfff3a307232644` (82,983 bytes). Copied to both places below, with the one-line bridge `<script src="flute-native-bridge.js">` added before `</body>` in each:
@@ -72,3 +85,10 @@ cp ~/workspace/flute-apk/web/flute-native-bridge.js \
 
 Then update the md5 + date at the top of this file. The hosted site
 itself needs no re-sync — the APK reads it live.
+
+## v2.1 sync — 2026-12-03 (Spotify-style UI redesign, playback logic untouched)
+- Source: ~/workspace/flute/index.html — md5 b66abf5ce1a7fef253d393ddcae38b91
+- Preview: ~/workspace/flute-preview-v5.html — md5 1a0647f73bd218acbf48f1a4a4368d47 (single-file copy: manifest/icon links stripped, service worker disabled)
+- APK copies: ~/workspace/flute-apk/web/index.html and app/src/main/assets/www/index.html — md5 02dfed604f69a277439c10b3a0e78023 (source + <script src="flute-native-bridge.js"> before </body>)
+- Bridge compatibility: new UI adds shuffleOn/repeatMode/setPlayerTint/renderHomeSections/renderSearchRecents/openCreateSheet; all globals the bridge uses still exist (audio, queue, qi, current, playIndex, togglePlay, nextTrack, prevTrack, setPlayIcons, resolveStream, vidOf, thumbOf, fmtDur, toast, __fluteTryNextCandidate, __fluteRadioNext). nextTrack() now honours shuffleOn (random pick) and repeatMode 2 is handled in the audio 'ended' listener before nextTrack() — native auto-advance via __fluteNativeTrackChanged is unaffected.
+- NOTE: when re-syncing, the bridge <script> tag must be re-added to BOTH APK copies — a check for the filename alone is not enough, it also appears in JS comments.

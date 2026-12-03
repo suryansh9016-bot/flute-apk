@@ -95,6 +95,22 @@
         return o;
       });
     };
+    /* v2.2: native connection probe for Diagnostics. The native client
+       answers directly (no WebView fetch), so a working probe while the
+       web fetch is blocked proves the phone's WebView/network is the
+       problem, not YouTube. */
+    window.__fluteNativeInnerTubeProbe = function () {
+      return new Promise(function (resolve, reject) {
+        if (!itHas('innerTubeProbe')) { reject(new Error('native probe not available (old APK)')); return; }
+        var id = 'it' + (++itSeq) + '_' + Date.now();
+        var timer = setTimeout(function () {
+          if (itPending[id]) { delete itPending[id]; reject(new Error('InnerTube probe timeout 10s')); }
+        }, 10000);
+        itPending[id] = { resolve: resolve, reject: reject, timer: timer, kind: 'probe' };
+        try { window.FluteNative.innerTubeProbe(id); }
+        catch (e) { clearTimeout(timer); delete itPending[id]; reject(e); }
+      });
+    };
     /* Play via native InnerTube: resolves the stream natively, hands it
        straight to ExoPlayer, and reports the backend. Rejects on any
        failure so the web player can fall back to Piped/Invidious. */
@@ -131,6 +147,9 @@
       var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
     };
     window.__fluteInnerTubeSimilarResult = function (jsonStr) {
+      var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
+    };
+    window.__fluteInnerTubeProbeResult = function (jsonStr) {
       var o = itParse(jsonStr); if (o) itSettle(o.requestId, null, o);
     };
     window.__fluteInnerTubeServed = function (jsonStr) {

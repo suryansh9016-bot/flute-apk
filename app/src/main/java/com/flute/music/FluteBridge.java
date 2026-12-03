@@ -163,6 +163,22 @@ public class FluteBridge {
         innerTube.refreshVisitorData();
     }
 
+    /** v2.2: native connection probe for Diagnostics. Callback:
+     *  __fluteInnerTubeProbeResult(json {requestId, reachable, ms, detail}).
+     *  Asks the native InnerTube client directly — if this works while the
+     *  web fetch is blocked, the phone's WebView/network is the problem,
+     *  not YouTube. */
+    @JavascriptInterface
+    public void innerTubeProbe(final String requestId) {
+        innerTube.probe(result -> {
+            try {
+                result.put("requestId", requestId);
+                callJs("window.__fluteInnerTubeProbeResult && window.__fluteInnerTubeProbeResult("
+                        + jsString(result.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
     /** Play a resolved stream URL natively (ExoPlayer + foreground service). */
     @JavascriptInterface
     public void play(String url, String title, String artist, String artworkUrl,
