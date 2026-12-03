@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Foreground service that keeps music playing with the screen off.
+         mediaPlayback is the only type a music app needs. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="Flute"
+        android:theme="@style/Theme.Flute"
+        android:hardwareAccelerated="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Real audio playback lives here, not in the WebView: ExoPlayer
+             inside a MediaSessionService. Media3 turns it into a foreground
+             service with lock-screen / notification controls automatically. -->
+        <service
+            android:name=".FlutePlaybackService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
+
+        <!-- Keeps downloaded (offline) songs playing with the screen off.
+             Those play in the WebView (ExoPlayer cannot read IndexedDB
+             blobs), so this plain foreground service just keeps the process
+             alive and shows a notification with working buttons. -->
+        <service
+            android:name=".KeepAliveService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="false" />
+
+        <!-- Notification buttons for the keep-alive service. Not exported:
+             only our own notifications can reach it. -->
+        <receiver
+            android:name=".FluteActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.flute.music.ACTION_TOGGLE" />
+                <action android:name="com.flute.music.ACTION_NEXT" />
+                <action android:name="com.flute.music.ACTION_PREV" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+
+</manifest>

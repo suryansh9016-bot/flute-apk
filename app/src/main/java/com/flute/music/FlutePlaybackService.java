@@ -1,0 +1,201 @@
+package com.flute.music;
+
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.IBinder;
+
+import androidx.annotation.Nullable;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MediaMetadata;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.session.MediaSession;
+import androidx.media3.session.MediaSessionService;
+
+import java.util.Collections;
+
+/**
+ * The real audio player. ExoPlayer inside a MediaSessionService is the
+ * canonical Android pattern for background music: Media3 turns the session
+ * into a foreground service and builds the lock-screen / notification
+ * controls (play, pause, next, previous, seek) by itself. Nothing here
+ * depends on the WebView staying awake, which is exactly why a plain
+ * WebView wrapper pauses on lock and this one does not.
+ *
+ * The web app owns the queue and resolves stream URLs (Piped). It hands
+ * this service one track at a time through FluteBridge, plus the next
+ * track when it has resolved it, so ExoPlayer can auto-advance natively
+ * even if the WebView is throttled in the background.
+ */
+public class FlutePlaybackService extends MediaSessionService {
+
+    public static final String ACTION_PLAY = "com.flute.music.PLAY";
+    public static final String ACTION_SET_NEXT = "com.flute.music.SET_NEXT";
+    public static final String ACTION_PAUSE = "com.flute.music.PAUSE";
+    public static final String ACTION_RESUME = "com.flute.music.RESUME";
+    public static final String ACTION_SEEK = "com.flute.music.SEEK";
+    public static final String ACTION_STOP = "com.flute.music.STOP";
+
+    public static final String EXTRA_URL = "url";
+    public static final String EXTRA_TITLE = "title";
+    public static final String EXTRA_ARTIST = "artist";
+    public static final String EXTRA_ARTWORK = "artwork";
+    public static final String EXTRA_VIDEO_ID = "videoId";
+    public static final String EXTRA_POSITION_MS = "positionMs";
+
+    private ExoPlayer player;
+    private MediaSession mediaSession;
+
+    // ---- entry points used by MainActivity / FluteBridge ----
+
+    public static void startPlay(Context ctx, String url, String title, String artist,
+                                 String artworkUrl, String videoId) {
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PLAY);
+        putTrack(i, url, title, artist, artworkUrl, videoId);
+        ctx.startService(i);
+    }
+
+    public static void startSetNext(Context ctx, String url, String title, String artist,
+                                    String artworkUrl, String videoId) {
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
+        putTrack(i, url, title, artist, artworkUrl, videoId);
+        ctx.startService(i);
+    }
+
+    public static void startPause(Context ctx) {
+        ctx.startService(new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PAUSE));
+    }
+
+    public static void startResume(Context ctx) {
+        ctx.startService(new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_RESUME));
+    }
+
+    public static void startSeek(Context ctx, long positionMs) {
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SEEK);
+        i.putExtra(EXTRA_POSITION_MS, positionMs);
+        ctx.startService(i);
+    }
+
+    public static void startStop(Context ctx) {
+        ctx.startService(new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_STOP));
+    }
+
+    private static void putTrack(Intent i, String url, String title, String artist,
+                                 String artworkUrl, String videoId) {
+        i.putExtra(EXTRA_URL, url);
+        i.putExtra(EXTRA_TITLE, title);
+        i.putExtra(EXTRA_ARTIST, artist);
+        i.putExtra(EXTRA_ARTWORK, artworkUrl);
+        i.putExtra(EXTRA_VIDEO_ID, videoId);
+    }
+
+    // ---- service lifecycle ----
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        player = new ExoPlayer.Builder(this)
+                .setAudioAttributes(
+                        new AudioAttributes.Builder()
+                                .setUsage(C.USAGE_MEDIA)
+                                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                                .build(),
+                        /* handleAudioFocus= */ true)
+                .setHandleAudioBecomingNoisy(true) // pause when headphones unplug
+                .setWakeMode(C.WAKE_MODE_NETWORK)  // keep streaming with screen off
+                .build();
+        mediaSession = new MediaSession.Builder(this, player).build();
+    }
+
+    @Override
+    public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        if (intent != null && intent.getAction() != null && player != null) {
+            switch (intent.getAction()) {
+                case ACTION_PLAY: {
+                    MediaItem item = toMediaItem(intent);
+                    if (item != null) {
+                        player.setMediaItems(Collections.singletonList(item),
+                                /* resetPosition= */ true);
+                        player.prepare();
+                        player.play();
+                    }
+                    break;
+                }
+                case ACTION_SET_NEXT: {
+                    // Rolling window: keep at most current + next. ExoPlayer
+                    // auto-advances to the next item on its own.
+                    MediaItem item = toMediaItem(intent);
+                    if (item != null && player.getMediaItemCount() > 0) {
+                        if (player.getMediaItemCount() == 1) {
+                            player.addMediaItem(item);
+                        } else {
+                            player.replaceMediaItem(1, item);
+                        }
+                    }
+                    break;
+                }
+                case ACTION_PAUSE:
+                    player.pause();
+                    break;
+                case ACTION_RESUME:
+                    player.play();
+                    break;
+                case ACTION_SEEK:
+                    player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0));
+                    break;
+                case ACTION_STOP:
+                    player.stop();
+                    player.clearMediaItems();
+                    stopSelf();
+                    break;
+                default:
+                    break;
+            }
+        }
+        return super.onStartCommand(intent, flags, startId);
+    }
+
+    @Nullable
+    private MediaItem toMediaItem(Intent intent) {
+        String url = intent.getStringExtra(EXTRA_URL);
+        if (url == null || url.isEmpty()) return null;
+        MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                .setTitle(intent.getStringExtra(EXTRA_TITLE))
+                .setArtist(intent.getStringExtra(EXTRA_ARTIST));
+        String artwork = intent.getStringExtra(EXTRA_ARTWORK);
+        if (artwork != null && !artwork.isEmpty()) {
+            meta.setArtworkUri(Uri.parse(artwork));
+        }
+        return new MediaItem.Builder()
+                .setMediaId(intent.getStringExtra(EXTRA_VIDEO_ID))
+                .setUri(Uri.parse(url))
+                .setMediaMetadata(meta.build())
+                .build();
+    }
+
+    @Nullable
+    @Override
+    public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) {
+        return mediaSession;
+    }
+
+    @Override
+    public void onDestroy() {
+        if (mediaSession != null) {
+            mediaSession.release();
+            mediaSession = null;
+        }
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return super.onBind(intent);
+    }
+}

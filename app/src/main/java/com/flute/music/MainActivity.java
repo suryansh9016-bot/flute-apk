@@ -1,0 +1,300 @@
+package com.flute.music;
+
+import android.app.Activity;
+import android.content.ComponentName;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.session.MediaController;
+import androidx.media3.session.SessionToken;
+
+import com.google.common.util.concurrent.ListenableFuture;
+
+import java.lang.ref.WeakReference;
+
+/**
+ * Flute — thin shell around the hosted Flute web app.
+ *
+ * Fast-development rule (same as Chaturanga): the app loads the live site,
+ * so web edits go live with no new APK. The APK only changes when the
+ * native shell itself changes (name, icon, permissions, playback).
+ *
+ * Audio is NOT played by the WebView. When the web app starts a streamed
+ * song it hands the stream URL to the native player through the
+ * "FluteNative" Javascript bridge (see FluteBridge + web/flute-native-bridge.js).
+ * The native player is ExoPlayer inside FlutePlaybackService, so music keeps
+ * playing with the screen off and the lock screen shows real controls.
+ * Downloaded songs (IndexedDB blobs) cannot be handed to ExoPlayer, so they
+ * keep playing in the WebView while KeepAliveService holds a foreground
+ * service open for them.
+ */
+public class MainActivity extends Activity {
+
+    /**
+     * The hosted Flute site. This repo (flute-apk) and the web repo (flute)
+     * are separate on purpose: push a web fix to the flute repo and this app
+     * picks it up at once. If the web repo is ever renamed, change this one
+     * line — and the same string in README.md.
+     */
+    static final String SITE_URL = "https://suryansh9016-bot.github.io/flute/";
+
+    /** Bundled copy of the web app, used only when the hosted site is unreachable. */
+    private static final String FALLBACK_URL = "file:///android_asset/www/index.html";
+
+    private WebView webView;
+    private boolean triedFallback = false;
+
+    private ListenableFuture<MediaController> controllerFuture;
+    private MediaController mediaController;
+
+    private final Handler progressHandler = new Handler(Looper.getMainLooper());
+    private final Runnable progressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            reportProgress();
+            progressHandler.postDelayed(this, 1000);
+        }
+    };
+
+    /** Lets FluteActionReceiver (notification buttons, keep-alive mode) reach us. */
+    private static WeakReference<MainActivity> currentInstance = new WeakReference<>(null);
+
+    static MainActivity getCurrent() {
+        return currentInstance.get();
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        currentInstance = new WeakReference<>(this);
+        setContentView(R.layout.activity_main);
+
+        webView = findViewById(R.id.webview);
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setSupportZoom(false);
+        // Let the site play audio without needing a first tap.
+        settings.setMediaPlaybackRequiresUserGesture(false);
+
+        // The bridge the web app talks to: window.FluteNative.play(...) etc.
+        // Only exists inside this APK — in a browser the same site just
+        // plays through <audio> as before.
+        webView.addJavascriptInterface(new FluteBridge(this), "FluteNative");
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                // Hosted site unreachable (offline / Pages down): fall back to
+                // the bundled copy instead of showing a dead error page.
+                if (request.isForMainFrame() && !triedFallback) {
+                    triedFallback = true;
+                    view.loadUrl(FALLBACK_URL);
+                    Toast.makeText(MainActivity.this,
+                            "Flute site unreachable — using the bundled copy",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState);
+        } else {
+            webView.loadUrl(SITE_URL);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Native playback: called from FluteBridge (main thread) and from the
+    // web UI through it. The service owns the player; this activity owns
+    // the MediaController that watches it and reports back to the web UI.
+    // ------------------------------------------------------------------
+
+    /** Start (or switch to) a streamed track in the native player. */
+    void playNative(String url, String title, String artist, String artworkUrl,
+                    long durationMs, String videoId) {
+        stopKeepAlive();
+        FlutePlaybackService.startPlay(this, url, title, artist, artworkUrl, videoId);
+        connectController();
+    }
+
+    /** Hand the next track to the native player so it can auto-advance. */
+    void setNativeNext(String url, String title, String artist, String artworkUrl,
+                       long durationMs, String videoId) {
+        FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId);
+    }
+
+    void pauseNative() {
+        FlutePlaybackService.startPause(this);
+    }
+
+    void resumeNative() {
+        FlutePlaybackService.startResume(this);
+    }
+
+    void seekNative(long positionMs) {
+        FlutePlaybackService.startSeek(this, positionMs);
+    }
+
+    void stopNative() {
+        FlutePlaybackService.startStop(this);
+    }
+
+    /** Downloaded song playing in the WebView: hold a foreground service
+     *  open so the process (and the WebView audio) survives the lock. */
+    void keepAliveStart(String title, String artist) {
+        stopNative();
+        KeepAliveService.start(this, title, artist);
+    }
+
+    void keepAliveStop() {
+        KeepAliveService.stop(this);
+    }
+
+    private void stopKeepAlive() {
+        KeepAliveService.stop(this);
+    }
+
+    // ------------------------------------------------------------------
+    // MediaController: watches the native player and mirrors its state
+    // back into the web UI through the bridge's JS callbacks.
+    // ------------------------------------------------------------------
+
+    private void connectController() {
+        if (controllerFuture != null) return;
+        SessionToken token = new SessionToken(this,
+                new ComponentName(this, FlutePlaybackService.class));
+        controllerFuture = new MediaController.Builder(this, token).buildAsync();
+        // Activity.getMainExecutor() needs API 28; minSdk is 24, so post
+        // through the main-thread Handler instead.
+        controllerFuture.addListener(() -> {
+            try {
+                mediaController = controllerFuture.get();
+                mediaController.addListener(controllerListener);
+            } catch (Exception e) {
+                mediaController = null;
+            }
+        }, command -> progressHandler.post(command));
+    }
+
+    private void disconnectController() {
+        if (mediaController != null) {
+            mediaController.removeListener(controllerListener);
+            mediaController = null;
+        }
+        if (controllerFuture != null) {
+            MediaController.releaseFuture(controllerFuture);
+            controllerFuture = null;
+        }
+    }
+
+    private final Player.Listener controllerListener = new Player.Listener() {
+        @Override
+        public void onPlaybackStateChanged(int state) {
+            if (state == Player.STATE_ENDED) {
+                // Playlist ran out (no next track was queued).
+                callJs("window.__fluteNativeEnded && window.__fluteNativeEnded()");
+            }
+        }
+
+        @Override
+        public void onMediaMetadataChanged(MediaMetadata metadata) {
+            MediaItem item = mediaController != null
+                    ? mediaController.getCurrentMediaItem() : null;
+            if (item != null && item.mediaId != null) {
+                callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
+                        + item.mediaId + "')");
+            }
+        }
+
+        @Override
+        public void onIsPlayingChanged(boolean isPlaying) {
+            callJs("window.__fluteNativePlaying && window.__fluteNativePlaying("
+                    + isPlaying + ")");
+            reportProgress();
+        }
+
+        @Override
+        public void onPlayerError(PlaybackException error) {
+            callJs("window.__fluteNativeError && window.__fluteNativeError('stream')");
+        }
+    };
+
+    private void reportProgress() {
+        if (mediaController == null || !mediaController.isPlaying()) return;
+        long pos = mediaController.getCurrentPosition();
+        long dur = mediaController.getDuration();
+        if (dur == C.TIME_UNSET) dur = 0;
+        callJs("window.__fluteNativeProgress && window.__fluteNativeProgress("
+                + pos + "," + dur + ")");
+    }
+
+    /** Called from FluteActionReceiver when a keep-alive notification
+     *  button is pressed (downloaded song playing in the WebView). */
+    void onNotificationAction(String command) {
+        callJs("window.__fluteNativeCommand && window.__fluteNativeCommand('"
+                + command + "')");
+    }
+
+    void callJs(String script) {
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(script, null);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Lifecycle
+    // ------------------------------------------------------------------
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        // Reconnect after the app was stopped (e.g. screen locked and then
+        // unlocked): onStop disconnects the controller, so reconnect here.
+        // No-op if already connected; binding starts the service if needed.
+        connectController();
+        progressHandler.post(progressRunnable);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        progressHandler.removeCallbacks(progressRunnable);
+        disconnectController();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        webView.saveState(outState);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+}

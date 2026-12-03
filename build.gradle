@@ -1,0 +1,7 @@
+// Top-level build file — same toolchain as chaturanga-apk (proven to build
+// in GitHub Actions). Do not bump AGP/Gradle without also checking the
+// Media3 version: Media3 1.4.1 is the last line that builds with
+// compileSdk 34. Media3 1.5.0+ needs compileSdk 35.
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}
