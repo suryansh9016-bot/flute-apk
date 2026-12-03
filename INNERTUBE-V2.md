@@ -31,7 +31,7 @@ NewPipe currently send no key at all.
 - **NEW `app/src/main/java/com/flute/music/InnerTubeClient.java`**
   (pure Java, `HttpURLConnection` + built-in `org.json`, no new Gradle
   dependency). Search / player / next, with these clients in order:
-  - `/player`: v2.4 ladder ANDROID_VR first, then ANDROID_MUSIC, then
+  - `/player`: v2.5 ladder ANDROID_VR first, then IOS, then ANDROID_MUSIC, then
     ANDROID, then IOS (WEB_REMIX removed — SABR-only most often).
     ANDROID_VR returns direct unencrypted itag 251/140 most reliably;
     a client returning only signatureCipher is reported ("cipher-only"),

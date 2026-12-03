@@ -1,4 +1,4 @@
-/* Flute v2.4 jsdom test — RDAMVM radio, continuation, fallbacks.
+/* Flute v2.5 jsdom test — RDAMVM radio, continuation, fallbacks, v2.5 Up Next / covers / sheet / playback priority.
    Run: npm install jsdom --no-audit --no-fund && node FluteRadioTest.js
    (jsdom is a TEST-ONLY dependency, not part of the app)
    No network: fetch is stubbed with canned InnerTube/Piped/Last.fm answers. */
@@ -164,7 +164,8 @@ function check(name, cond, extra) {
   // --- G. Toast is the dark frosted pill, not the white one
   const styleText = [...window.document.querySelectorAll('style')].map(s => s.textContent).join('\n');
   check('G1 toast uses dark frosted glass', /#toast\{[^}]*background:rgba\(20,22,26/.test(styleText));
-  check('G2 toast height is 40px', /#toast\{[^}]*height:40px/.test(styleText));
+  check('G2 toast height is 36px', /#toast\{[^}]*height:36px/.test(styleText));
+  check('G5 toast is a tiny top-pinned single-line pill', /#toast\{[^}]*top:10px/.test(styleText) && /#toast\{[^}]*font-size:12px/.test(styleText) && /#toast\{[^}]*white-space:nowrap/.test(styleText));
   check('G3 no white toast rule remains', !/#toast\{[^}]*background:#fff/.test(styleText));
   ev(`toast('test toast')`);
   check('G4 toast shows', window.document.querySelector('#toast').classList.contains('show'));
@@ -174,6 +175,33 @@ function check(name, cond, extra) {
   check('H2 cleans [Lyrics] | channel', ev(`cleanTitleForLfm('Raabta [Lyrics] | T-Series')`) === 'Raabta');
   check('H3 cleans feat.', ev(`cleanTitleForLfm('Chaiyya Chaiyya feat. Sukhwinder Singh')`) === 'Chaiyya Chaiyya');
   check('H4 strips - Topic from artist', ev(`cleanArtistForLfm('Arijit Singh - Topic')`) === 'Arijit Singh');
+
+  // --- I. v2.5: hi-res covers, clean rows, Up Next IS radio, sheet, browser-first YT
+  check('I1 lh3 thumb rewritten to 544x544', ev(`hiResThumb('https://lh3.googleusercontent.com/abc=w120-h120-l90-rj')`) === 'https://lh3.googleusercontent.com/abc=w544-h544-l90-rj');
+  check('I2 i.ytimg mqdefault rewritten to hqdefault', ev(`hiResThumb('https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg')`) === 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  check('I3 i.ytimg hqdefault left alone', ev(`hiResThumb('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')`) === 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  const row0 = ev(`trackRow({videoId:'BBB',title:'Radio Song B',uploader:'Artist B',duration:0,thumbnail:'',src:'InnerTube'},[])`);
+  check('I4 row strips InnerTube tag', !row0.includes('InnerTube'));
+  check('I5 row hides unknown duration (no 0:00)', !row0.includes('0:00'));
+  const row180 = ev(`trackRow({videoId:'BBB',title:'Radio Song B',uploader:'Artist B',duration:180,thumbnail:'',src:'InnerTube'},[])`);
+  check('I6 row shows real duration 3:00', row180.includes('3:00'));
+  check('I7 no duplicate Similar section in the DOM', !window.document.querySelector('#similarList') && !window.document.querySelector('#similarTitle'));
+  ev(`setPlayerTab('queue')`);
+  check('I8 Up Next opens the 75dvh sheet', window.document.querySelector('#pSheet').classList.contains('open') && window.document.querySelector('#pSheetTitle').textContent === 'Up Next');
+  check('I9 sheet is 75dvh', /#pSheet\{[^}]*height:75dvh/.test(styleText));
+  ev(`setPlayerTab('queue')`);
+  check('I10 tapping the same tab closes the sheet', !window.document.querySelector('#pSheet').classList.contains('open'));
+
+  // --- J. v2.5 browser-first playback: YT IFrame first, no Piped candidate list
+  const pipedBefore = calls.pipedStreams;
+  ev(`queue=[{videoId:'dQw4w9WgXcQ',title:'Never Gonna Give You Up',uploader:'Rick Astley',duration:212,thumbnail:'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg'}]; qi=0; curCandidates=[];`);
+  await ev('playIndex(0)');
+  await new Promise(r => setTimeout(r, 800)); // renderSimilar (radio) settles
+  check('J1 browser plays via hidden YouTube player first', window.__ytLoaded === 'dQw4w9WgXcQ', 'loaded=' + window.__ytLoaded);
+  check('J2 no Piped candidate list was built for playback', ev('curCandidates.length') === 0 && calls.pipedStreams === pipedBefore, 'curCandidates=' + ev('curCandidates.length'));
+  check('J3 RDAMVM radio replaced Up Next in the queue', ev(`queue.some(t=>t.videoId==='BBB'&&t.radio)`) && ev(`queue.some(t=>t.videoId==='CCC'&&t.radio)`), ev(`queue.map(t=>t.videoId+':'+!!t.radio).join(',')`));
+  check('J4 disc art is hi-res hqdefault', String(window.document.querySelector('#pArt').src).includes('hqdefault.jpg'), window.document.querySelector('#pArt').src);
+  check('J5 disc img carries the ytimg crop class', window.document.querySelector('#pArt').classList.contains('ytimg'));
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (window.__bootErrors) console.log('boot errors:', window.__bootErrors);

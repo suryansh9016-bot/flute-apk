@@ -133,7 +133,9 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
 .dl-progress{font-size:12.5px;color:var(--mut);text-align:center;padding:4px 0 0;min-height:18px}
 
 /* toast + sheet */
-#toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%) translateY(20px);background:rgba(20,22,26,.92);color:#F5F6F8;border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);font-weight:600;font-size:13.5px;height:40px;display:flex;align-items:center;justify-content:center;padding:0 16px;border-radius:999px;z-index:80;opacity:0;pointer-events:none;transition:.2s;max-width:90vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+/* v2.5: tiny single-line non-blocking toast pinned at the TOP (never over
+   Play/Download/Share), 36px, auto-hides after 2s. Long text is ellipsised. */
+#toast{position:fixed;left:50%;top:10px;transform:translateX(-50%) translateY(-8px);background:rgba(20,22,26,.92);color:#F5F6F8;border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);font-weight:600;font-size:12px;height:36px;display:flex;align-items:center;justify-content:center;padding:0 16px;border-radius:999px;z-index:80;opacity:0;pointer-events:none;transition:.2s;max-width:92vw;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #sheet{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center}
 #sheet.open{display:flex}
@@ -325,6 +327,27 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 .inst-row{border-bottom:1px solid rgba(255,255,255,.06)}
 .diag-log{background:#0D0E11;border:1px solid var(--line);color:#D1D5DB}
 @media (min-width:520px){#app{border-left:1px solid var(--line);border-right:1px solid var(--line)}}
+/* ---------- v2.5: locked Now Playing + slide-up sheet + hi-res disc ---------- */
+/* The player is one stable 100dvh screen: the scroll area never scrolls
+   (overflow:hidden) and the stack (disc/info/scrubber/controls/pills/tabs)
+   is fitted — Up Next never peeks out at the bottom. On short screens the
+   disc shrinks so the stack still fits. */
+#player{height:100dvh;overflow:hidden}
+.p-scroll{overflow:hidden;display:flex;flex-direction:column}
+@media (max-height:700px){.p-disc{width:200px;height:200px;margin:8px auto}}
+/* i.ytimg.com thumbs are 16:9 with black letterbox bars: scale 1.32x inside
+   the circular disc mask so the bars are cropped out cleanly. */
+.p-disc img.ytimg{object-fit:cover;transform:scale(1.32)}
+/* Up Next / Lyrics slide-up sheet: 75dvh, own scroll, drag handle + close. */
+#pSheet{position:absolute;left:0;right:0;bottom:0;height:75dvh;z-index:6;transform:translateY(102%);transition:transform .25s ease;pointer-events:none}
+#pSheet.open{transform:translateY(0);pointer-events:auto}
+.p-sheet-box{height:100%;background:#14161A;border:1px solid var(--line);border-bottom:0;border-radius:20px 20px 0 0;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 -12px 40px rgba(0,0,0,.6)}
+.p-sheet-drag{flex:none;width:44px;height:5px;border-radius:3px;background:rgba(255,255,255,.3);margin:10px auto 2px;font-size:0}
+.p-sheet-head{flex:none;display:flex;align-items:center;justify-content:space-between;padding:6px 20px 4px}
+.p-sheet-head h3{margin:0;font-size:17px}
+.p-sheet-close{width:44px;height:44px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#F5F6F8;font-size:18px;background:var(--card)}
+.p-sheet-body{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 0 24px}
+.p-sheet-body .p-panel{padding:6px 20px 10px}
 </style>
 </head>
 <body>
@@ -452,10 +475,17 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
     <button class="pill-btn" id="pShare">Share</button>
   </div>
   <div class="dl-progress" id="dlProgress"></div>
+  </div>
   <div class="p-tabs" role="tablist" aria-label="Now playing panels">
-    <button class="p-tab on" id="pTabQueue" role="tab">Up Next</button>
+    <button class="p-tab" id="pTabQueue" role="tab">Up Next</button>
     <button class="p-tab" id="pTabLyrics" role="tab">Lyrics</button>
   </div>
+  <!-- v2.5: Up Next / Lyrics live in a 75dvh slide-up sheet, not inside the
+       player scroll area — the main player never shifts or scrolls. -->
+  <div id="pSheet" aria-hidden="true"><div class="p-sheet-box">
+  <button class="p-sheet-drag" id="pSheetDrag" aria-label="Close panel">—</button>
+  <div class="p-sheet-head"><h3 id="pSheetTitle">Up Next</h3><button class="p-sheet-close" id="pSheetClose" aria-label="Close">✕</button></div>
+  <div class="p-sheet-body">
   <div class="p-panel" id="pPanelLyrics" style="display:none">
   <div class="lyrics-card" id="lyricsCard">
     <div class="l-head"><h4>Lyrics</h4>
@@ -469,11 +499,11 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
   </div>
   <div class="p-panel" id="pPanelQueue">
   <div class="p-queue"><h3>Up next</h3><div id="queueList"></div>
-  <h3 id="similarTitle" style="display:none">Similar songs</h3><div id="similarList"></div>
   <div style="display:flex;gap:8px;margin-top:14px"><button class="pill-btn primary" id="playSimilarBtn" style="flex:1">▶ Play similar</button><button class="pill-btn" id="radioBtn" style="flex:1">Radio: On</button></div>
-  <p class="hint" style="margin-top:10px">Radio keeps playing similar songs when the queue runs out. Similar songs come from YouTube Music radio (RDAMVM) first, then Piped and Invidious — each row says where it came from. Last.fm is tried too if you add a key in Settings, but Last.fm similar songs now need a Pro subscription, so Flute never waits on it.</p></div>
+  <p class="hint" style="margin-top:10px">Up Next is YouTube Music radio for the song that's playing (RDAMVM) — it refills itself as it runs low, so playback never stops. Last.fm is tried too if you add a key in Settings, but Last.fm similar songs now need a Pro subscription, so Flute never waits on it.</p></div>
   </div>
   </div>
+  </div></div>
 </div>
 
 <!-- SETTINGS / MORE SHEET -->
@@ -483,6 +513,22 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 <div id="ytWrap" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;overflow:hidden" aria-hidden="true"><div id="ytPlayer"></div></div>
 <script>
 "use strict";
+/* Flute v2.5 (2026-12-03) — Up Next / covers / player stability / playback priority.
+   (1) RDAMVM radio IS Up Next now: whenever a song starts, its radio tracks
+   REPLACE the Up Next queue (flagged radio:true, previous radio tail dropped);
+   the duplicate "Similar to..." section below Up Next is gone. No more
+   "· InnerTube" debug tags in artist subtitles; unknown durations (0:00)
+   are hidden instead of printed. (2) Hi-res disc art: lh3 URLs rewritten
+   to =w544-h544-l90-rj; i.ytimg.com thumbs use hqdefault.jpg, scaled 1.32x
+   inside the circular disc so letterbox bars are cropped out. (3) Now
+   Playing is locked to 100dvh/overflow:hidden with a fitted stack; Up Next
+   / Lyrics open as a 75dvh slide-up sheet with drag handle + close button.
+   The error toast is now a tiny 36px single-line pill pinned at the TOP,
+   auto-hiding after 2s — it never covers Play/Download/Share. (4) Playback
+   priority: APK goes native InnerTube (ANDROID_VR first, then IOS) straight
+   to ExoPlayer and never wastes time on dead Piped/Invidious candidates;
+   the browser defaults immediately to the hidden YouTube IFrame player.
+   Obsidian Vinyl UI otherwise unchanged.
 /* Flute v2.4 (2026-12-03) — "no playable stream" fix. UI is v2.3 Obsidian Vinyl, unchanged.
    (1) InnerTube ladder ANDROID_VR -> ANDROID_MUSIC -> ANDROID -> IOS (native + web
    attempt); ANDROID_VR returns direct unencrypted itag 251/140 most reliably.
@@ -844,9 +890,9 @@ async function innerTubeSearchWeb(q){
 async function innerTubePlayerWeb(videoId){
   lastInnerTube={tried:true,ok:false,client:'',detail:''};
   backendState('innertube','checking',null,'resolving stream…');
-  /* v2.4 ladder: ANDROID_VR first (direct unencrypted 251/140 most reliably),
-     then ANDROID_MUSIC, ANDROID, IOS. WEB_REMIX is out: most likely SABR-only. */
-  const attempts=['ANDROID_VR','ANDROID_MUSIC','ANDROID','IOS'].map(async name=>{
+  /* v2.5 ladder: ANDROID_VR first (direct unencrypted 251/140 most reliably),
+     then IOS, then ANDROID_MUSIC, ANDROID. WEB_REMIX is out: most likely SABR-only. */
+  const attempts=['ANDROID_VR','IOS','ANDROID_MUSIC','ANDROID'].map(async name=>{
     const res=await innerTubePost('player',{videoId,contentCheckOk:true,racyCheckOk:true,playbackContext:{contentPlaybackContext:{html5Preference:'HTML5_PREF_WANTS',signatureTimestamp:20110}}},IT_CLIENTS[name],5000);
     const picked=itPickAudio(res,name);
     if(!picked.url)throw new Error(name+': '+(picked.playabilityStatus||'')+' '+(picked.error||''));
@@ -928,8 +974,28 @@ const fmtDur=s=>{s=Math.max(0,Math.round(s||0));return Math.floor(s/60)+':'+Stri
 const fmtViews=v=>{if(v==null||+v<0)return'';v=+v;if(v>=1e9)return(v/1e9).toFixed(1).replace(/\.0$/,'')+'B views';if(v>=1e6)return(v/1e6).toFixed(1).replace(/\.0$/,'')+'M views';if(v>=1e3)return(v/1e3).toFixed(1).replace(/\.0$/,'')+'K views';return v+' views';};
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const vidOf=t=>t.videoId||(t.url||'').split('v=')[1]||'';
-const thumbOf=t=>t.thumbnail||t.thumbnailUrl||'';
-function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>el.classList.remove('show'),2400);}
+/* v2.5 hi-res covers: YouTube Music thumbs are lh3 URLs with a small size
+   token at the end (=w120-h120-...); rewrite it to a crisp square
+   544x544. i.ytimg.com thumbs are rewritten to hqdefault.jpg (the disc
+   scales them 1.32x via CSS to crop the 16:9 letterbox bars). */
+function hiResThumb(url){
+  url=String(url||'');if(!url)return'';
+  if(url.includes('lh3.googleusercontent.com')){
+    if(/=[^/=]*$/.test(url))return url.replace(/=[^/=]*$/,'=w544-h544-l90-rj');
+    return url+'=w544-h544-l90-rj';
+  }
+  if(url.includes('i.ytimg.com')){
+    const q=url.indexOf('?');const base=q>=0?url.slice(0,q):url;const suf=q>=0?url.slice(q):'';
+    return base.replace(/\/[^/]+$/,'/hqdefault.jpg')+suf;
+  }
+  return url;
+}
+const thumbOf=t=>hiResThumb(t.thumbnail||t.thumbnailUrl||'');
+/* v2.5: strip debug source tags (e.g. "· InnerTube") from artist subtitles. */
+function cleanSub(s){return String(s||'').replace(/\s*[·|]\s*InnerTube/gi,'').replace(/\s*\(InnerTube\)/gi,'').trim();}
+/* v2.5: unknown duration — hide it entirely instead of printing 0:00. */
+const durText=s=>{s=Math.round(s||0);return s>0?fmtDur(s):'';};
+function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>el.classList.remove('show'),2000);}
 /* ---------- v2.4: hidden YouTube IFrame player (browser fallback) ----------
    When native InnerTube + every Piped/Invidious candidate fails, the web
    player can still play through YouTube's own embed player (YT.Player) —
@@ -1123,7 +1189,6 @@ async function tryNextCandidate(reason){
     // 2) every shape once more through the plain WebView <audio>
     for(let i=0;i<curCandidates.length;i++){
       if(curCandTried[i+':web'])continue;
-      toast('Native player failed — trying in-app player…');
       if(await playCandidate(i,true,'web'))return;
     }
     playFailedSkip(new Error(reason||'all candidates failed'));
@@ -1146,11 +1211,11 @@ async function playFailedSkip(e){
     toast('Trying YouTube player\u2026');
     if(await ytPlayVideo(vidOf(t))){toast('Playing via YouTube player');return;}
   }
-  toast('\u201c'+(t?t.title:'song')+'\u201d won\u2019t play'+why.slice(0,90)+' — playing next\u2026');
+  toast('Skipping unavailable track…');
   setPlayIcons(false);
   // Don't stop dead: next song in the queue, else a similar song (radio).
   if(qi+1<queue.length){playIndex(qi+1);return;}
-  radioNext(true).then(ok=>{if(!ok)setTimeout(()=>toast('That song won\u2019t play on any server right now — try another song'),2600);});
+  radioNext(true);
 }
 /* v2.4: alternate-upload retry — if the first videoId has no playable stream,
    search "{cleanTitle} {artist} audio" and try the 2nd/3rd matches (usually
@@ -1158,10 +1223,13 @@ async function playFailedSkip(e){
    current/queue are only swapped AFTER an alternate actually plays, so a
    failed retry never corrupts the original track. */
 let altTriedFor='';
+function syncDiscArt(){
+  const pa=$('#pArt');if(pa)pa.classList.toggle('ytimg',/i\.ytimg\.com/.test(pa.src||''));
+}
 function swapCurrentTo(alt){
   current=alt;if(qi>=0)queue[qi]=alt;
   $('#miniArt').src=thumbOf(alt);$('#miniTitle').textContent=alt.title;$('#miniArtist').textContent=alt.uploader;
-  $('#pArt').src=thumbOf(alt);$('#pTitle').textContent=alt.title;$('#pArtist').textContent=alt.uploader;
+  $('#pArt').src=thumbOf(alt);syncDiscArt();$('#pTitle').textContent=alt.title;$('#pArtist').textContent=alt.uploader;
   setPlayerTint(vidOf(alt));renderLyrics();updateLikeBtn();updateDlBtn();setMediaSession();
 }
 async function tryAlternateUploads(t){
@@ -1198,7 +1266,7 @@ async function playIndex(i,autostart){
   const id=vidOf(current);
   $('#mini').classList.add('show');
   $('#miniArt').src=thumbOf(current);$('#miniTitle').textContent=current.title;$('#miniArtist').textContent=current.uploader;
-  $('#pArt').src=thumbOf(current);$('#pTitle').textContent=current.title;$('#pArtist').textContent=current.uploader;
+  $('#pArt').src=thumbOf(current);syncDiscArt();$('#pTitle').textContent=current.title;$('#pArtist').textContent=current.uploader;
   setPlayerTint(id);renderLyrics();
   $('#tCur').textContent='0:00';$('#tTot').textContent=fmtDur(current.duration);$('#seek').value=0;$('#miniProg').style.width='0%';
   updateLikeBtn();updateDlBtn();renderQueue();renderSimilar();markPlayingRow();
@@ -1207,19 +1275,33 @@ async function playIndex(i,autostart){
   /* offline copy wins */
   try{const rec=await idb.get(id);if(rec&&rec.blob){audio.src=URL.createObjectURL(rec.blob);if(autostart!==false)await audio.play().catch(()=>{});setPlayIcons(!audio.paused);return;}}catch(e){}
   curCandidates=[];curCandIdx=-1;curCandTried={};
-  /* v2: in the APK, try native InnerTube FIRST — direct YouTube Music
-     stream to ExoPlayer, no Piped/Invidious. On success the bridge sets
-     __fluteBackendUsed and playIndex returns early; on failure we fall
-     through to the v1.2 candidate list below. */
-  if(typeof window.__fluteNativeInnerTubePlay==='function'){
+  /* v2.5 PLAYBACK PRIORITY — no more wasting time on dead Piped/Invidious.
+     APK: native InnerTube (ANDROID_VR first, then IOS) straight to
+     ExoPlayer. If native + alternate uploads fail, skip the Piped/
+     Invidious candidate list entirely — those hosts are dead on
+     Suryansh's network — and go straight to the failure path (hidden
+     YouTube player, then next song). BROWSER: default IMMEDIATELY to the
+     hidden YouTube IFrame player (CORS blocks direct InnerTube streams
+     in a browser, so it is the only path that plays); Piped/Invidious
+     candidates are a silent last resort only if YouTube fails, and
+     never show an error popup. */
+  const isNative=typeof window.__fluteNativeInnerTubePlay==='function';
+  if(isNative){
     try{
       const served=await window.__fluteNativeInnerTubePlay(current);
       window.__fluteBackendUsed='InnerTube · '+(served&&served.backend?served.backend:'?');
       diag('played via native InnerTube: '+window.__fluteBackendUsed);
       setPlayIcons(true);return;
-    }catch(e){diag('native InnerTube play failed: '+(e.message||e)+' — trying alternate uploads, then Piped/Invidious candidates');}
+    }catch(e){diag('native InnerTube play failed: '+(e.message||e)+' — trying alternate uploads');}
+    if(await tryAlternateUploads(current))return;
+    diag('play failed '+id+': native InnerTube + alternates failed — Piped/Invidious skipped in the APK');
+    playFailedSkip(new Error('native InnerTube failed'));
+    return;
   }
-  /* v2.4: alternate-upload retry before the Piped/Invidious candidate list. */
+  /* Browser: YouTube IFrame player FIRST. */
+  ytTriedFor=id; /* mark tried so playFailedSkip doesn't retry it */
+  if(await ytPlayVideo(id)){setPlayIcons(true);return;}
+  diag('browser: YouTube player failed for '+id+' — trying alternate uploads, then Piped/Invidious as a last resort');
   if(await tryAlternateUploads(current))return;
   try{
     const cands=await resolveStreamCandidates(id);
@@ -1278,8 +1360,8 @@ function trackRow(t,list){
   const dl=downloaded.has(id)?'flex':'none';
   return `<button class="track ${current&&vidOf(current)===id?'playing':''}" data-id="${esc(id)}">
     <span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"><span class="dl-badge" style="display:${dl}">✓</span></span>
-    <span class="tmeta"><b>${esc(t.title)}</b><span>${esc(t.uploader)}${fmtViews(t.views)?' · '+fmtViews(t.views):''}${t.src?' · '+esc(t.src):''}</span></span>
-    <span class="tdur">${fmtDur(t.duration)}</span>
+    <span class="tmeta"><b>${esc(t.title)}</b><span>${esc(cleanSub(t.uploader))}${fmtViews(t.views)?' · '+fmtViews(t.views):''}</span></span>
+    ${durText(t.duration)?`<span class="tdur">${durText(t.duration)}</span>`:''}
     <span class="tact" data-act="menu" aria-label="Options">⋮</span></button>`;
 }
 function bindRows(container,list){
@@ -1367,7 +1449,7 @@ function renderSearchRecents(){
     const isLiked=liked.has(vidOf(t));
     return `<div class="recent-row" data-ri="${i}">
     <img src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0">
-    <span class="tmeta" style="flex:1;min-width:0"><b>${esc(t.title)}</b><span>Song • ${esc(t.uploader)}</span></span>
+    <span class="tmeta" style="flex:1;min-width:0"><b>${esc(t.title)}</b><span>Song • ${esc(cleanSub(t.uploader))}</span></span>
     <span class="rctl">
       <button class="rbtn ${isLiked?'green':''}" data-act="like" aria-label="Like">${isLiked?'✓':'＋'}</button>
       <button class="rbtn" data-act="add" aria-label="Add to playlist">＋</button>
@@ -1416,7 +1498,7 @@ async function loadTrending(){
   try{
     const o=await Promise.any(attempts.map(p=>p.then(v=>{if(!v.items.length)throw new Error('empty');return v;})));
     renderHomeSections(o.items);
-    box.innerHTML='<h3>Popular right now <span style="color:#888;font-size:12px">· via '+esc(o.via)+'</span></h3>'+o.items.map(t=>trackRow(t,o.items)).join('');bindRows(box,o.items);
+    box.innerHTML='<h3>Popular right now</h3>'+o.items.map(t=>trackRow(t,o.items)).join('');bindRows(box,o.items);
   }catch(e){
     box.innerHTML=`<div class="empty">Home is not loading right now.<br><span style="font-size:12px">${esc(searchVerdict())}</span><br><span style="font-size:12px">${esc(lastNetErrors.join(' | ')||'no network detail')}</span><br><br><button class="pill-btn primary" onclick="loadTrending()">Retry</button> <button class="pill-btn" onclick="openDiagnostics()">Diagnostics</button></div>`;
   }
@@ -1457,7 +1539,7 @@ async function doSearch(q){
   try{
     const o=await Promise.any(attempts.map(p=>p.then(v=>{if(!v.items.length)throw new Error(v.via+': 0 results');return v;})));
     const items=o.items;lastSearchItems=items;
-    box.innerHTML='<h3 style="margin-top:6px">Results for “'+esc(q)+'”<span style="color:#888;font-size:12px"> · via '+esc(o.via)+'</span></h3>'+items.map(t=>trackRow(t,items)).join('');bindRows(box,items);
+    box.innerHTML='<h3 style="margin-top:6px">Results for “'+esc(q)+'”</h3>'+items.map(t=>trackRow(t,items)).join('');bindRows(box,items);
   }catch(e){
     diag('search failed on all backends: '+(e.message||e));
     box.innerHTML=`<div class="empty">Search failed.<br><span style="font-size:12px">${esc(searchVerdict())}</span><br><span style="font-size:12px">${esc(lastNetErrors.join(' | ')||e.message||'unknown error')}</span><br><span style="font-size:12px">Opened as: ${esc(location.protocol)} · storage: ${storageOK?'OK':'BLOCKED'}</span><br><br><button class="pill-btn primary" onclick="doSearch(document.getElementById('searchInput').value)">Retry</button> <button class="pill-btn" onclick="openDiagnostics()">Diagnostics</button></div>`;
@@ -1481,7 +1563,7 @@ async function renderDownloads(){
 }
 function renderQueue(){
   const el=$('#queueList');if(!queue.length){el.innerHTML='<div class="empty">Queue is empty.</div>';return;}
-  el.innerHTML=queue.map((t,i)=>`<button class="track ${i===qi?'playing':''}" data-id="${esc(vidOf(t))}"><span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"></span><span class="tmeta"><b>${esc(t.title)}</b><span>${esc(t.uploader)}</span></span><span class="tdur">${fmtDur(t.duration)}</span></button>`).join('');
+  el.innerHTML=queue.map((t,i)=>`<button class="track ${i===qi?'playing':''}" data-id="${esc(vidOf(t))}"><span class="thumb-wrap"><img class="thumb" src="${esc(thumbOf(t))}" alt="" loading="lazy" onerror="this.style.opacity=0"></span><span class="tmeta"><b>${esc(t.title)}</b><span>${esc(cleanSub(t.uploader))}</span></span>${durText(t.duration)?`<span class="tdur">${durText(t.duration)}</span>`:''}</button>`).join('');
   el.querySelectorAll('.track').forEach(r=>r.addEventListener('click',()=>{const i=queue.findIndex(x=>vidOf(x)===r.dataset.id);if(i>=0)playIndex(i);}));
 }
 
@@ -1582,8 +1664,7 @@ async function fetchRadioMore(){
     if(!fresh.length){radioCont[id]=null;diag('radio continuation: 0 new tracks — token spent');return false;}
     radioCont[id]=res.continuation||null;
     fresh.forEach(x=>similarList.push({...x,src:'InnerTube'}));
-    renderSimilarListOnly();
-    queue.push(...fresh);renderQueue();
+    queue.push(...fresh.map(x=>({...x,radio:true})));renderQueue();
     diag('radio continuation: +'+fresh.length+' tracks'+(radioCont[id]?' · next token saved':' · no more tokens'));
     return true;
   }catch(e){diag('radio continuation failed: '+(e.message||e));return false;}
@@ -1593,25 +1674,30 @@ function maybeTopUpRadio(){
   if(!radioOn||!current)return;
   if(queue.length-qi<=3&&radioCont[vidOf(current)])fetchRadioMore();
 }
-function renderSimilarListOnly(){
-  const box=$('#similarList');if(!box)return;
-  if(!similarList.length){box.innerHTML='<div class="empty">No similar songs found for this one.</div>';return;}
-  box.innerHTML=similarList.map(x=>trackRow(x,similarList)).join('');bindRows(box,similarList);
+/* v2.5: there is no separate "Similar to..." section any more — RDAMVM
+   radio IS Up Next (the queue). This kept the old name so existing call
+   sites still work; it just re-renders the queue. */
+function renderSimilarListOnly(){renderQueue();}
+/* v2.5: RDAMVM radio IS Up Next. When a song starts, its radio tracks
+   REPLACE the Up Next queue (the previous song's radio tail is dropped);
+   the duplicate "Similar to..." section is gone. */
+function appendRadioToQueue(list){
+  queue=queue.filter((x,i)=>!(x.radio&&i>qi));
+  const add=list.filter(x=>x.videoId&&!queue.some(y=>vidOf(y)===x.videoId)).map(x=>({...x,radio:true}));
+  if(add.length)queue.splice(qi+1,0,...add);
+  renderQueue();
 }
 async function renderSimilar(){
-  const box=$('#similarList');const titleEl=$('#similarTitle');
-  if(!current){if(box)box.innerHTML='';if(titleEl)titleEl.style.display='none';return;}
+  if(!current)return;
   const t=current;similarFor=vidOf(t);
-  if(titleEl){titleEl.style.display='block';titleEl.textContent='Similar to “'+t.title+'”';}
-  if(box)box.innerHTML='<div class="center" style="padding:14px">Finding similar songs…</div>';
   const list=await fetchSimilar(t);
   if(!current||vidOf(current)!==similarFor)return; // user moved on already
   similarList=list;
-  renderSimilarListOnly();
-  maybeTopUpRadio(); /* v2.4: queue is short (radio mode) — top it up from RDAMVM now */
+  appendRadioToQueue(list);
+  maybeTopUpRadio(); /* queue is short (radio mode) — top it up from RDAMVM now */
   /* v2.4: prefetch the next Last.fm row's videoId so tapping it plays instantly. */
   const lfmNext=list.find(x=>x.lfm);
-  if(lfmNext){resolveSimilarTrack(lfmNext).then(f=>{if(f&&current&&vidOf(current)===similarFor){const i=similarList.findIndex(x=>x===lfmNext);if(i>=0){similarList[i]=f;renderSimilarListOnly();}}}).catch(()=>{});}
+  if(lfmNext){resolveSimilarTrack(lfmNext).then(f=>{if(f&&current&&vidOf(current)===similarFor){const i=similarList.findIndex(x=>x===lfmNext);if(i>=0){similarList[i]=f;renderQueue();}}}).catch(()=>{});}
 }
 /* A Last.fm row has no videoId yet — resolve it to a real video, then play
    it, replacing the placeholder row. resolveSimilarTrack does the finding
@@ -1637,22 +1723,25 @@ async function resolveSimilarTrack(t){
 async function playSimilarTrack(t){
   toast('Finding \u201c'+t.title+'\u201d\u2026');
   const found=await resolveSimilarTrack(t);
-  if(found){const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;renderSimilarListOnly();playTrack(found,similarList.filter(x=>x.videoId));return;}
+  if(found){const i=similarList.findIndex(x=>x===t);if(i>=0)similarList[i]=found;queue.splice(qi+1,0,{...found,radio:true});renderQueue();playIndex(qi+1);return;}
   toast('Couldn\u2019t find \u201c'+t.title+'\u201d to play');
 }
 async function playSimilarNow(){
   if(!current)return;
+  /* v2.5: Up Next already IS the radio — play its first track. */
+  const nextRadio=queue.slice(qi+1).findIndex(x=>x.radio);
+  if(nextRadio>=0){playIndex(qi+1+nextRadio);return;}
   toast('Finding similar songs…');
   const list=await fetchSimilar(current);
   const playable=list.filter(x=>x.videoId);
   if(!playable.length){
     const lfm=list.find(x=>x.lfm);
-    if(lfm){toast('Finding \u201c'+lfm.title+'\u201d\u2026');const found=await resolveSimilarTrack(lfm);if(found){playTrack(found,[found]);return;}}
+    if(lfm){toast('Finding \u201c'+lfm.title+'\u201d\u2026');const found=await resolveSimilarTrack(lfm);if(found){queue.splice(qi+1,0,{...found,radio:true});renderQueue();playIndex(qi+1);return;}}
     toast('No similar songs found');return;
   }
-  const add=playable.slice(0,10);
-  queue.push(...add);renderQueue();
-  playIndex(queue.length-add.length);
+  appendRadioToQueue(list);
+  const first=queue.slice(qi+1).findIndex(x=>x.radio);
+  if(first>=0)playIndex(qi+1+first);
 }
 /* Radio: when the queue runs out (or a song won't play and there's no next
    song), keep playing with similar songs. Returns true if it started one. */
@@ -1665,11 +1754,12 @@ async function radioNext(fromFailure){
     const playable=list.filter(x=>x.videoId);
     if(!playable.length){
       const lfm=list.find(x=>x.lfm);
-      if(lfm){const found=await resolveSimilarTrack(lfm);if(found){queue.push(found);renderQueue();if(!fromFailure)toast('Radio: playing similar songs \u266a');playIndex(queue.length-1);return true;}}
+      if(lfm){const found=await resolveSimilarTrack(lfm);if(found){queue.push({...found,radio:true});renderQueue();if(!fromFailure)toast('Radio: playing similar songs ♪');playIndex(queue.length-1);return true;}}
       return false;
     }
-    const add=playable.slice(0,10);
-    queue.push(...add);renderQueue();renderSimilarListOnly();
+    const add=playable.slice(0,10).filter(x=>!queue.some(y=>vidOf(y)===x.videoId)).map(x=>({...x,radio:true}));
+    if(!add.length)return false;
+    queue.push(...add);renderQueue();
     if(!fromFailure)toast('Radio: playing similar songs ♪');
     playIndex(queue.length-add.length);
     return true;
@@ -1782,7 +1872,7 @@ ${esc(log)}</div>
 }
 function openSettings(){
   openSheet(`<h2>Settings</h2>
-  <p class="hint">Flute v2.4 plays YouTube music direct from YouTube Music (InnerTube) in the app — no middleman server, no Google account or API key. If InnerTube can't play a song, Flute tries alternate uploads, then Piped, then Invidious, and finally a hidden YouTube player in the browser, automatically.</p>
+  <p class="hint">Flute v2.5 plays YouTube music direct from YouTube Music (InnerTube) in the app — no middleman server, no Google account or API key. If InnerTube can't play a song, Flute tries alternate uploads, then Piped, then Invidious, and finally a hidden YouTube player in the browser, automatically.</p>
   <h3>Server (Piped instance)</h3>
   <div id="instList">${INSTANCES.map(i=>`<div class="inst-row"><span class="dot ${i.api===workingApi?'ok':''}"></span><b>${esc(i.name)}</b><span class="st">${i.api===preferredApi?'preferred':''} ${i.api===workingApi?'· in use':''}</span><button class="pill-btn" data-use="${i.api}" style="min-height:40px;padding:8px 14px">Use</button></div>`).join('')}</div>
   <div class="row"><button class="pill-btn" id="testInst">Test all servers</button><button class="pill-btn" id="diagBtn">Diagnostics</button><button class="pill-btn" id="closeSheet">Close</button></div>
@@ -1797,7 +1887,7 @@ function openSettings(){
   </div>
   <p class="hint" id="lfmState">${lastfmKey()?'✓ Key saved — Last.fm is tried as an extra similar source (needs Pro for similar songs).':'No key saved — similar songs use YouTube + Piped + Invidious.'}</p>
   <h3>About</h3>
-  <p class="hint">Flute v2.4 · Obsidian Vinyl · PWA · In the app, songs stream direct from YouTube Music (InnerTube → ExoPlayer); in a browser the same InnerTube call is blocked by CORS, so the browser uses Piped/Invidious, with a hidden YouTube player as a last resort. All servers are tried in parallel — if one is blocked on your network, the others take over. If one stream URL fails, Flute tries every other shape and server, then the next song. Tap the header label for Diagnostics: it shows per-server status and a verdict. Downloads are stored only on this device (IndexedDB). Background play works when installed as an app in Chrome/Brave — lock-screen controls come from the Media Session API.</p>`);
+  <p class="hint">Flute v2.5 · Obsidian Vinyl · PWA · In the app, songs stream direct from YouTube Music (InnerTube → ExoPlayer); in a browser the same InnerTube call is blocked by CORS, so the browser uses Piped/Invidious, with a hidden YouTube player as a last resort. All servers are tried in parallel — if one is blocked on your network, the others take over. If one stream URL fails, Flute tries every other shape and server, then the next song. Tap the header label for Diagnostics: it shows per-server status and a verdict. Downloads are stored only on this device (IndexedDB). Background play works when installed as an app in Chrome/Brave — lock-screen controls come from the Media Session API.</p>`);
   $('#closeSheet').onclick=closeSheet;
   const dg=$('#diagBtn');if(dg)dg.onclick=()=>{closeSheet();openDiagnostics();};
   $('#sheetBox').querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>{preferredApi=b.dataset.use;safeLS.set('flute.instance',preferredApi);toast('Server set — will be tried first');closeSheet();loadTrending();});
@@ -1824,7 +1914,7 @@ function openSettings(){
 }
 function openTrackMenu(t){
   const id=vidOf(t);const inDl=downloaded.has(id);
-  openSheet(`<h2>${esc(t.title)}</h2><p class="hint">${esc(t.uploader)} · ${fmtDur(t.duration)}</p>
+  openSheet(`<h2>${esc(t.title)}</h2><p class="hint">${esc(cleanSub(t.uploader))}${durText(t.duration)?' · '+durText(t.duration):''}</p>
   <div class="row" style="flex-direction:column;align-items:stretch">
     <button class="pill-btn primary" id="mPlay">▶ Play now</button>
     <button class="pill-btn" id="mNext">Play next</button>
@@ -1861,14 +1951,27 @@ function openPlaylist(pid){
 }
 
 /* ---------- v2.3 UI helpers (layout only — no playback logic) ---------- */
-/* Player bottom tabs: Lyrics / Up Next, one panel at a time. */
+/* v2.5: player bottom tabs open Up Next / Lyrics as a 75dvh slide-up sheet
+   (drag handle + close button). Tapping the same tab again closes it.
+   The main player never shifts or scrolls. */
+let playerSheetTab='queue';
+function openPlayerSheet(tab){
+  playerSheetTab=tab;
+  $('#pSheetTitle').textContent=tab==='lyrics'?'Lyrics':'Up Next';
+  $('#pTabLyrics').classList.toggle('on',tab==='lyrics');
+  $('#pTabQueue').classList.toggle('on',tab==='queue');
+  $('#pPanelLyrics').style.display=tab==='lyrics'?'':'none';
+  $('#pPanelQueue').style.display=tab==='queue'?'':'none';
+  if(tab==='lyrics')renderLyrics();
+  const sh=$('#pSheet');sh.classList.add('open');sh.setAttribute('aria-hidden','false');
+}
+function closePlayerSheet(){
+  const sh=$('#pSheet');sh.classList.remove('open');sh.setAttribute('aria-hidden','true');
+  $('#pTabLyrics').classList.remove('on');$('#pTabQueue').classList.remove('on');
+}
 function setPlayerTab(name){
-  const lyrics=name==='lyrics';
-  $('#pTabLyrics').classList.toggle('on',lyrics);
-  $('#pTabQueue').classList.toggle('on',!lyrics);
-  $('#pPanelLyrics').style.display=lyrics?'':'none';
-  $('#pPanelQueue').style.display=lyrics?'none':'';
-  if(lyrics)renderLyrics();
+  if($('#pSheet').classList.contains('open')&&playerSheetTab===name){closePlayerSheet();return;}
+  openPlayerSheet(name);
 }
 /* Search filter chips. All/Songs show the last search results; Artists shows
    one row per artist (tap to search that artist); Cached shows downloads;
@@ -1943,6 +2046,8 @@ $$('#searchFilters .fchip').forEach(b=>b.addEventListener('click',()=>setSearchF
 $$('#libTabPlaylists,#libTabCached').forEach(b=>b.addEventListener('click',()=>setLibTab(b.dataset.libtab)));
 $('#pTabLyrics').addEventListener('click',()=>setPlayerTab('lyrics'));
 $('#pTabQueue').addEventListener('click',()=>setPlayerTab('queue'));
+$('#pSheetClose').addEventListener('click',closePlayerSheet);
+$('#pSheetDrag').addEventListener('click',closePlayerSheet);
 [$('#searchInput')].forEach(inp=>{if(inp)inp.addEventListener('keydown',e=>{if(e.key==='Enter')doSearch(inp.value);});});
 $('#miniMeta').addEventListener('click',()=>{if(current)$('#player').classList.add('open');});
 $('#miniPlay').addEventListener('click',togglePlay);

@@ -45,17 +45,18 @@ import java.util.regex.Pattern;
  * later sets it to the public WEB_REMIX key published in yt-dlp's
  * source. Never invent a key, never paste a redacted one.
  *
- * v2.4 player ladder (Gemini's diagnosis matches the failure mode:
- * search works but streams fail, because YouTube blocks Piped/Invidious
- * extraction and WEB_REMIX/ANDROID return signatureCipher or 403s).
- * /player clients, tried in this order until one returns a DIRECT url
- * (no signatureCipher):
+ * v2.5 player ladder (v2.4 ladder, re-ordered per the user's prompt:
+ * ANDROID_VR FIRST, then IOS — feed the direct audio URL straight to
+ * ExoPlayer, and never waste time on dead Piped/Invidious streams
+ * first). /player clients, tried in this order until one returns a
+ * DIRECT url (no signatureCipher):
  *   1. ANDROID_VR — returns direct unencrypted itag 251 Opus / 140 M4A
  *      most reliably (X-YouTube-Client-Name 54, version 1.56.40).
- *   2. ANDROID_MUSIC — historically still returns direct audio URLs
+ *   2. IOS — direct URLs, second-best (X-YouTube-Client-Name 5,
+ *      version 19.29.1).
+ *   3. ANDROID_MUSIC — historically still returns direct audio URLs
  *      (googlevideo.com, no SABR).
- *   3. ANDROID — same family, also usually direct URLs.
- *   4. IOS — last resort (X-YouTube-Client-Name 5, version 19.29.1).
+ *   4. ANDROID — same family, also usually direct URLs.
  * WEB_REMIX is NOT in the player ladder any more: modern WEB clients
  * most often return SABR-only formats (adaptiveFormats with no direct
  * url) — see StreamResult.sabrOnly. If every client fails we fall
@@ -278,9 +279,9 @@ public class InnerTubeClient {
         }
     }
 
-    // v2.4 player ladder: ANDROID_VR first (direct unencrypted 251/140
-    // most reliably), then ANDROID_MUSIC, ANDROID, IOS. WEB_REMIX is out
-    // of the player ladder: most likely SABR-only.
+    // v2.5 player ladder: ANDROID_VR first (direct unencrypted 251/140
+    // most reliably), then IOS, then ANDROID_MUSIC, ANDROID. WEB_REMIX
+    // is out of the player ladder: most likely SABR-only.
     private static final ClientDef ANDROID_VR = new ClientDef(
             "ANDROID_VR", "1.56.40", "54",
             "com.google.android.apps.youtube.vr/1.56.40 (Linux; U; Android 13; Pixel 7) gzip");
@@ -299,7 +300,7 @@ public class InnerTubeClient {
                     + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
 
     private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
-    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, ANDROID_MUSIC, ANDROID, IOS};
+    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS, ANDROID_MUSIC, ANDROID};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
     // ------------------------------------------------------------------
