@@ -24,6 +24,13 @@ android {
     namespace 'com.flute.music'
     compileSdk 34
 
+    // AGP 8 does not generate BuildConfig by default; the v1.2 crash
+    // catcher reads BuildConfig.VERSION_NAME / VERSION_CODE, so enable it
+    // (run #23 failed to compile without this).
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId "com.flute.music"
         minSdk 24
