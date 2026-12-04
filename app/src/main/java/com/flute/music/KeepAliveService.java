@@ -88,20 +88,33 @@ public class KeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        PowerManager pm = getSystemService(PowerManager.class);
-        if (pm != null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                    "Flute::KeepAlive");
-            wakeLock.setReferenceCounted(false);
+        // Crash audit (2026-12-04): a throw in onCreate kills the whole
+        // app process. newWakeLock only throws for bad arguments, but a
+        // missing wake lock must degrade to "no lock" — never to a crash.
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                        "Flute::KeepAlive");
+                wakeLock.setReferenceCounted(false);
+            }
+        } catch (Exception ignored) {
+            wakeLock = null;
         }
     }
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            releaseWakeLock();
-            stopForeground(true);
-            stopSelf();
+            // Crash audit (2026-12-04): the STOP branch was the one part
+            // of onStartCommand without a guard — stopForeground/stopSelf
+            // must never be the thing that kills the app.
+            try {
+                releaseWakeLock();
+                stopForeground(true);
+                stopSelf();
+            } catch (Exception ignored) {
+            }
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_START.equals(intent.getAction())) {

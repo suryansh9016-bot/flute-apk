@@ -44,8 +44,48 @@ public class FluteBridge {
     }
 
     private void callJs(String script) {
-        MainActivity a = activityRef.get();
-        if (a != null) a.callJs(script);
+        try {
+            MainActivity a = activityRef.get();
+            if (a != null) a.callJs(script);
+        } catch (Exception ignored) {
+            // Crash audit (2026-12-04): a bridge callback must never kill
+            // the process — the native search result comes back right as
+            // a song is about to play.
+        }
+    }
+
+    /**
+     * Crash catcher read-back (2026-12-04): the last uncaught-exception
+     * trace saved by MainActivity's handler, or "" when the app has
+     * never crashed (or the report was cleared). The web Diagnostics
+     * section in Library pulls this and shows it so the user can
+     * screenshot the real stack trace. Called from JS on a background
+     * thread — SharedPreferences reads are safe there.
+     */
+    @JavascriptInterface
+    public String getLastCrash() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a == null) return "";
+            return a.getSharedPreferences(MainActivity.CRASH_PREFS,
+                    android.content.Context.MODE_PRIVATE)
+                    .getString(MainActivity.CRASH_KEY, "");
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /** Clear the saved crash report (Diagnostics "Clear" button). */
+    @JavascriptInterface
+    public void clearLastCrash() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a == null) return;
+            a.getSharedPreferences(MainActivity.CRASH_PREFS,
+                    android.content.Context.MODE_PRIVATE)
+                    .edit().remove(MainActivity.CRASH_KEY).apply();
+        } catch (Exception ignored) {
+        }
     }
 
     /** Search YouTube Music directly. Callback: __fluteInnerTubeSearchResult(id, json). */

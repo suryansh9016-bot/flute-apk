@@ -26,7 +26,12 @@ import androidx.media3.session.SessionToken;
 
 import com.google.common.util.concurrent.ListenableFuture;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.lang.ref.WeakReference;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
  * Flute — thin shell around the hosted Flute web app.
@@ -120,9 +125,75 @@ public class MainActivity extends Activity {
         return currentInstance.get();
     }
 
+    /** Crash reports: where the uncaught-exception handler saves the
+     *  last trace, and the key the web Diagnostics section reads back
+     *  through FluteBridge.getLastCrash(). */
+    static final String CRASH_PREFS = "flute_crash";
+    static final String CRASH_KEY = "flute_last_crash";
+
+    /**
+     * Crash catcher (2026-12-04): the app kept dying on song tap on the
+     * user's Android 11 phone with no logcat available, so every fix so
+     * far was a guess. This handler — installed FIRST, before anything
+     * else in onCreate — saves the full stack trace + time + thread into
+     * SharedPreferences (synchronous commit, so the write survives the
+     * process dying a moment later) and then chains to the previous
+     * default handler so the app still dies visibly. It must never
+     * itself throw: everything is wrapped, and a failed save just means
+     * no report, never a second crash.
+     */
+    private void installCrashCatcher() {
+        try {
+            final Thread.UncaughtExceptionHandler prev =
+                    Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+                try {
+                    StringWriter sw = new StringWriter();
+                    PrintWriter pw = new PrintWriter(sw);
+                    try {
+                        throwable.printStackTrace(pw);
+                    } catch (Throwable ignored) {
+                    }
+                    pw.flush();
+                    String when;
+                    try {
+                        when = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                                .format(new Date());
+                    } catch (Throwable ignored) {
+                        when = "unknown time";
+                    }
+                    String trace = "Flute " + BuildConfig.VERSION_NAME
+                            + " (code " + BuildConfig.VERSION_CODE + ") · "
+                            + when + " · thread " + thread.getName() + "\n"
+                            + sw.toString();
+                    if (trace.length() > 12000) trace = trace.substring(0, 12000);
+                    try {
+                        getSharedPreferences(CRASH_PREFS, MODE_PRIVATE)
+                                .edit().putString(CRASH_KEY, trace).commit();
+                    } catch (Throwable ignored) {
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) {
+                    try {
+                        prev.uncaughtException(thread, throwable);
+                    } catch (Throwable ignored) {
+                    }
+                } else {
+                    try {
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashCatcher();
         currentInstance = new WeakReference<>(this);
         setContentView(R.layout.activity_main);
         ensureNotificationPermission();
@@ -166,7 +237,13 @@ public class MainActivity extends Activity {
         });
 
         if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState);
+            // Crash audit (2026-12-04): a stale/corrupt saved state must
+            // fall back to a fresh load, never kill the launch.
+            try {
+                webView.restoreState(savedInstanceState);
+            } catch (Exception ignored) {
+                webView.loadUrl(SITE_URL);
+            }
         } else {
             webView.loadUrl(SITE_URL);
         }
@@ -331,12 +408,18 @@ public class MainActivity extends Activity {
     };
 
     private void reportProgress() {
-        if (mediaController == null || !mediaController.isPlaying()) return;
-        long pos = mediaController.getCurrentPosition();
-        long dur = mediaController.getDuration();
-        if (dur == C.TIME_UNSET) dur = 0;
-        callJs("window.__fluteNativeProgress && window.__fluteNativeProgress("
-                + pos + "," + dur + ")");
+        // Crash audit (2026-12-04): this runs every second from the
+        // progress loop — a dead controller throws here, and a throw in
+        // the Runnable kills the main thread. Never throw.
+        try {
+            if (mediaController == null || !mediaController.isPlaying()) return;
+            long pos = mediaController.getCurrentPosition();
+            long dur = mediaController.getDuration();
+            if (dur == C.TIME_UNSET) dur = 0;
+            callJs("window.__fluteNativeProgress && window.__fluteNativeProgress("
+                    + pos + "," + dur + ")");
+        } catch (Exception ignored) {
+        }
     }
 
     /** Called from FluteActionReceiver when a keep-alive notification
@@ -347,11 +430,23 @@ public class MainActivity extends Activity {
     }
 
     void callJs(String script) {
-        runOnUiThread(() -> {
-            if (webView != null) {
-                webView.evaluateJavascript(script, null);
-            }
-        });
+        try {
+            runOnUiThread(() -> {
+                try {
+                    // Crash audit (2026-12-04): evaluateJavascript on a
+                    // destroyed WebView throws IllegalStateException on
+                    // the main thread — an uncaught throw here kills the
+                    // whole process. This runs right when a native search
+                    // result comes back ("just as the song is about to
+                    // play"), so it must never throw.
+                    if (webView != null) {
+                        webView.evaluateJavascript(script, null);
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (Exception ignored) {
+        }
     }
 
     // ------------------------------------------------------------------
@@ -384,7 +479,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
-        webView.saveState(outState);
+        // Crash audit (2026-12-04): a null or half-torn-down WebView here
+        // used to NPE on rotation/backgrounding. A failed save is harmless
+        // (the site just reloads); a crash is not.
+        try {
+            if (webView != null) {
+                webView.saveState(outState);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @SuppressWarnings("deprecation")

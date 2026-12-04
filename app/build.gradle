@@ -28,8 +28,11 @@ android {
         applicationId "com.flute.music"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        // v1.2: crash catcher + hardened play path + working Similar Songs.
+        // Every build so far shipped versionCode 1 / "1.0", so the user
+        // could not tell builds apart in Settings > Apps > Flute.
+        versionCode 3
+        versionName "1.2"
     }
 
     signingConfigs {

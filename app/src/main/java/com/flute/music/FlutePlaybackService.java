@@ -225,7 +225,17 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onCreate() {
         super.onCreate();
-        buildPlayer(DEFAULT_UA);
+        // Crash audit (2026-12-04): ExoPlayer/MediaSession creation
+        // throwing here used to kill the whole app process (this is the
+        // service the old code started on every song tap). A failed
+        // player build must degrade to "no native playback" — onStartCommand
+        // already guards on player != null.
+        try {
+            buildPlayer(DEFAULT_UA);
+        } catch (Exception ignored) {
+            player = null;
+            mediaSession = null;
+        }
     }
 
     @Override
@@ -236,7 +246,14 @@ public class FlutePlaybackService extends MediaSessionService {
                     sNativePlaying = true;
                     String ua = intent.getStringExtra(EXTRA_USER_AGENT);
                     if (ua != null && !ua.isEmpty()) currentUserAgent = ua;
-                    buildPlayer(null);
+                    // Crash audit (2026-12-04): a throw here kills the
+                    // whole process — a failed player build just means
+                    // this track cannot play natively.
+                    try {
+                        buildPlayer(null);
+                    } catch (Exception ignored) {
+                        break;
+                    }
                     MediaItem item = toMediaItem(intent);
                     if (item != null) {
                         player.setMediaItems(Collections.singletonList(item),
