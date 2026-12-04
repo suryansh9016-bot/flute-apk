@@ -363,8 +363,14 @@ public class MainActivity extends Activity {
         super.onStart();
         // Reconnect after the app was stopped (e.g. screen locked and then
         // unlocked): onStop disconnects the controller, so reconnect here.
-        // No-op if already connected; binding starts the service if needed.
-        connectController();
+        // But ONLY when native playback is actually in use — binding the
+        // controller starts FlutePlaybackService, and the current web app
+        // never plays natively, so an unconditional bind would pointlessly
+        // start ExoPlayer + MediaSession on every app launch (crash fix,
+        // 2026-12-04: that start is what killed the app on song tap).
+        if (FlutePlaybackService.isNativePlaying()) {
+            connectController();
+        }
         progressHandler.post(progressRunnable);
     }
 

@@ -69,6 +69,28 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final String DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
 
+    /**
+     * Crash fix (2026-12-04): whether native (ExoPlayer) playback is
+     * actually in use. The current web app plays streamed songs in the
+     * WebView (YouTube iframe) and NEVER calls playNative — yet every
+     * song tap used to call startStop() here, which STARTED this whole
+     * service (ExoPlayer + MediaSession creation in onCreate) just to
+     * stop a player that was never playing. On the user's Android 11
+     * phone that pointless start is what kills the app the instant a
+     * song plays — a throw inside the service's onCreate kills the
+     * whole process, and no try/catch around startService() can stop
+     * it. So the stop/pause/seek/set-next entry points below are now
+     * no-ops unless a PLAY actually started native playback. Only the
+     * old bundled web app (assets/www) still uses native playback, and
+     * it always plays first, so it is unaffected.
+     */
+    private static volatile boolean sNativePlaying = false;
+
+    /** True once a PLAY has started native playback (until STOP/destroy). */
+    public static boolean isNativePlaying() {
+        return sNativePlaying;
+    }
+
     private void buildPlayer(String userAgent) {
         if (userAgent != null && !userAgent.isEmpty()) currentUserAgent = userAgent;
         if (player != null) return;
@@ -157,6 +179,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     public static void startSetNext(Context ctx, String url, String title, String artist,
                                     String artworkUrl, String videoId, String userAgent) {
+        if (!sNativePlaying) return; // native never started: nothing to queue
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
@@ -164,22 +187,26 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     public static void startPause(Context ctx) {
+        if (!sNativePlaying) return;
         safeStartService(ctx,
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PAUSE));
     }
 
     public static void startResume(Context ctx) {
+        if (!sNativePlaying) return;
         safeStartService(ctx,
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_RESUME));
     }
 
     public static void startSeek(Context ctx, long positionMs) {
+        if (!sNativePlaying) return;
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SEEK);
         i.putExtra(EXTRA_POSITION_MS, positionMs);
         safeStartService(ctx, i);
     }
 
     public static void startStop(Context ctx) {
+        if (!sNativePlaying) return; // never started: do not start it just to stop it
         safeStartService(ctx,
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_STOP));
     }
@@ -206,6 +233,7 @@ public class FlutePlaybackService extends MediaSessionService {
         if (intent != null && intent.getAction() != null && player != null) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
+                    sNativePlaying = true;
                     String ua = intent.getStringExtra(EXTRA_USER_AGENT);
                     if (ua != null && !ua.isEmpty()) currentUserAgent = ua;
                     buildPlayer(null);
@@ -241,6 +269,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     break;
                 case ACTION_STOP:
+                    sNativePlaying = false;
                     player.stop();
                     player.clearMediaItems();
                     stopSelf();
@@ -278,6 +307,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        sNativePlaying = false;
         if (mediaSession != null) {
             mediaSession.release();
             mediaSession = null;
