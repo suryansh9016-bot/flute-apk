@@ -6,6 +6,10 @@
          mediaPlayback is the only type a music app needs. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Android 13+ (targetSdk 34): without this, a foreground service
+         still runs but its notification is silently hidden from the
+         drawer. Requested at runtime in MainActivity. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 

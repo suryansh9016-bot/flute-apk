@@ -72,11 +72,20 @@ public class FlutePlaybackService extends MediaSessionService {
     private void buildPlayer(String userAgent) {
         if (userAgent != null && !userAgent.isEmpty()) currentUserAgent = userAgent;
         if (player != null) return;
+        // Media3 1.4.1 has no DefaultHttpDataSource.Builder — the correct
+        // API is DefaultHttpDataSource.Factory. A fresh Factory is built
+        // per data-source request so the UA is read from the volatile
+        // currentUserAgent AT REQUEST TIME (v2.7 intent): the track
+        // fetched with the ANDROID_VR Oculus UA is played with that SAME
+        // UA, without rebuilding the player or breaking the MediaSession
+        // binding. A Factory fixed at player creation would stamp the
+        // first track's UA on every later track and YouTube's CDN would
+        // 403 the mismatched ones (ExoPlayer code 2004).
         androidx.media3.datasource.DataSource.Factory httpFactory =
-                () -> new DefaultHttpDataSource.Builder()
+                () -> new DefaultHttpDataSource.Factory()
                         .setUserAgent(currentUserAgent)
                         .setAllowCrossProtocolRedirects(true)
-                        .build();
+                        .createDataSource();
         player = new ExoPlayer.Builder(this)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
                 .setAudioAttributes(

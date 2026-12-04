@@ -2,6 +2,9 @@ package com.flute.music;
 
 import android.app.Activity;
 import android.content.ComponentName;
+import android.content.pm.PackageManager;
+import android.Manifest;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -57,6 +60,28 @@ public class MainActivity extends Activity {
     private WebView webView;
     private boolean triedFallback = false;
 
+    /** Android 13+ (targetSdk 34): notifications are off by default for a
+     *  fresh install until the user grants POST_NOTIFICATIONS. Without it
+     *  the KeepAlive foreground service still runs, but its notification
+     *  is silently hidden from the drawer — exactly the "no notification
+     *  at all" symptom. Asked once on launch and again on first play. */
+    private static final int REQUEST_NOTIFICATIONS = 1001;
+
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) return;
+        try {
+            requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    REQUEST_NOTIFICATIONS);
+        } catch (Exception ignored) {
+            // e.g. called while backgrounded — the service still runs,
+            // its notification just stays hidden until the user grants it
+            // in Settings.
+        }
+    }
+
     private ListenableFuture<MediaController> controllerFuture;
     private MediaController mediaController;
 
@@ -81,6 +106,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         currentInstance = new WeakReference<>(this);
         setContentView(R.layout.activity_main);
+        ensureNotificationPermission();
 
         webView = findViewById(R.id.webview);
 
@@ -179,6 +205,7 @@ public class MainActivity extends Activity {
      *  open so the process (and the WebView audio) survives the lock. */
     void keepAliveStart(String title, String artist) {
         stopNative();
+        ensureNotificationPermission();
         KeepAliveService.start(this, title, artist);
     }
 

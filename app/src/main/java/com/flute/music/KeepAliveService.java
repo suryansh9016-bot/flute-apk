@@ -10,15 +10,28 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import androidx.annotation.Nullable;
 
 /**
- * Plain foreground service for downloaded songs. Those play in the WebView
- * (ExoPlayer cannot read IndexedDB blob: URLs), so this service's only job
- * is to keep the process in the foreground — with a notification that has
- * working Prev / Play-Pause / Next buttons — while the WebView audio plays.
- * It never plays audio itself.
+ * Foreground service that keeps Flute playing with the screen off.
+ *
+ * Streamed songs play in the WebView (YouTube iframe) and downloaded
+ * songs play from IndexedDB blobs — ExoPlayer can read neither — so this
+ * service's only job is to hold the process in the foreground (with a
+ * PARTIAL_WAKE_LOCK so the CPU does not sleep in Doze) and show a
+ * notification with working Prev / Play-Pause / Next buttons while the
+ * WebView audio plays. It never plays audio itself.
+ *
+ * Two Android 13+ gotchas this service used to hit (both fixed here):
+ *  - Without the POST_NOTIFICATIONS runtime permission the foreground
+ *    service still runs, but its notification is silently suppressed
+ *    from the drawer (visible only in the system's Task Manager).
+ *    MainActivity requests the permission; see AndroidManifest.xml.
+ *  - A foreground service alone does NOT keep the CPU awake. Without
+ *    the wake lock below, Doze sleeps the CPU on lock and the WebView
+ *    audio stops even though the process is alive.
  */
 public class KeepAliveService extends Service {
 
@@ -27,23 +40,66 @@ public class KeepAliveService extends Service {
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_ARTIST = "artist";
 
-    private static final String CHANNEL_ID = "flute_playback";
+    // New channel id (was "flute_playback"): a channel's importance is
+    // fixed at creation, so the old IMPORTANCE_LOW channel could never be
+    // raised for existing installs. A fresh id gets IMPORTANCE_DEFAULT.
+    private static final String CHANNEL_ID = "flute_playback_media";
     private static final int NOTIFICATION_ID = 2;
+
+    private PowerManager.WakeLock wakeLock;
 
     public static void start(Context ctx, String title, String artist) {
         Intent i = new Intent(ctx, KeepAliveService.class).setAction(ACTION_START);
         i.putExtra(EXTRA_TITLE, title);
         i.putExtra(EXTRA_ARTIST, artist);
-        ctx.startService(i);
+        startAsForeground(ctx, i);
     }
 
     public static void stop(Context ctx) {
-        ctx.startService(new Intent(ctx, KeepAliveService.class).setAction(ACTION_STOP));
+        startAsForeground(ctx,
+                new Intent(ctx, KeepAliveService.class).setAction(ACTION_STOP));
+    }
+
+    /**
+     * Start a service that will promote itself to foreground. On API 26+
+     * that MUST be startForegroundService: plain startService is
+     * background-restricted on Android 12+ and throws
+     * ForegroundServiceStartNotAllowedException. Never let that crash the
+     * app — the web player can call keepAliveStop() after the phone is
+     * already locked, i.e. from the background.
+     */
+    private static void startAsForeground(Context ctx, Intent i) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(i);
+            } else {
+                ctx.startService(i);
+            }
+        } catch (IllegalStateException | SecurityException e) {
+            try {
+                ctx.startService(i);
+            } catch (IllegalStateException | SecurityException ignored) {
+                // Background-restricted and no foreground service running:
+                // nothing we can do from here; audio will stop on lock.
+            }
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        PowerManager pm = getSystemService(PowerManager.class);
+        if (pm != null) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                    "Flute::KeepAlive");
+            wakeLock.setReferenceCounted(false);
+        }
     }
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            releaseWakeLock();
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -53,7 +109,13 @@ public class KeepAliveService extends Service {
             String artist = intent.getStringExtra(EXTRA_ARTIST);
             Notification notification = buildNotification(
                     title != null ? title : "Flute",
-                    artist != null ? artist : "Playing offline");
+                    artist != null ? artist : "Playing");
+            // Hold the CPU awake while audio plays: a foreground service
+            // alone keeps the process alive but does NOT stop Doze from
+            // sleeping the CPU, which is what killed WebView audio on lock.
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
@@ -64,31 +126,62 @@ public class KeepAliveService extends Service {
         return START_NOT_STICKY;
     }
 
+    @Override
+    public void onDestroy() {
+        releaseWakeLock();
+        super.onDestroy();
+    }
+
+    private void releaseWakeLock() {
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.release();
+            } catch (RuntimeException ignored) {
+                // Already released (reference counting is off, so this
+                // should not happen — never crash the service over it).
+            }
+        }
+    }
+
     private Notification buildNotification(String title, String artist) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription("Shows while Flute is playing a downloaded song");
+                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_DEFAULT);
+            channel.setDescription("Shows while Flute is playing");
             nm.createNotificationChannel(channel);
         }
+        Intent openApp = new Intent(this, MainActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openApp,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             b = new Notification.Builder(this, CHANNEL_ID);
         } else {
             b = new Notification.Builder(this);
         }
-        return b.setSmallIcon(R.drawable.ic_note)
+        b.setSmallIcon(R.drawable.ic_note)
                 .setContentTitle(title)
                 .setContentText(artist)
+                .setContentIntent(contentIntent)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .addAction(android.R.drawable.ic_media_previous, "Previous",
                         actionIntent(FluteActionReceiver.ACTION_PREV))
                 .addAction(android.R.drawable.ic_media_pause, "Play / Pause",
                         actionIntent(FluteActionReceiver.ACTION_TOGGLE))
                 .addAction(android.R.drawable.ic_media_next, "Next",
-                        actionIntent(FluteActionReceiver.ACTION_NEXT))
-                .build();
+                        actionIntent(FluteActionReceiver.ACTION_NEXT));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Show the notification at once instead of after the system's
+            // 10-second foreground-service grace delay (API 29+).
+            b.setForegroundServiceBehavior(
+                    Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        return b.build();
     }
 
     private PendingIntent actionIntent(String action) {
