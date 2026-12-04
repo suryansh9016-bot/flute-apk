@@ -67,10 +67,29 @@ public class MainActivity extends Activity {
      *  at all" symptom. Asked once on launch and again on first play. */
     private static final int REQUEST_NOTIFICATIONS = 1001;
 
+    /** True once the system notification-permission prompt has been
+     *  shown at least once. shouldShowRequestPermissionRationale() is
+     *  false BOTH before the first ask and after a permanent denial, so
+     *  this flag is what tells the two apart. */
+    private boolean notificationPermissionAsked = false;
+
     private void ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 == PackageManager.PERMISSION_GRANTED) return;
+        // Permanently denied ("Don't ask again" / denied twice): the
+        // system silently ignores further requests, so point the user at
+        // Settings instead of failing silently — this is the "it never
+        // asked me" symptom (2026-12-04).
+        if (notificationPermissionAsked
+                && !shouldShowRequestPermissionRationale(
+                        Manifest.permission.POST_NOTIFICATIONS)) {
+            Toast.makeText(this,
+                    "Notifications are off — enable them in Settings > Apps > Flute > Notifications",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        notificationPermissionAsked = true;
         try {
             requestPermissions(
                     new String[]{Manifest.permission.POST_NOTIFICATIONS},
@@ -198,23 +217,39 @@ public class MainActivity extends Activity {
     }
 
     void stopNative() {
-        FlutePlaybackService.startStop(this);
+        // Crash fix (2026-12-04): a bridge call must never kill the app.
+        try {
+            FlutePlaybackService.startStop(this);
+        } catch (Exception ignored) {
+        }
     }
 
     /** Downloaded song playing in the WebView: hold a foreground service
      *  open so the process (and the WebView audio) survives the lock. */
     void keepAliveStart(String title, String artist) {
-        stopNative();
-        ensureNotificationPermission();
-        KeepAliveService.start(this, title, artist);
+        // Crash fix (2026-12-04): called from the JS bridge on every
+        // play, including auto-advance while the phone is locked. Any
+        // throw here kills the whole app process mid-song.
+        try {
+            stopNative();
+            ensureNotificationPermission();
+            KeepAliveService.start(this, title, artist);
+        } catch (Exception ignored) {
+        }
     }
 
     void keepAliveStop() {
-        KeepAliveService.stop(this);
+        try {
+            KeepAliveService.stop(this);
+        } catch (Exception ignored) {
+        }
     }
 
     private void stopKeepAlive() {
-        KeepAliveService.stop(this);
+        try {
+            KeepAliveService.stop(this);
+        } catch (Exception ignored) {
+        }
     }
 
     // ------------------------------------------------------------------
@@ -224,19 +259,26 @@ public class MainActivity extends Activity {
 
     private void connectController() {
         if (controllerFuture != null) return;
-        SessionToken token = new SessionToken(this,
-                new ComponentName(this, FlutePlaybackService.class));
-        controllerFuture = new MediaController.Builder(this, token).buildAsync();
-        // Activity.getMainExecutor() needs API 28; minSdk is 24, so post
-        // through the main-thread Handler instead.
-        controllerFuture.addListener(() -> {
-            try {
-                mediaController = controllerFuture.get();
-                mediaController.addListener(controllerListener);
-            } catch (Exception e) {
-                mediaController = null;
-            }
-        }, command -> progressHandler.post(command));
+        // Crash fix (2026-12-04): building the controller binds the
+        // MediaSessionService; if that fails the app must carry on
+        // without native progress reporting, not die.
+        try {
+            SessionToken token = new SessionToken(this,
+                    new ComponentName(this, FlutePlaybackService.class));
+            controllerFuture = new MediaController.Builder(this, token).buildAsync();
+            // Activity.getMainExecutor() needs API 28; minSdk is 24, so post
+            // through the main-thread Handler instead.
+            controllerFuture.addListener(() -> {
+                try {
+                    mediaController = controllerFuture.get();
+                    mediaController.addListener(controllerListener);
+                } catch (Exception e) {
+                    mediaController = null;
+                }
+            }, command -> progressHandler.post(command));
+        } catch (Exception ignored) {
+            controllerFuture = null;
+        }
     }
 
     private void disconnectController() {

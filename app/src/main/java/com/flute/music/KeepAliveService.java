@@ -105,22 +105,33 @@ public class KeepAliveService extends Service {
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_START.equals(intent.getAction())) {
-            String title = intent.getStringExtra(EXTRA_TITLE);
-            String artist = intent.getStringExtra(EXTRA_ARTIST);
-            Notification notification = buildNotification(
-                    title != null ? title : "Flute",
-                    artist != null ? artist : "Playing");
-            // Hold the CPU awake while audio plays: a foreground service
-            // alone keeps the process alive but does NOT stop Doze from
-            // sleeping the CPU, which is what killed WebView audio on lock.
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire();
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
+            // Crash fix (2026-12-04): ANY throw in a service kills the
+            // whole app process. A failed foreground start must degrade
+            // to "no notification, audio may stop on lock" — never to a
+            // crash that kicks the user out of the app mid-song.
+            try {
+                String title = intent.getStringExtra(EXTRA_TITLE);
+                String artist = intent.getStringExtra(EXTRA_ARTIST);
+                Notification notification = buildNotification(
+                        title != null ? title : "Flute",
+                        artist != null ? artist : "Playing");
+                // Hold the CPU awake while audio plays: a foreground
+                // service alone keeps the process alive but does NOT stop
+                // Doze from sleeping the CPU, which is what killed
+                // WebView audio on lock.
+                if (wakeLock != null && !wakeLock.isHeld()) {
+                    wakeLock.acquire();
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(NOTIFICATION_ID, notification);
+                }
+            } catch (Exception e) {
+                releaseWakeLock();
+                stopForeground(true);
+                stopSelf();
             }
         }
         return START_NOT_STICKY;
@@ -144,6 +155,40 @@ public class KeepAliveService extends Service {
     }
 
     private Notification buildNotification(String title, String artist) {
+        try {
+            return buildFullNotification(title, artist);
+        } catch (Exception e) {
+            // Minimal fallback: icon + title only. A notification build
+            // must never be the thing that crashes the app mid-song.
+            return buildMinimalNotification(title);
+        }
+    }
+
+    private Notification buildMinimalNotification(String title) {
+        Notification.Builder b;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) {
+                    nm.createNotificationChannel(new NotificationChannel(
+                            CHANNEL_ID, "Flute playback",
+                            NotificationManager.IMPORTANCE_DEFAULT));
+                }
+            } catch (Exception ignored) {
+                // Channel creation failed; the Builder below still works
+                // on most devices, and the outer catch handles the rest.
+            }
+            b = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            b = new Notification.Builder(this);
+        }
+        return b.setSmallIcon(R.drawable.ic_note)
+                .setContentTitle(title)
+                .setOngoing(true)
+                .build();
+    }
+
+    private Notification buildFullNotification(String title, String artist) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(

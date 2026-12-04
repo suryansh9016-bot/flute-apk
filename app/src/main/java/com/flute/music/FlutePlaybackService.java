@@ -117,6 +117,26 @@ public class FlutePlaybackService extends MediaSessionService {
 
     // ---- entry points used by MainActivity / FluteBridge ----
 
+    /**
+     * Crash fix (2026-12-04): plain startService() throws
+     * IllegalStateException on Android 12+ when the app is in the
+     * background — and these entry points are reached from the
+     * background: keepAliveStart() calls startStop() on every play,
+     * including auto-advance while the phone is locked. An uncaught
+     * throw here kills the whole app process ("kicked out when songs
+     * play"). A failed start must NEVER crash the app: if the service
+     * is not running there is nothing to stop/pause/seek, and if a
+     * play cannot start from the background the WebView player simply
+     * carries on without native playback.
+     */
+    private static void safeStartService(Context ctx, Intent i) {
+        try {
+            ctx.startService(i);
+        } catch (IllegalStateException | SecurityException ignored) {
+            // Background-restricted (or permission denied): nothing to do.
+        }
+    }
+
     public static void startPlay(Context ctx, String url, String title, String artist,
                                  String artworkUrl, String videoId) {
         startPlay(ctx, url, title, artist, artworkUrl, videoId, null);
@@ -127,7 +147,7 @@ public class FlutePlaybackService extends MediaSessionService {
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PLAY);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
-        ctx.startService(i);
+        safeStartService(ctx, i);
     }
 
     public static void startSetNext(Context ctx, String url, String title, String artist,
@@ -140,25 +160,28 @@ public class FlutePlaybackService extends MediaSessionService {
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
-        ctx.startService(i);
+        safeStartService(ctx, i);
     }
 
     public static void startPause(Context ctx) {
-        ctx.startService(new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PAUSE));
+        safeStartService(ctx,
+                new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PAUSE));
     }
 
     public static void startResume(Context ctx) {
-        ctx.startService(new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_RESUME));
+        safeStartService(ctx,
+                new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_RESUME));
     }
 
     public static void startSeek(Context ctx, long positionMs) {
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SEEK);
         i.putExtra(EXTRA_POSITION_MS, positionMs);
-        ctx.startService(i);
+        safeStartService(ctx, i);
     }
 
     public static void startStop(Context ctx) {
-        ctx.startService(new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_STOP));
+        safeStartService(ctx,
+                new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_STOP));
     }
 
     private static void putTrack(Intent i, String url, String title, String artist,
