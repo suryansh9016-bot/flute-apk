@@ -141,7 +141,11 @@ public class KeepAliveService extends Service {
                 } else {
                     startForeground(NOTIFICATION_ID, notification);
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                // Catch Throwable, not just Exception: a missing-method
+                // error (NoSuchMethodError — an Error, not an Exception)
+                // is exactly what killed the app on Android 11, and an
+                // Exception-only catch lets it escape and kill the process.
                 releaseWakeLock();
                 stopForeground(true);
                 stopSelf();
@@ -170,7 +174,9 @@ public class KeepAliveService extends Service {
     private Notification buildNotification(String title, String artist) {
         try {
             return buildFullNotification(title, artist);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            // Throwable, not Exception — see onStartCommand: Errors such
+            // as NoSuchMethodError must fall back, never crash the app.
             // Minimal fallback: icon + title only. A notification build
             // must never be the thing that crashes the app mid-song.
             return buildMinimalNotification(title);
@@ -233,9 +239,12 @@ public class KeepAliveService extends Service {
                         actionIntent(FluteActionReceiver.ACTION_TOGGLE))
                 .addAction(android.R.drawable.ic_media_next, "Next",
                         actionIntent(FluteActionReceiver.ACTION_NEXT));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // Show the notification at once instead of after the system's
-            // 10-second foreground-service grace delay (API 29+).
+            // 10-second foreground-service grace delay. This method exists
+            // only from API 31 (Android 12) — the old guard used Q (29)
+            // and crashed Android 11 with NoSuchMethodError the instant
+            // a song started (v1.2 crash, 2026-12-04).
             b.setForegroundServiceBehavior(
                     Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
