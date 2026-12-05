@@ -35,12 +35,11 @@ android {
         applicationId "com.flute.music"
         minSdk 24
         targetSdk 34
-        // v1.5: native regular-YouTube search leg (innerTubeSearchVideos)
-        // so Videos/remixes + the embed-fallback work on mobile data,
-        // where web InnerTube / Invidious fail. v1.4 media card +
-        // BackgroundWebView unchanged.
-        versionCode 6
-        versionName "1.5"
+        // v1.6: native audio engine switches to NewPipeExtractor +
+        // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
+        // stays only as the fallback / browser path.
+        versionCode 7
+        versionName "1.6"
     }
 
     signingConfigs {
@@ -67,6 +66,9 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+        // v1.6: NewPipeExtractor uses java.time / streams, which need
+        // core-library desugaring below minSdk 33 (minSdk is 24).
+        coreLibraryDesugaringEnabled true
     }
 }
 
@@ -85,4 +87,13 @@ dependencies {
     // (Media3's session is for the ExoPlayer path only; the web player
     // is a YT iframe, so it gets a compat session with manual callbacks.)
     implementation 'androidx.media:media:1.7.0'
+    // v1.6: core-library desugaring (NewPipeExtractor uses java.time /
+    // streams on minSdk 24). 2.0.4 pairs with AGP 8.5.2.
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
+    // v1.6: NewPipeExtractor — extracts the raw ad-free audio-only
+    // stream URL for a YouTube videoId (handles signature decryption
+    // and client tokens internally). The URL goes straight to
+    // ExoPlayer, so there are no pre-roll ads and no 1-second
+    // YT.Player auto-pause. JitPack repo is in settings.gradle.
+    implementation 'com.github.TeamNewPipe:NewPipeExtractor:v0.27.1'
 }

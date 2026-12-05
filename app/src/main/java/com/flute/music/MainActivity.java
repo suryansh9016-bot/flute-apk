@@ -196,6 +196,13 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         installCrashCatcher();
+        // v1.6: NewPipeExtractor for ad-free native audio. Guarded — a
+        // failed init must never block launch; extraction just reports
+        // failure later and the web falls back to the YT.Player path.
+        try {
+            NewPipeAudio.init();
+        } catch (Throwable ignored) {
+        }
         currentInstance = new WeakReference<>(this);
         setContentView(R.layout.activity_main);
         ensureNotificationPermission();
@@ -293,6 +300,18 @@ public class MainActivity extends Activity {
 
     void seekNative(long positionMs) {
         FlutePlaybackService.startSeek(this, positionMs);
+    }
+
+    /** v1.6: volume for native (ExoPlayer) playback, 0..1. The
+     *  MediaController is null until a native play connects it, so a
+     *  volume call before any native play is a silent no-op. */
+    void setNativeVolume(float volume) {
+        try {
+            if (mediaController != null) {
+                mediaController.setVolume(Math.max(0f, Math.min(1f, volume)));
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     void stopNative() {

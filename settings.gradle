@@ -10,6 +10,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // v1.6: NewPipeExtractor lives on JitPack (TeamNewPipe does not
+        // publish to Google Maven / Central).
+        maven { url 'https://jitpack.io' }
     }
 }
 rootProject.name = "Flute"

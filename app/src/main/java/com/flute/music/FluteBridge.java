@@ -204,6 +204,27 @@ public class FluteBridge {
         });
     }
 
+    /** v1.6: YouTube Music artist search — real profile avatars +
+     *  browseIds for the Artists tab. Callback:
+     *  __fluteInnerTubeSearchArtistsResult(json {requestId, clientUsed,
+     *  error, artists: [{browseId, name, thumbnail}]}). */
+    @JavascriptInterface
+    public void innerTubeSearchArtists(final String query, final String requestId) {
+        innerTube.searchArtists(query, (artists, clientUsed, error) -> {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("clientUsed", clientUsed);
+                out.put("error", error == null ? "" : error);
+                JSONArray arr = new JSONArray();
+                for (InnerTubeClient.Artist a : artists) arr.put(a.toJson());
+                out.put("artists", arr);
+                callJs("window.__fluteInnerTubeSearchArtistsResult && window.__fluteInnerTubeSearchArtistsResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
     /** Similar / radio tracks via InnerTube /next (RDAMVM). Callback:
      *  __fluteInnerTubeSimilarResult. v2.4: the JSON also carries the
      *  RDAMVM continuation token so the web side can top the queue up. */
@@ -253,6 +274,81 @@ public class FluteBridge {
                         + jsString(result.toString()) + ")");
             } catch (Exception ignored) {}
         });
+    }
+
+    // ------------------------------------------------------------------
+    // v1.6 — NewPipeExtractor native playback (ad-free, no 1-sec stop).
+    // The web side calls playNativeTrack(videoId, ...) instead of
+    // resolving a video through the YT iframe: NewPipe extracts the raw
+    // audio-only URL on a background thread and the result comes back
+    // through window.__fluteNativePlayResult(json {requestId, ok,
+    // backend, bitrate, mimeType, error}). On ok:false the web falls
+    // back to its YT.Player path for the same track. setNativeNextTrack
+    // pre-resolves the next track so ExoPlayer can auto-advance.
+    // ------------------------------------------------------------------
+
+    /** v1.6: the newest playNativeTrack request wins. A user tapping
+     *  track B while track A's extraction is still running must not
+     *  have A start playing over B — the stale callback reports its
+     *  result (JS ignores it by requestId) but never starts playback. */
+    private volatile String currentNativeRequestId = null;
+
+    @JavascriptInterface
+    public void playNativeTrack(final String videoId, final String title, final String artist,
+                                final String artworkUrl, final long durationMs,
+                                final String requestId) {
+        currentNativeRequestId = requestId;
+        NewPipeAudio.extractAudio(videoId, result -> {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                if (result.url != null && !result.url.isEmpty()) {
+                    out.put("ok", true);
+                    out.put("backend", "NewPipe");
+                    out.put("bitrate", result.bitrate);
+                    out.put("mimeType", result.mimeType == null ? "" : result.mimeType);
+                    out.put("format", result.formatName == null ? "" : result.formatName);
+                    callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
+                            + jsString(out.toString()) + ")");
+                    // Stale-request guard: only the newest tap may start
+                    // playback (see currentNativeRequestId above).
+                    if (!requestId.equals(currentNativeRequestId)) return;
+                    MainActivity a = activityRef.get();
+                    if (a != null) {
+                        a.playNative(result.url, title, artist, artworkUrl,
+                                durationMs, videoId);
+                    }
+                } else {
+                    out.put("ok", false);
+                    out.put("error", result.error == null ? "extraction failed" : result.error);
+                    callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
+                            + jsString(out.toString()) + ")");
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /** Pre-resolve the next track's audio URL so ExoPlayer auto-advances.
+     *  Silent on failure — the web side advances itself on
+     *  __fluteNativeEnded when no next track was queued. */
+    @JavascriptInterface
+    public void setNativeNextTrack(final String videoId, final String title, final String artist,
+                                   final String artworkUrl, final long durationMs) {
+        NewPipeAudio.extractAudio(videoId, result -> {
+            MainActivity a = activityRef.get();
+            if (a != null && result.url != null && !result.url.isEmpty()) {
+                a.setNativeNext(result.url, title, artist, artworkUrl,
+                        durationMs, videoId);
+            }
+        });
+    }
+
+    /** Volume for native (ExoPlayer) playback, 0..1. No-op in YT mode. */
+    @JavascriptInterface
+    public void setVolumeNative(final float volume) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> a.setNativeVolume(volume));
     }
 
     /** Play a resolved stream URL natively (ExoPlayer + foreground service). */

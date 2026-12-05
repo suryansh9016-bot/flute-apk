@@ -143,6 +143,12 @@ public class InnerTubeClient {
         public String videoId = "";
         public String title = "";
         public String artist = "";
+        /** v1.6: album + artist browseId, split out of the flex-column
+         *  subtitle — never store the whole "PLAZA • SHADOW • 4:29"
+         *  line as the artist (that is what made tapping an artist
+         *  search for a literal "PLAZA • SHADOW • 4:29"). */
+        public String album = "";
+        public String artistBrowseId = "";
         public long durationSec = 0;
         public String thumbnail = "";
         public String source = "InnerTube"; // filled by caller if needed
@@ -153,6 +159,8 @@ public class InnerTubeClient {
                 o.put("videoId", videoId);
                 o.put("title", title);
                 o.put("artist", artist);
+                o.put("album", album);
+                o.put("artistBrowseId", artistBrowseId);
                 o.put("uploader", artist);
                 o.put("duration", durationSec);
                 o.put("thumbnail", thumbnail);
@@ -160,6 +168,29 @@ public class InnerTubeClient {
             } catch (Exception ignored) {}
             return o;
         }
+    }
+
+    /** v1.6: a YouTube Music artist (Artists shelf) — real profile
+     *  avatar + browseId, instead of guessing a photo from a random
+     *  iTunes album cover. */
+    public static class Artist {
+        public String browseId = "";
+        public String name = "";
+        public String thumbnail = "";
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("browseId", browseId);
+                o.put("name", name);
+                o.put("thumbnail", thumbnail);
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+
+    public interface ArtistCallback {
+        void onResult(List<Artist> artists, String clientUsed, String error);
     }
 
     public static class StreamResult {
@@ -430,6 +461,83 @@ public class InnerTubeClient {
             mainHandler.post(() -> cb.onResult(
                     fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
         });
+    }
+
+    /** v1.6: YouTube Music artist search — real profile avatars +
+     *  browseIds for the Artists tab, instead of guessing a photo from
+     *  a random iTunes album cover. Posts an UNFILTERED search (no
+     *  songs params) and reads the "Artists" shelf: each row carries a
+     *  navigationEndpoint browseId ("UC...") and a thumbnail. First
+     *  non-empty shelf wins; same callback shape as search(). */
+    public void searchArtists(final String query, final ArtistCallback cb) {
+        executor.execute(() -> {
+            long start = System.currentTimeMillis();
+            List<Artist> out = null;
+            String used = "", lastErr = "";
+            for (ClientDef c : SEARCH_CLIENTS) {
+                if (System.currentTimeMillis() - start > SEARCH_DEADLINE_MS) {
+                    lastErr = "deadline " + SEARCH_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("query", query);
+                    // No "params": unfiltered search returns the shelves
+                    // (Songs, Videos, Artists, Albums) — parseArtists
+                    // picks the Artists shelf out of them.
+                    JSONObject res = post("search", body, c, SEARCH_DEADLINE_MS - (System.currentTimeMillis() - start));
+                    out = parseArtists(res);
+                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    lastErr = c.name + ": 0 results";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "searchArtists " + c.name + " failed", e);
+                }
+            }
+            final List<Artist> fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(
+                    fOut == null ? new ArrayList<Artist>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+        });
+    }
+
+    /** Parse the "Artists" shelf of an unfiltered /search response.
+     *  Shelf title is a runs object ("Artists"); rows are
+     *  musicResponsiveListItemRenderer items with a browseEndpoint
+     *  browseId and a thumbnail. First Artists shelf wins, 10 cap. */
+    static List<Artist> parseArtists(JSONObject res) {
+        List<Artist> out = new ArrayList<>();
+        try {
+            List<JSONObject> shelves = new ArrayList<>();
+            collect(res, "musicShelfRenderer", shelves);
+            for (JSONObject shelf : shelves) {
+                String title = runsText(shelf.optJSONObject("title")).toLowerCase();
+                if (!title.contains("artist")) continue;
+                List<JSONObject> items = new ArrayList<>();
+                collect(shelf, "musicResponsiveListItemRenderer", items);
+                for (JSONObject it : items) {
+                    Artist a = new Artist();
+                    JSONObject nav = it.optJSONObject("navigationEndpoint");
+                    if (nav != null) {
+                        JSONObject be = nav.optJSONObject("browseEndpoint");
+                        if (be != null) a.browseId = be.optString("browseId", "");
+                    }
+                    JSONArray cols = it.optJSONArray("flexColumns");
+                    JSONObject col0TextObj = null;
+                    if (cols != null && cols.length() > 0) {
+                        col0TextObj = deep(cols.optJSONObject(0), "musicResponsiveListItemFlexColumnRenderer", "text");
+                        a.name = firstRunText(col0TextObj);
+                        if (a.browseId.isEmpty()) a.browseId = firstRunBrowseId(col0TextObj);
+                    }
+                    JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
+                    a.thumbnail = lastThumb(thumb);
+                    if (!a.name.isEmpty()) out.add(a);
+                    if (out.size() >= 10) break;
+                }
+                if (!out.isEmpty()) break;
+            }
+        } catch (Exception ignored) {}
+        return out;
     }
 
     public void getStream(final String videoId, final StreamCallback cb) {
@@ -860,11 +968,26 @@ public class InnerTubeClient {
         Track t = new Track();
         try {
             t.videoId = findVideoId(it);
+            String col1Text = "";
+            JSONObject col1TextObj = null;
             JSONArray cols = it.optJSONArray("flexColumns");
             if (cols != null && cols.length() > 0) {
                 t.title = runsText(deep(cols.optJSONObject(0), "musicResponsiveListItemFlexColumnRenderer", "text"));
                 if (cols.length() > 1) {
-                    t.artist = runsText(deep(cols.optJSONObject(1), "musicResponsiveListItemFlexColumnRenderer", "text"));
+                    // v1.6: column 2 is "Artist • Album • 3:24" — the
+                    // artist is ONLY the first run. The old code joined
+                    // every run, so the web stored (and searched for)
+                    // an artist literally named "PLAZA • SHADOW • 4:29".
+                    col1TextObj = deep(cols.optJSONObject(1), "musicResponsiveListItemFlexColumnRenderer", "text");
+                    col1Text = runsText(col1TextObj);
+                    t.artist = firstRunText(col1TextObj);
+                    t.artistBrowseId = firstRunBrowseId(col1TextObj);
+                    // Album is the segment after the artist, when it is
+                    // not a duration ("PLAZA • SHADOW • 4:29" -> SHADOW).
+                    String[] segs = col1Text.split(" • ");
+                    if (segs.length > 1 && !segs[1].matches("\\d+:\\d+(:\\d+)?")) {
+                        t.album = segs[1].trim();
+                    }
                 }
             }
             JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
@@ -880,9 +1003,43 @@ public class InnerTubeClient {
                     if (s.matches("\\d+:\\d+")) { len = s; break; }
                 }
             }
+            // v1.5 (web parity): YT Music usually puts the length at
+            // the end of the "Artist • Album • 3:24" line instead of a
+            // fixed column — without this most rows parse to 0:00.
+            if (len.isEmpty() && !col1Text.isEmpty()) {
+                String[] parts = col1Text.split(" • ");
+                String last = parts[parts.length - 1].trim();
+                if (last.matches("\\d+:\\d+(:\\d+)?")) len = last;
+            }
             t.durationSec = parseDuration(len);
         } catch (Exception ignored) {}
         return t;
+    }
+
+    /** First run of a runs/simpleText object ("Artist" from
+     *  "Artist • Album • 3:24"). Mirrors the web firstRunText. */
+    private static String firstRunText(JSONObject textObj) {
+        if (textObj == null) return "";
+        JSONArray runs = textObj.optJSONArray("runs");
+        if (runs != null && runs.length() > 0) {
+            return runs.optJSONObject(0).optString("text", "").trim();
+        }
+        return textObj.optString("simpleText", "").trim();
+    }
+
+    /** browseId of the first run's navigationEndpoint, e.g. the artist
+     *  channel id ("UC...") — "" when the run has no endpoint. */
+    private static String firstRunBrowseId(JSONObject textObj) {
+        if (textObj == null) return "";
+        JSONArray runs = textObj.optJSONArray("runs");
+        if (runs != null && runs.length() > 0) {
+            JSONObject nav = runs.optJSONObject(0).optJSONObject("navigationEndpoint");
+            if (nav != null) {
+                JSONObject be = nav.optJSONObject("browseEndpoint");
+                if (be != null) return be.optString("browseId", "");
+            }
+        }
+        return "";
     }
 
     // --- small JSON helpers ---
@@ -963,6 +1120,12 @@ public class InnerTubeClient {
 
     public static List<Track> parseSearchJson(String json) {
         try { return parseSearch(new JSONObject(json)); }
+        catch (Exception e) { return new ArrayList<>(); }
+    }
+
+    /** Exposed for tests: parse the Artists shelf of a raw /search JSON string. */
+    public static List<Artist> parseArtistsJson(String json) {
+        try { return parseArtists(new JSONObject(json)); }
         catch (Exception e) { return new ArrayList<>(); }
     }
 
