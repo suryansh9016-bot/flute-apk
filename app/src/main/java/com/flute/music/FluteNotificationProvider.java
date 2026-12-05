@@ -114,7 +114,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             MediaSession mediaSession,
             com.google.common.collect.ImmutableList<CommandButton> customLayout,
             MediaNotification.ActionFactory actionFactory,
-            MediaNotification.Callback onNotificationChangedCallback) {
+            MediaNotification.Provider.Callback onNotificationChangedCallback) {
         ensureNotificationChannel();
 
         Player player = mediaSession.getPlayer();
