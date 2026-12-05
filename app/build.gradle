@@ -38,8 +38,8 @@ android {
         // v1.6: native audio engine switches to NewPipeExtractor +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 10
-        versionName "1.7.2"
+        versionCode 11
+        versionName "1.7.3"
     }
 
     signingConfigs {
@@ -68,6 +68,9 @@ android {
         targetCompatibility JavaVersion.VERSION_17
         // v1.6: NewPipeExtractor uses java.time / streams, which need
         // core-library desugaring below minSdk 33 (minSdk is 24).
+        // v1.7.3: switched to the _nio artifact (see the dependency
+        // comment below) — the plain artifact does NOT desugar
+        // URLDecoder.decode(String, Charset) / Stream.toList().
         coreLibraryDesugaringEnabled true
     }
 }
@@ -89,7 +92,21 @@ dependencies {
     implementation 'androidx.media:media:1.7.0'
     // v1.6: core-library desugaring (NewPipeExtractor uses java.time /
     // streams on minSdk 24). 2.0.4 pairs with AGP 8.5.2.
-    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
+    // v1.7.3: switched to desugar_jdk_libs_nio:2.1.5. VERIFIED against
+    // the real artifacts (2026-12-05): D8's desugar.json for the plain
+    // 2.0.4 config lists ZERO URLDecoder / toList entries, so
+    // URLDecoder.decode(String, Charset) — called by NewPipeExtractor's
+    // Utils.decodeUrlUtf8 on every extraction — was left as a plain
+    // platform call and threw NoSuchMethodError on API < 33 (the
+    // user's Android 11 phone), killing NewPipe and falling back to
+    // YT.Player (hence the ad). The _nio 2.1.5 config desugars
+    // URLDecoder, URLEncoder AND Stream.toList(); its jar is a strict
+    // superset of the plain 2.0.4 jar (0 base-only classes). Same
+    // desugar config format (200) and required API level (30), so
+    // AGP 8.5.2 consumes it unchanged. Java source/target are
+    // already VERSION_17. minifyEnabled is false, so no ProGuard /
+    // Rhino keep rules are needed.
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
     // v1.6: NewPipeExtractor — extracts the raw ad-free audio-only
     // stream URL for a YouTube videoId (handles signature decryption
     // and client tokens internally). The URL goes straight to

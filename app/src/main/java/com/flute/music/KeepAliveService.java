@@ -517,6 +517,25 @@ public class KeepAliveService extends Service {
             };
 
     private void requestAudioFocus() {
+        // v1.7.3: NEVER request focus while the YT/WebView engine is
+        // playing. The WebView manages its own audio focus; when this
+        // service requested AUDIOFOCUS_GAIN ~1ms after YT PLAYING
+        // started, Android sent FOCUS LOSS to the WebView and YT
+        // paused the song ~1s in (Diagnostics log 2026-12-05
+        // 12:12:57). Only request focus when ExoPlayer (NewPipe
+        // native playback) actually started — the WebView is not the
+        // engine then, and Media3 already manages focus for the
+        // native path. In practice keepAliveStart only runs for the
+        // YT engine (the bridge logs it as "(YT engine)"), so this
+        // gate normally skips the request; it keeps the call safe if
+        // any path ever starts KeepAlive while native is playing.
+        // The web's YT fallback calls FluteNative.stop() before
+        // loading the iframe, so sNativePlaying is already false by
+        // the time keepAliveStart runs.
+        if (!FlutePlaybackService.isNativePlaying()) {
+            DiagnosticsLog.log("FOCUS", "requestAudioFocus skipped — YT/WebView engine owns audio focus (v1.7.3)");
+            return;
+        }
         if (audioManager == null || hasAudioFocus) return;
         try {
             int result;
