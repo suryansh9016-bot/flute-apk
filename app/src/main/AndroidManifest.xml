@@ -30,7 +30,35 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- v1.7: Share → Flute. Sharing a Spotify playlist link
+                 from the Spotify app (or anywhere) opens Flute and
+                 imports the playlist automatically — zero pasting. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- v1.7: "Open with Flute" for exported Spotify .csv files.
+                 Some file managers report text/csv, others
+                 text/comma-separated-values, some nothing at all — the
+                 code also accepts a .csv suffix when the type is missing. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="text/csv" />
+                <data android:scheme="file" android:mimeType="text/csv" />
+                <data android:scheme="content" android:mimeType="text/comma-separated-values" />
+                <data android:scheme="file" android:mimeType="text/comma-separated-values" />
+            </intent-filter>
         </activity>
+
+        <!-- v1.7: "Browse My Spotify" — open.spotify.com in its own
+             WebView with persistent cookies. Not exported: only Flute
+             itself can open it. -->
+        <activity
+            android:name=".SpotifyBrowserActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <!-- Real audio playback lives here, not in the WebView: ExoPlayer
              inside a MediaSessionService. Media3 turns it into a foreground

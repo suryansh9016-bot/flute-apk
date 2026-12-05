@@ -343,6 +343,59 @@ public class FluteBridge {
         });
     }
 
+    // ------------------------------------------------------------------
+    // v1.7 — "Import from Spotify". No API key, no Premium.
+    //   openSpotifyBrowser() opens SpotifyBrowserActivity (its own
+    //     WebView with persistent cookies); the scrape result comes
+    //     back through MainActivity.deliverSpotifyTracks, NOT through
+    //     this bridge, because the browser Activity outlives the call.
+    //   fetchSpotifyPlaylist(id, requestId) fetches the public embed
+    //     page natively (no CORS on the native side) and reports
+    //     __fluteSpotifyPlaylistResult(json {requestId, ok, name,
+    //     tracks:[{title,artist,album,duration,artworkUrl}], error}).
+    //     "liked" has no public embed page and is rejected here — it
+    //     can only come in through the in-app browser scrape or a CSV.
+    // ------------------------------------------------------------------
+
+    /** Open Spotify in its own in-app browser (Browse & Grab). */
+    @JavascriptInterface
+    public void openSpotifyBrowser() {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        a.runOnUiThread(a::openSpotifyBrowser);
+    }
+
+    /** Resolve one public playlist via the native embed fetch. */
+    @JavascriptInterface
+    public void fetchSpotifyPlaylist(final String playlistIdOrUrl, final String requestId) {
+        new Thread(() -> {
+            try {
+                String id = SpotifyImport.extractPlaylistId(playlistIdOrUrl);
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                if (id == null) {
+                    out.put("ok", false);
+                    out.put("error", "That does not look like a Spotify playlist link.");
+                } else if ("liked".equals(id)) {
+                    out.put("ok", false);
+                    out.put("error", "Liked Songs has no public page — open it in \"Browse My Spotify\" or import a CSV export instead.");
+                } else {
+                    JSONObject data = SpotifyImport.fetchEmbedPlaylist(id);
+                    if (data == null) {
+                        out.put("ok", false);
+                        out.put("error", "Spotify did not share this playlist (it may be private).");
+                    } else {
+                        out.put("ok", true);
+                        out.put("name", data.optString("name", "Spotify Playlist"));
+                        out.put("tracks", data.optJSONArray("tracks"));
+                    }
+                }
+                callJs("window.__fluteSpotifyPlaylistResult && window.__fluteSpotifyPlaylistResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        }).start();
+    }
+
     /** Volume for native (ExoPlayer) playback, 0..1. No-op in YT mode. */
     @JavascriptInterface
     public void setVolumeNative(final float volume) {

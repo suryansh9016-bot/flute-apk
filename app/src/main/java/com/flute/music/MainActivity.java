@@ -2,12 +2,16 @@ package com.flute.music;
 
 import android.app.Activity;
 import android.content.ComponentName;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.Manifest;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -26,6 +30,7 @@ import androidx.media3.session.SessionToken;
 
 import com.google.common.util.concurrent.ListenableFuture;
 
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.ref.WeakReference;
@@ -66,6 +71,15 @@ public class MainActivity extends Activity {
     // the YouTube iframe does not pause itself on lock/minimize.
     private BackgroundWebView webView;
     private boolean triedFallback = false;
+
+    /** v1.7: Spotify imports queued until the web page is ready.
+     *  A share / CSV intent can arrive before the site has loaded (or
+     *  while it is still loading after a cold start); the web app's
+     *  __fluteImport* handlers don't exist yet, so the payload waits
+     *  here and is flushed from onPageFinished. */
+    private boolean pageReady = false;
+    private String pendingSpotifyUrl = null;
+    private String pendingSpotifyTracksJson = null;
 
     /** Android 13+ (targetSdk 34): notifications are off by default for a
      *  fresh install until the user grants POST_NOTIFICATIONS. Without it
@@ -231,6 +245,15 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageFinished(WebView view, String url) {
+                // v1.7: a share / CSV intent that arrived while the app
+                // was cold is queued until the page — and its
+                // __fluteImport* handlers — actually exists.
+                pageReady = true;
+                deliverPendingSpotifyImports();
+            }
+
+            @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
                 // Hosted site unreachable (offline / Pages down): fall back to
@@ -256,6 +279,18 @@ public class MainActivity extends Activity {
         } else {
             webView.loadUrl(SITE_URL);
         }
+
+        // v1.7: launched from Share → Flute or "Open with Flute" (.csv).
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // launchMode singleTask: a share while the app is already
+        // running arrives here, not in a fresh onCreate.
+        setIntent(intent);
+        handleIncomingIntent(intent);
     }
 
     // ------------------------------------------------------------------
@@ -485,6 +520,128 @@ public class MainActivity extends Activity {
             });
         } catch (Exception ignored) {
         }
+    }
+
+    // ------------------------------------------------------------------
+    // v1.7 — "Import from Spotify": share sheet, CSV open, in-app
+    // browser. No API key, no Premium — see SpotifyImport.
+    // ------------------------------------------------------------------
+
+    /** Open Spotify in its own in-app browser (Browse & Grab). */
+    void openSpotifyBrowser() {
+        try {
+            startActivity(new Intent(this, SpotifyBrowserActivity.class));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Queue a Spotify playlist URL (share sheet) for the web app. */
+    void deliverSpotifyUrl(String url) {
+        pendingSpotifyUrl = url;
+        deliverPendingSpotifyImports();
+    }
+
+    /** Queue already-resolved tracks (browser scrape / CSV) for the web app. */
+    void deliverSpotifyTracks(String json) {
+        pendingSpotifyTracksJson = json;
+        deliverPendingSpotifyImports();
+    }
+
+    /** Flush queued Spotify imports once the page (and its
+     *  __fluteImport* handlers) exists. Safe to call any time. */
+    private void deliverPendingSpotifyImports() {
+        if (!pageReady) return;
+        if (pendingSpotifyUrl != null) {
+            String url = pendingSpotifyUrl;
+            pendingSpotifyUrl = null;
+            callJs("window.__fluteImportSpotifyUrl && window.__fluteImportSpotifyUrl("
+                    + jsSingleQuoted(url) + ")");
+        }
+        if (pendingSpotifyTracksJson != null) {
+            String json = pendingSpotifyTracksJson;
+            pendingSpotifyTracksJson = null;
+            callJs("window.__fluteImportSpotifyTracks && window.__fluteImportSpotifyTracks("
+                    + jsSingleQuoted(json) + ")");
+        }
+    }
+
+    private static String jsSingleQuoted(String s) {
+        if (s == null) return "''";
+        return "'" + s.replace("\\", "\\\\").replace("'", "\\'")
+                .replace("\n", " ").replace("\r", " ") + "'";
+    }
+
+    /** Handle the intent that launched (or re-launched) the app:
+     *  ACTION_SEND text/plain from Share → Flute, or ACTION_VIEW of a
+     *  .csv file opened with Flute. Anything that isn't a Spotify
+     *  playlist link / CSV is ignored with a toast, never a crash. */
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        try {
+            String action = intent.getAction();
+            if (Intent.ACTION_SEND.equals(action)
+                    && "text/plain".equals(intent.getType())) {
+                String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+                if (text == null || text.isEmpty()) return;
+                if (SpotifyImport.extractPlaylistId(text) == null) {
+                    Toast.makeText(this,
+                            "That doesn't look like a Spotify playlist link",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                // The web app resolves the link (native embed fetch)
+                // and saves the playlist into the Library.
+                deliverSpotifyUrl(text);
+            } else if (Intent.ACTION_VIEW.equals(action)) {
+                Uri uri = intent.getData();
+                if (uri == null) return;
+                String type = intent.getType();
+                if (type == null) {
+                    try { type = getContentResolver().getType(uri); } catch (Exception ignored) {}
+                }
+                boolean looksCsv = type != null
+                        && (type.startsWith("text/") || type.contains("csv"));
+                if (!looksCsv) {
+                    // Some file managers send no mime type at all —
+                    // trust the .csv suffix instead.
+                    String seg = uri.getLastPathSegment();
+                    if (seg == null || !seg.toLowerCase().endsWith(".csv")) return;
+                }
+                final String fileName = fileNameFromUri(uri);
+                new Thread(() -> {
+                    String csv = "";
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in != null) csv = SpotifyImport.readStream(in);
+                    } catch (Exception ignored) {
+                    }
+                    final org.json.JSONObject data =
+                            SpotifyImport.parseCsv(csv, fileName);
+                    runOnUiThread(() -> {
+                        if (data == null) {
+                            Toast.makeText(MainActivity.this,
+                                    "No songs found in that file",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        deliverSpotifyTracks(data.toString());
+                    });
+                }).start();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String fileNameFromUri(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null) return name.replaceAll("(?i)\\.csv$", "");
+            }
+        } catch (Exception ignored) {
+        }
+        String seg = uri.getLastPathSegment();
+        return seg != null ? seg.replaceAll("(?i)\\.csv$", "") : "Spotify CSV";
     }
 
     // ------------------------------------------------------------------
