@@ -233,7 +233,12 @@ public class FlutePlaybackService extends MediaSessionService {
         // already guards on player != null.
         try {
             buildPlayer(DEFAULT_UA);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
+            // Throwable, not Exception (v1.7.4 hardening): an Error such
+            // as NoSuchMethodError from a desugaring gap would otherwise
+            // escape onCreate and kill the whole process. onStartCommand
+            // already guards on player != null, so a failed build just
+            // means "no native playback".
             player = null;
             mediaSession = null;
         }

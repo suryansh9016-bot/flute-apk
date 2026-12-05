@@ -192,9 +192,54 @@ public class KeepAliveService extends Service {
         }
     }
 
+    /**
+     * Promote to foreground with the given notification. On API 29+ the
+     * mediaPlayback type must be declared (it is — see the manifest);
+     * below that the plain two-arg call is used.
+     */
+    private void startForegroundNow(Notification notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+    }
+
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
-        if (intent == null) return START_NOT_STICKY;
+        // v1.7.4: go foreground FIRST, before any branching. Android
+        // kills the app (~5s RemoteServiceException) when a service
+        // started with startForegroundService() never calls
+        // startForeground() — and the old code had THREE paths that
+        // never did:
+        //   1. ACTION_STOP on a service that was never started:
+        //      stopEverything() calls stopForeground() + stopSelf() but
+        //      never startForeground(). That is exactly the 1.7.3 crash
+        //      (2026-12-05 12:31:45): native play calls
+        //      MainActivity.playNative() -> stopKeepAlive() -> ACTION_STOP
+        //      on a cold service, because 1.7.3 fixed NewPipe so the
+        //      native path ran for the first time — in 1.7.2 every tap
+        //      went through keepAliveStart (ACTION_START) first, so the
+        //      hole was unreachable. Pre-existing bug, newly exposed.
+        //   2. ACTION_STATE with no session yet: returns early.
+        //   3. Null intent: returns early.
+        // A minimal placeholder notification on the silent channel
+        // satisfies the contract instantly; the full MediaStyle
+        // notification replaces it (same id) in the ACTION_START path
+        // below. stopForeground() on a not-yet-foreground service does
+        // NOT satisfy the contract — that was the old mistake.
+        try {
+            startForegroundNow(buildMinimalNotification(currentTitle));
+        } catch (Throwable ignored) {
+            // startForeground itself failed (e.g. bad notification) —
+            // nothing else can satisfy the contract; still run the
+            // action below so the service at least stops itself.
+        }
+        if (intent == null) {
+            stopEverything();
+            return START_NOT_STICKY;
+        }
         try {
             if (ACTION_STOP.equals(intent.getAction())) {
                 stopEverything();
@@ -208,10 +253,14 @@ public class KeepAliveService extends Service {
                 return START_NOT_STICKY;
             }
             if (ACTION_START.equals(intent.getAction())) {
-                // Crash fix (2026-12-04): ANY throw in a service kills the
-                // whole app process. A failed foreground start must degrade
-                // to "no notification, audio may stop on lock" — never to a
-                // crash that kicks the user out of the app mid-song.
+                // Crash fix (2026-12-04, kept): ANY throw in a service
+                // kills the whole app process. But the old fallback here
+                // — stopEverything() on failure — is itself the 1.7.3
+                // crash: after startForegroundService(), stopping without
+                // ever having gone foreground is what Android kills the
+                // app for. We are ALREADY foreground with the placeholder
+                // above, so a failed full notification just keeps the
+                // placeholder and the audio carries on.
                 try {
                     String title = intent.getStringExtra(EXTRA_TITLE);
                     String artist = intent.getStringExtra(EXTRA_ARTIST);
@@ -231,12 +280,7 @@ public class KeepAliveService extends Service {
                     requestAudioFocus();
                     acquireWakeLock();
                     Notification notification = buildNotification();
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(NOTIFICATION_ID, notification,
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification);
-                    }
+                    startForegroundNow(notification);
                     DiagnosticsLog.log("NOTIFY", "foreground media notification posted (silent channel) — \"" + currentTitle + "\"");
                     fetchCoverAsync(currentArtworkUrl, artGeneration);
                 } catch (Throwable e) {
@@ -244,7 +288,8 @@ public class KeepAliveService extends Service {
                     // error (NoSuchMethodError — an Error, not an Exception)
                     // is exactly what killed the app on Android 11, and an
                     // Exception-only catch lets it escape and kill the process.
-                    stopEverything();
+                    // Already foreground (placeholder) — keep it, don't stop.
+                    DiagnosticsLog.log("NOTIFY", "full media notification failed, keeping placeholder: " + e);
                 }
             }
         } catch (Throwable ignored) {
