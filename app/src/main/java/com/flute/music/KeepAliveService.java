@@ -8,11 +8,28 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
 import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
+import androidx.media.MediaMetadataCompat;
+import androidx.media.session.MediaSessionCompat;
+import androidx.media.session.PlaybackStateCompat;
+
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Foreground service that keeps Flute playing with the screen off.
@@ -24,6 +41,14 @@ import androidx.annotation.Nullable;
  * notification with working Prev / Play-Pause / Next buttons while the
  * WebView audio plays. It never plays audio itself.
  *
+ * v1.4: the notification is now a REAL Android media notification —
+ * MediaSessionCompat + NotificationCompat.MediaStyle with the album-art
+ * bitmap, so Android promotes it to the top Media Player card (album
+ * art, icon buttons, Bluetooth output switcher) instead of leaving it
+ * under "Alerting notifications" with plain text buttons. The session
+ * callbacks drive the web player through the same
+ * window.__fluteNativeCommand path the notification buttons use.
+ *
  * Two Android 13+ gotchas this service used to hit (both fixed here):
  *  - Without the POST_NOTIFICATIONS runtime permission the foreground
  *    service still runs, but its notification is silently suppressed
@@ -32,13 +57,25 @@ import androidx.annotation.Nullable;
  *  - A foreground service alone does NOT keep the CPU awake. Without
  *    the wake lock below, Doze sleeps the CPU on lock and the WebView
  *    audio stops even though the process is alive.
+ *
+ * v1.3 lesson (kept): setForegroundServiceBehavior exists only from
+ * API 31 — the guard MUST be S, not Q — and every catch around
+ * notification/service work MUST be Throwable, because
+ * NoSuchMethodError is an Error, not an Exception, and an
+ * Exception-only catch lets it escape and kill the whole process.
  */
 public class KeepAliveService extends Service {
 
     public static final String ACTION_START = "com.flute.music.KEEP_ALIVE_START";
     public static final String ACTION_STOP = "com.flute.music.KEEP_ALIVE_STOP";
+    /** v1.4: pause/resume without killing the service (the media card
+     *  stays up while paused, like Brain.fm). */
+    public static final String ACTION_STATE = "com.flute.music.KEEP_ALIVE_STATE";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_ARTIST = "artist";
+    public static final String EXTRA_ARTWORK = "artwork";
+    public static final String EXTRA_DURATION_MS = "durationMs";
+    public static final String EXTRA_PLAYING = "playing";
 
     // New channel id (was "flute_playback"): a channel's importance is
     // fixed at creation, so the old IMPORTANCE_LOW channel could never be
@@ -46,18 +83,53 @@ public class KeepAliveService extends Service {
     private static final String CHANNEL_ID = "flute_playback_media";
     private static final int NOTIFICATION_ID = 2;
 
+    private static final int MAX_ART_PX = 512;
+
     private PowerManager.WakeLock wakeLock;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean hasAudioFocus = false;
+
+    /** v1.4: the media session behind the system media card. */
+    private MediaSessionCompat mediaSession;
+    private boolean isPlaying = false;
+    private String currentTitle = "Flute";
+    private String currentArtist = "Playing";
+    private String currentArtworkUrl = "";
+    private long currentDurationMs = 0;
+    private Bitmap currentArtwork;
+    /** Bumps on every track change so a slow cover download for the old
+     *  track can never overwrite the new track's art. */
+    private int artGeneration = 0;
+
+    private final ExecutorService artExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public static void start(Context ctx, String title, String artist) {
+        start(ctx, title, artist, "", 0);
+    }
+
+    /** v1.4: artwork URL + duration so the media card shows the cover. */
+    public static void start(Context ctx, String title, String artist,
+                             String artworkUrl, long durationMs) {
         Intent i = new Intent(ctx, KeepAliveService.class).setAction(ACTION_START);
         i.putExtra(EXTRA_TITLE, title);
         i.putExtra(EXTRA_ARTIST, artist);
+        i.putExtra(EXTRA_ARTWORK, artworkUrl == null ? "" : artworkUrl);
+        i.putExtra(EXTRA_DURATION_MS, durationMs);
         startAsForeground(ctx, i);
     }
 
     public static void stop(Context ctx) {
         startAsForeground(ctx,
                 new Intent(ctx, KeepAliveService.class).setAction(ACTION_STOP));
+    }
+
+    /** v1.4: pause (false) / resume (true) without stopping the service. */
+    public static void updateState(Context ctx, boolean playing) {
+        Intent i = new Intent(ctx, KeepAliveService.class).setAction(ACTION_STATE);
+        i.putExtra(EXTRA_PLAYING, playing);
+        startAsForeground(ctx, i);
     }
 
     /**
@@ -101,63 +173,119 @@ public class KeepAliveService extends Service {
         } catch (Exception ignored) {
             wakeLock = null;
         }
+        try {
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        } catch (Exception ignored) {
+            audioManager = null;
+        }
     }
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            // Crash audit (2026-12-04): the STOP branch was the one part
-            // of onStartCommand without a guard — stopForeground/stopSelf
-            // must never be the thing that kills the app.
-            try {
-                releaseWakeLock();
-                stopForeground(true);
-                stopSelf();
-            } catch (Exception ignored) {
+        if (intent == null) return START_NOT_STICKY;
+        try {
+            if (ACTION_STOP.equals(intent.getAction())) {
+                stopEverything();
+                return START_NOT_STICKY;
             }
-            return START_NOT_STICKY;
-        }
-        if (intent != null && ACTION_START.equals(intent.getAction())) {
-            // Crash fix (2026-12-04): ANY throw in a service kills the
-            // whole app process. A failed foreground start must degrade
-            // to "no notification, audio may stop on lock" — never to a
-            // crash that kicks the user out of the app mid-song.
-            try {
-                String title = intent.getStringExtra(EXTRA_TITLE);
-                String artist = intent.getStringExtra(EXTRA_ARTIST);
-                Notification notification = buildNotification(
-                        title != null ? title : "Flute",
-                        artist != null ? artist : "Playing");
-                // Hold the CPU awake while audio plays: a foreground
-                // service alone keeps the process alive but does NOT stop
-                // Doze from sleeping the CPU, which is what killed
-                // WebView audio on lock.
-                if (wakeLock != null && !wakeLock.isHeld()) {
-                    wakeLock.acquire();
+            if (ACTION_STATE.equals(intent.getAction())) {
+                // Pause/resume: only meaningful while a session exists.
+                if (mediaSession != null) {
+                    setPlaying(intent.getBooleanExtra(EXTRA_PLAYING, false));
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                } else {
-                    startForeground(NOTIFICATION_ID, notification);
-                }
-            } catch (Throwable e) {
-                // Catch Throwable, not just Exception: a missing-method
-                // error (NoSuchMethodError — an Error, not an Exception)
-                // is exactly what killed the app on Android 11, and an
-                // Exception-only catch lets it escape and kill the process.
-                releaseWakeLock();
-                stopForeground(true);
-                stopSelf();
+                return START_NOT_STICKY;
             }
+            if (ACTION_START.equals(intent.getAction())) {
+                // Crash fix (2026-12-04): ANY throw in a service kills the
+                // whole app process. A failed foreground start must degrade
+                // to "no notification, audio may stop on lock" — never to a
+                // crash that kicks the user out of the app mid-song.
+                try {
+                    String title = intent.getStringExtra(EXTRA_TITLE);
+                    String artist = intent.getStringExtra(EXTRA_ARTIST);
+                    String artwork = intent.getStringExtra(EXTRA_ARTWORK);
+                    long durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0);
+                    currentTitle = title != null ? title : "Flute";
+                    currentArtist = artist != null ? artist : "Playing";
+                    currentArtworkUrl = artwork == null ? "" : artwork;
+                    currentDurationMs = durationMs;
+                    currentArtwork = null;
+                    artGeneration++;
+
+                    ensureSession();
+                    isPlaying = true;
+                    setSessionMetadata();
+                    setSessionPlaybackState();
+                    requestAudioFocus();
+                    acquireWakeLock();
+                    Notification notification = buildNotification();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(NOTIFICATION_ID, notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification);
+                    }
+                    fetchCoverAsync(currentArtworkUrl, artGeneration);
+                } catch (Throwable e) {
+                    // Catch Throwable, not just Exception: a missing-method
+                    // error (NoSuchMethodError — an Error, not an Exception)
+                    // is exactly what killed the app on Android 11, and an
+                    // Exception-only catch lets it escape and kill the process.
+                    stopEverything();
+                }
+            }
+        } catch (Throwable ignored) {
+            // Never let onStartCommand itself throw.
         }
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        releaseWakeLock();
+        stopEverything();
+        try {
+            artExecutor.shutdownNow();
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
+    }
+
+    /** Release everything: session, focus, wake lock, foreground state. */
+    private void stopEverything() {
+        try {
+            releaseWakeLock();
+        } catch (Throwable ignored) {
+        }
+        try {
+            abandonAudioFocus();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (mediaSession != null) {
+                mediaSession.setActive(false);
+                mediaSession.release();
+                mediaSession = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        isPlaying = false;
+        try {
+            stopForeground(true);
+        } catch (Throwable ignored) {
+        }
+        try {
+            stopSelf();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void acquireWakeLock() {
+        try {
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void releaseWakeLock() {
@@ -171,15 +299,256 @@ public class KeepAliveService extends Service {
         }
     }
 
-    private Notification buildNotification(String title, String artist) {
+    // ------------------------------------------------------------------
+    // MediaSession (v1.4) — the system media card + lock-screen controls.
+    // ------------------------------------------------------------------
+
+    private void ensureSession() {
+        if (mediaSession != null) return;
         try {
-            return buildFullNotification(title, artist);
+            mediaSession = new MediaSessionCompat(this, "Flute");
+            mediaSession.setCallback(new MediaSessionCompat.Callback() {
+                @Override
+                public void onPlay() {
+                    // Only toggle when we are actually paused — the web
+                    // player owns the true state; a stray onPlay while
+                    // already playing would pause the song.
+                    if (!isPlaying) sendSessionCommand("toggle");
+                }
+
+                @Override
+                public void onPause() {
+                    if (isPlaying) sendSessionCommand("toggle");
+                }
+
+                @Override
+                public void onSkipToNext() {
+                    sendSessionCommand("next");
+                }
+
+                @Override
+                public void onSkipToPrevious() {
+                    sendSessionCommand("prev");
+                }
+            });
+            try {
+                mediaSession.setSessionActivity(contentPendingIntent());
+            } catch (Throwable ignored) {
+            }
+            mediaSession.setActive(true);
+        } catch (Throwable e) {
+            // No session: the notification still builds (plain fallback
+            // in buildNotification), playback is unaffected.
+            mediaSession = null;
+        }
+    }
+
+    /** Pause/resume: session state + wake lock + focus + notification. */
+    private void setPlaying(boolean playing) {
+        try {
+            isPlaying = playing;
+            setSessionPlaybackState();
+            if (playing) {
+                requestAudioFocus();
+                acquireWakeLock();
+            } else {
+                releaseWakeLock();
+                abandonAudioFocus();
+            }
+            refreshNotification();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void setSessionMetadata() {
+        if (mediaSession == null) return;
+        try {
+            MediaMetadataCompat.Builder b = new MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist);
+            if (currentDurationMs > 0) {
+                b.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs);
+            }
+            if (currentArtwork != null) {
+                b.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, currentArtwork);
+            }
+            mediaSession.setMetadata(b.build());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void setSessionPlaybackState() {
+        if (mediaSession == null) return;
+        try {
+            int state = isPlaying
+                    ? PlaybackStateCompat.STATE_PLAYING
+                    : PlaybackStateCompat.STATE_PAUSED;
+            long actions = PlaybackStateCompat.ACTION_PLAY
+                    | PlaybackStateCompat.ACTION_PAUSE
+                    | PlaybackStateCompat.ACTION_PLAY_PAUSE
+                    | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+                    | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS;
+            mediaSession.setPlaybackState(new PlaybackStateCompat.Builder()
+                    .setActions(actions)
+                    .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                    .build());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Route a session callback into the web player. Same path as the
+     *  notification buttons (FluteActionReceiver → MainActivity →
+     *  window.__fluteNativeCommand). If the activity is gone the
+     *  command is dropped — same as today. */
+    private void sendSessionCommand(String command) {
+        try {
+            MainActivity activity = MainActivity.getCurrent();
+            if (activity != null) activity.onNotificationAction(command);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Download the cover on a background thread; the notification and
+     *  the session metadata pick it up when it arrives. A slow download
+     *  for an old track never overwrites the new track (generation). */
+    private void fetchCoverAsync(final String artworkUrl, final int generation) {
+        if (artworkUrl == null || artworkUrl.isEmpty()) return;
+        artExecutor.execute(() -> {
+            Bitmap bitmap = null;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(artworkUrl).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("User-Agent", "Flute/1.4");
+                if (conn.getResponseCode() == 200) {
+                    InputStream in = conn.getInputStream();
+                    try {
+                        bitmap = BitmapFactory.decodeStream(in);
+                    } finally {
+                        try { in.close(); } catch (Exception ignored) {}
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            if (bitmap == null) return;
+            // Cap at 512px so the notification + session stay light.
+            try {
+                int w = bitmap.getWidth(), h = bitmap.getHeight();
+                if (w > MAX_ART_PX || h > MAX_ART_PX) {
+                    float scale = Math.min((float) MAX_ART_PX / w, (float) MAX_ART_PX / h);
+                    Bitmap scaled = Bitmap.createScaledBitmap(bitmap,
+                            Math.max(1, Math.round(w * scale)),
+                            Math.max(1, Math.round(h * scale)), true);
+                    if (scaled != bitmap) bitmap.recycle();
+                    bitmap = scaled;
+                }
+            } catch (Throwable ignored) {
+            }
+            final Bitmap art = bitmap;
+            mainHandler.post(() -> {
+                try {
+                    if (generation != artGeneration) return; // stale track
+                    currentArtwork = art;
+                    setSessionMetadata();
+                    refreshNotification();
+                } catch (Throwable ignored) {
+                }
+            });
+        });
+    }
+
+    private void refreshNotification() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Audio focus (v1.4) — the WebView's YT iframe plays the audio, but
+    // the service owns the lifecycle: gain focus on play, give it up on
+    // pause/stop, and pause the web player when another app takes it.
+    // ------------------------------------------------------------------
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener =
+            new AudioManager.OnAudioFocusChangeListener() {
+                @Override
+                public void onAudioFocusChange(int focusChange) {
+                    try {
+                        if ((focusChange == AudioManager.AUDIOFOCUS_LOSS
+                                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                                && isPlaying) {
+                            // Call / notification sound / another player:
+                            // pause the web player instead of ducking.
+                            sendSessionCommand("toggle");
+                        }
+                        // AUDIOFOCUS_GAIN: do not auto-resume — the user
+                        // paused it (or we did); resuming uninvited is
+                        // worse than staying paused.
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+
+    private void requestAudioFocus() {
+        if (audioManager == null || hasAudioFocus) return;
+        try {
+            int result;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .build();
+                result = audioManager.requestAudioFocus(audioFocusRequest);
+            } else {
+                @SuppressWarnings("deprecation")
+                int r = audioManager.requestAudioFocus(focusListener,
+                        AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                result = r;
+            }
+            hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        } catch (Throwable ignored) {
+            hasAudioFocus = false;
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null || !hasAudioFocus) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            } else {
+                @SuppressWarnings("deprecation")
+                int ignored = audioManager.abandonAudioFocus(focusListener);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            hasAudioFocus = false;
+            audioFocusRequest = null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Notification — MediaStyle when a session exists, minimal fallback.
+    // ------------------------------------------------------------------
+
+    private Notification buildNotification() {
+        try {
+            return buildMediaNotification();
         } catch (Throwable e) {
             // Throwable, not Exception — see onStartCommand: Errors such
             // as NoSuchMethodError must fall back, never crash the app.
             // Minimal fallback: icon + title only. A notification build
             // must never be the thing that crashes the app mid-song.
-            return buildMinimalNotification(title);
+            return buildMinimalNotification(currentTitle);
         }
     }
 
@@ -207,7 +576,13 @@ public class KeepAliveService extends Service {
                 .build();
     }
 
-    private Notification buildFullNotification(String title, String artist) {
+    /**
+     * The real media notification (v1.4): MediaStyle linked to the
+     * session token is what makes Android promote this out of
+     * "Alerting notifications" into the top Media Player card, with the
+     * album art, icon buttons and the Bluetooth output switcher.
+     */
+    private Notification buildMediaNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
@@ -215,40 +590,65 @@ public class KeepAliveService extends Service {
             channel.setDescription("Shows while Flute is playing");
             nm.createNotificationChannel(channel);
         }
-        Intent openApp = new Intent(this, MainActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openApp,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder b;
+        NotificationCompat.Builder b;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            b = new Notification.Builder(this, CHANNEL_ID);
+            b = new NotificationCompat.Builder(this, CHANNEL_ID);
         } else {
-            b = new Notification.Builder(this);
+            b = new NotificationCompat.Builder(this);
         }
         b.setSmallIcon(R.drawable.ic_note)
-                .setContentTitle(title)
-                .setContentText(artist)
-                .setContentIntent(contentIntent)
+                .setContentTitle(currentTitle)
+                .setContentText(currentArtist)
+                .setContentIntent(contentPendingIntent())
                 .setCategory(Notification.CATEGORY_TRANSPORT)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setOngoing(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(isPlaying)
                 .setOnlyAlertOnce(true)
-                .addAction(android.R.drawable.ic_media_previous, "Previous",
-                        actionIntent(FluteActionReceiver.ACTION_PREV))
-                .addAction(android.R.drawable.ic_media_pause, "Play / Pause",
-                        actionIntent(FluteActionReceiver.ACTION_TOGGLE))
-                .addAction(android.R.drawable.ic_media_next, "Next",
-                        actionIntent(FluteActionReceiver.ACTION_NEXT));
+                .setDeleteIntent(deletePendingIntent());
+        if (currentArtwork != null) {
+            b.setLargeIcon(currentArtwork);
+        }
+        // Icon actions (not text): previous / play-or-pause / next.
+        b.addAction(new NotificationCompat.Action.Builder(
+                R.drawable.ic_skip_previous, "Previous",
+                actionIntent(FluteActionReceiver.ACTION_PREV)).build());
+        b.addAction(new NotificationCompat.Action.Builder(
+                isPlaying ? R.drawable.ic_pause : R.drawable.ic_play,
+                "Play / Pause",
+                actionIntent(FluteActionReceiver.ACTION_TOGGLE)).build());
+        b.addAction(new NotificationCompat.Action.Builder(
+                R.drawable.ic_skip_next, "Next",
+                actionIntent(FluteActionReceiver.ACTION_NEXT)).build());
+        if (mediaSession != null) {
+            b.setStyle(new androidx.media.app.NotificationCompat.MediaStyle()
+                    .setMediaSession(mediaSession.getSessionToken())
+                    .setShowActionsInCompactView(0, 1, 2));
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // Show the notification at once instead of after the system's
             // 10-second foreground-service grace delay. This method exists
             // only from API 31 (Android 12) — the old guard used Q (29)
             // and crashed Android 11 with NoSuchMethodError the instant
-            // a song started (v1.2 crash, 2026-12-04).
+            // a song started (v1.2 crash, 2026-12-04). Kept on the
+            // compat builder with the corrected S guard.
             b.setForegroundServiceBehavior(
-                    Notification.FOREGROUND_SERVICE_IMMEDIATE);
+                    NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE);
         }
         return b.build();
+    }
+
+    private PendingIntent contentPendingIntent() {
+        Intent openApp = new Intent(this, MainActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(this, 0, openApp,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    /** Swiping the paused card away stops the service entirely. */
+    private PendingIntent deletePendingIntent() {
+        Intent stop = new Intent(this, KeepAliveService.class).setAction(ACTION_STOP);
+        return PendingIntent.getService(this, 0, stop,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private PendingIntent actionIntent(String action) {

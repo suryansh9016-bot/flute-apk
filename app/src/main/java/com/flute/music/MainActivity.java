@@ -62,7 +62,9 @@ public class MainActivity extends Activity {
     /** Bundled copy of the web app, used only when the hosted site is unreachable. */
     private static final String FALLBACK_URL = "file:///android_asset/www/index.html";
 
-    private WebView webView;
+    // v1.4: BackgroundWebView reports VISIBLE while music is playing so
+    // the YouTube iframe does not pause itself on lock/minimize.
+    private BackgroundWebView webView;
     private boolean triedFallback = false;
 
     /** Android 13+ (targetSdk 34): notifications are off by default for a
@@ -304,19 +306,36 @@ public class MainActivity extends Activity {
     /** Downloaded song playing in the WebView: hold a foreground service
      *  open so the process (and the WebView audio) survives the lock. */
     void keepAliveStart(String title, String artist) {
+        keepAliveStart(title, artist, "", 0);
+    }
+
+    /** v1.4: artwork + duration for the media card; also tells the
+     *  BackgroundWebView to keep reporting VISIBLE while playing. */
+    void keepAliveStart(String title, String artist, String artworkUrl, long durationMs) {
         // Crash fix (2026-12-04): called from the JS bridge on every
         // play, including auto-advance while the phone is locked. Any
         // throw here kills the whole app process mid-song.
         try {
             stopNative();
             ensureNotificationPermission();
-            KeepAliveService.start(this, title, artist);
+            if (webView != null) webView.setKeepVisible(true);
+            KeepAliveService.start(this, title, artist, artworkUrl, durationMs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** v1.4: pause/resume without stopping the service (media card stays). */
+    void keepAliveState(boolean playing) {
+        try {
+            if (webView != null) webView.setKeepVisible(playing);
+            KeepAliveService.updateState(this, playing);
         } catch (Exception ignored) {
         }
     }
 
     void keepAliveStop() {
         try {
+            if (webView != null) webView.setKeepVisible(false);
             KeepAliveService.stop(this);
         } catch (Exception ignored) {
         }

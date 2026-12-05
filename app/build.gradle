@@ -35,11 +35,11 @@ android {
         applicationId "com.flute.music"
         minSdk 24
         targetSdk 34
-        // v1.3: REAL crash fix — setForegroundServiceBehavior is API 31+,
-        // the old Q guard crashed Android 11 on every song start; catches
-        // widened to Throwable so an Error can never kill the process.
-        versionCode 4
-        versionName "1.3"
+        // v1.4: real MediaSession + MediaStyle notification (album art,
+        // icon controls, system media card), BackgroundWebView so the YT
+        // iframe keeps playing on lock, audio focus, YT Music search.
+        versionCode 5
+        versionName "1.4"
     }
 
     signingConfigs {
@@ -79,4 +79,9 @@ dependencies {
     implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
     // Added live 2026-12-03 (commit e49c128) — FlutePlaybackService / KeepAliveService use androidx.annotation.Nullable, build failed without this
     implementation 'androidx.annotation:annotation:1.8.2'
+    // v1.4: MediaSessionCompat + NotificationCompat.MediaStyle for the
+    // real Android media-player notification in KeepAliveService.
+    // (Media3's session is for the ExoPlayer path only; the web player
+    // is a YT iframe, so it gets a compat session with manual callbacks.)
+    implementation 'androidx.media:media:1.7.0'
 }

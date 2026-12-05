@@ -290,6 +290,23 @@ public class FluteBridge {
         a.runOnUiThread(() -> a.keepAliveStart(title, artist));
     }
 
+    /** v1.4: artwork + duration so the media card shows the cover. */
+    @JavascriptInterface
+    public void keepAliveStart(String title, String artist, String artworkUrl, long durationMs) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> a.keepAliveStart(title, artist, artworkUrl, durationMs));
+    }
+
+    /** v1.4: pause (false) / resume (true) without killing the service,
+     *  so the media card stays up while paused. */
+    @JavascriptInterface
+    public void keepAliveState(boolean playing) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> a.keepAliveState(playing));
+    }
+
     @JavascriptInterface
     public void keepAliveStop() {
         MainActivity a = activityRef.get();

@@ -4,7 +4,9 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <WebView
+    <!-- v1.4: BackgroundWebView reports VISIBLE while music is playing,
+         so the YouTube iframe does not pause itself on lock/minimize. -->
+    <com.flute.music.BackgroundWebView
         android:id="@+id/webview"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
