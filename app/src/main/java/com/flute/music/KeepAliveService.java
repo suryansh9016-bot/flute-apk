@@ -21,9 +21,15 @@ import android.os.PowerManager;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
-import androidx.media.MediaMetadataCompat;
-import androidx.media.session.MediaSessionCompat;
-import androidx.media.session.PlaybackStateCompat;
+// NOTE: androidx.media:media is the one AndroidX artifact that was never
+// Jetified — its classes still live in android.support.v4.media.* (verified
+// in the 1.7.0 AAR's classes.jar). Importing androidx.media.* fails to
+// compile with "cannot find symbol" (run #26, 2026-12-05). MediaStyle is
+// the exception: it IS androidx.media.app.NotificationCompat (fully
+// qualified at the use site below).
+import android.support.v4.media.MediaMetadataCompat;
+import android.support.v4.media.session.MediaSessionCompat;
+import android.support.v4.media.session.PlaybackStateCompat;
 
 import java.io.InputStream;
 import java.net.HttpURLConnection;
