@@ -12,6 +12,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -71,6 +73,22 @@ public class MainActivity extends Activity {
     // the YouTube iframe does not pause itself on lock/minimize.
     private BackgroundWebView webView;
     private boolean triedFallback = false;
+
+    /** v1.7.5: the site gets up to 3 automatic retries (1s / 2s / 3s
+     *  backoff) before the app admits defeat. A single transient
+     *  main-frame failure on slow mobile data used to swap straight to
+     *  the ancient bundled copy — that is the 2026-12-05 screenshot
+     *  (green v2.7 UI, "Loading trending music..."). The retry count
+     *  resets on every successful main-frame load. */
+    private static final int MAX_SITE_RETRIES = 3;
+    private int siteLoadAttempts = 0;
+    private final Handler retryHandler = new Handler(Looper.getMainLooper());
+
+    /** v1.7.5: native offline screen (view_offline.xml), shown over the
+     *  WebView only after the retries are exhausted. The bundled copy
+     *  is offered there as an explicit choice, never loaded silently. */
+    private View offlineView;
+    private boolean offlineShown = false;
 
     /** v1.7: Spotify imports queued until the web page is ready.
      *  A share / CSV intent can arrive before the site has loaded (or
@@ -239,6 +257,73 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * v1.7.5: site loading with retries + a native offline screen.
+     * loadSite() is the only way the hosted site is (re)loaded: it
+     * resets the retry counter and hides the offline screen first, so
+     * a pending retry Runnable from an older attempt can tell it has
+     * been superseded (it captures the attempt count and no-ops when
+     * the count no longer matches).
+     */
+    private void loadSite() {
+        siteLoadAttempts = 0;
+        hideOfflineView();
+        try {
+            if (webView != null) webView.loadUrl(SITE_URL);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Inflate the offline overlay (view_offline.xml) on top of the
+     *  WebView and wire its two buttons. Called once in onCreate. */
+    private void setupOfflineView() {
+        try {
+            offlineView = getLayoutInflater().inflate(R.layout.view_offline, null);
+            offlineView.setVisibility(View.GONE);
+            ViewGroup root = findViewById(android.R.id.content);
+            if (root != null) root.addView(offlineView);
+            offlineView.findViewById(R.id.offline_retry)
+                    .setOnClickListener(v -> loadSite());
+            offlineView.findViewById(R.id.offline_use_bundled)
+                    .setOnClickListener(v -> useBundledCopy());
+        } catch (Exception ignored) {
+            // No offline screen is better than a crash at launch;
+            // the old toast-only path still applies below.
+            offlineView = null;
+        }
+    }
+
+    private void showOfflineView() {
+        offlineShown = true;
+        try {
+            if (offlineView != null) offlineView.setVisibility(View.VISIBLE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void hideOfflineView() {
+        offlineShown = false;
+        try {
+            if (offlineView != null) offlineView.setVisibility(View.GONE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** The user explicitly chose the bundled copy from the offline
+     *  screen. Only here — never silently — is the ancient app loaded,
+     *  with the same toast as before so the choice stays visible. */
+    private void useBundledCopy() {
+        triedFallback = true;
+        hideOfflineView();
+        try {
+            if (webView != null) webView.loadUrl(FALLBACK_URL);
+            Toast.makeText(this,
+                    "Flute site unreachable — using the bundled copy",
+                    Toast.LENGTH_LONG).show();
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -255,6 +340,9 @@ public class MainActivity extends Activity {
         ensureNotificationPermission();
 
         webView = findViewById(R.id.webview);
+
+        // v1.7.5: offline screen overlay (Retry / Use offline copy).
+        setupOfflineView();
 
         // v1.7.1: clear the WebView HTTP cache once when the app was
         // updated, before the site loads (see clearCacheOnUpdate).
@@ -287,20 +375,49 @@ public class MainActivity extends Activity {
                 // was cold is queued until the page — and its
                 // __fluteImport* handlers — actually exists.
                 pageReady = true;
+                // v1.7.5: the site loaded — a retry (or the offline
+                // screen's Retry) worked, so the failure loop is over.
+                if (url != null && url.startsWith(SITE_URL)) {
+                    siteLoadAttempts = 0;
+                    hideOfflineView();
+                }
                 deliverPendingSpotifyImports();
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
-                // Hosted site unreachable (offline / Pages down): fall back to
-                // the bundled copy instead of showing a dead error page.
-                if (request.isForMainFrame() && !triedFallback) {
-                    triedFallback = true;
-                    view.loadUrl(FALLBACK_URL);
-                    Toast.makeText(MainActivity.this,
-                            "Flute site unreachable — using the bundled copy",
-                            Toast.LENGTH_LONG).show();
+                // v1.7.5: the main-frame guard was ALREADY here — a
+                // subresource failure never triggered the fallback, so
+                // the 2026-12-05 incident was a genuine main-frame
+                // failure (transient DNS / connect / timeout on slow
+                // mobile data) met with ZERO retries: the first error
+                // swapped straight to the ancient bundled copy and
+                // triedFallback never reset. Now: retry the site up to
+                // 3 times (1s / 2s / 3s backoff), and only then show
+                // the native offline screen. The bundled copy is never
+                // loaded from here any more — only the user can choose
+                // it, from that screen (see useBundledCopy).
+                if (!request.isForMainFrame() || triedFallback || offlineShown) return;
+                if (siteLoadAttempts < MAX_SITE_RETRIES) {
+                    siteLoadAttempts++;
+                    if (siteLoadAttempts == 1) {
+                        Toast.makeText(MainActivity.this,
+                                "Connection hiccup — retrying…",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                    final int attempt = siteLoadAttempts;
+                    retryHandler.postDelayed(() -> {
+                        // Superseded by a newer load (Retry button,
+                        // successful load) — don't reload over it.
+                        if (siteLoadAttempts != attempt || offlineShown || triedFallback) return;
+                        try {
+                            if (webView != null) webView.loadUrl(SITE_URL);
+                        } catch (Exception ignored) {
+                        }
+                    }, 1000L * attempt);
+                } else {
+                    showOfflineView();
                 }
             }
         });
@@ -311,10 +428,10 @@ public class MainActivity extends Activity {
             try {
                 webView.restoreState(savedInstanceState);
             } catch (Exception ignored) {
-                webView.loadUrl(SITE_URL);
+                loadSite();
             }
         } else {
-            webView.loadUrl(SITE_URL);
+            loadSite();
         }
 
         // v1.7: launched from Share → Flute or "Open with Flute" (.csv).
