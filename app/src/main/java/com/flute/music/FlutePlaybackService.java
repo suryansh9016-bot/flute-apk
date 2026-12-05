@@ -418,7 +418,14 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         } catch (Throwable ignored) {
         }
-        forwardToWeb("prev");
+        // v1.8.4: position is <= 3s, so this tap means "previous song",
+        // not "restart". Forward a distinct command so the web goes
+        // straight to its back-stack instead of re-checking position
+        // with its 1s-stale progress value — that re-check could read
+        // >3s and restart a second time, making Prev need three taps
+        // to go back once instead of the standard two (restart, then
+        // previous).
+        forwardToWeb("prev-back");
     }
 
     /**
