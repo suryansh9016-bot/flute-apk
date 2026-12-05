@@ -106,6 +106,29 @@ public class FluteBridge {
         });
     }
 
+    /** v1.5: regular-YouTube search (no songs filter). Callback:
+     *  __fluteInnerTubeSearchVideosResult(json) with the SAME shape as
+     *  innerTubeSearch ({requestId, clientUsed, error, tracks}) — the
+     *  web side's videos leg and embed-fallback use this first on the
+     *  phone, where web InnerTube / Invidious fail on mobile data.
+     *  innerTubeSearch is untouched (still songs-filtered). */
+    @JavascriptInterface
+    public void innerTubeSearchVideos(final String query, final String requestId) {
+        innerTube.searchVideos(query, (tracks, clientUsed, error) -> {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("clientUsed", clientUsed);
+                out.put("error", error == null ? "" : error);
+                JSONArray arr = new JSONArray();
+                for (InnerTubeClient.Track t : tracks) arr.put(t.toJson());
+                out.put("tracks", arr);
+                callJs("window.__fluteInnerTubeSearchVideosResult && window.__fluteInnerTubeSearchVideosResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
     /**
      * Resolve a videoId via InnerTube /player and play it natively.
      * On success the web UI is told which backend served it

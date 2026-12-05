@@ -35,11 +35,12 @@ android {
         applicationId "com.flute.music"
         minSdk 24
         targetSdk 34
-        // v1.4: real MediaSession + MediaStyle notification (album art,
-        // icon controls, system media card), BackgroundWebView so the YT
-        // iframe keeps playing on lock, audio focus, YT Music search.
-        versionCode 5
-        versionName "1.4"
+        // v1.5: native regular-YouTube search leg (innerTubeSearchVideos)
+        // so Videos/remixes + the embed-fallback work on mobile data,
+        // where web InnerTube / Invidious fail. v1.4 media card +
+        // BackgroundWebView unchanged.
+        versionCode 6
+        versionName "1.5"
     }
 
     signingConfigs {

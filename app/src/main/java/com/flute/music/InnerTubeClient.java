@@ -329,6 +329,16 @@ public class InnerTubeClient {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
             "DESKTOP", "", "", "", "", 0);
+    /** v1.5: plain-YouTube web client (NOT YouTube Music) — for the
+     *  regular-YouTube search leg. Same values as the web side's IT_WEB:
+     *  regular videos (remixes, dubstep edits, non-label uploads) only
+     *  exist here, and they are the embeddable uploads the v1.5
+     *  fallback needs. Search responses carry videoRenderer items. */
+    private static final ClientDef WEB = new ClientDef(
+            "WEB", "2.20250407.01.00", "1",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            "DESKTOP", "", "", "", "", 0);
 
     private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
     private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, TVHTML5, IOS, ANDROID_MUSIC};
@@ -359,6 +369,60 @@ public class InnerTubeClient {
                 } catch (Exception e) {
                     lastErr = c.name + ": " + e.getMessage();
                     Log.w(TAG, "search " + c.name + " failed", e);
+                }
+            }
+            final List<Track> fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(
+                    fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+        });
+    }
+
+    /** v1.5: regular-YouTube search — the SAME search machinery as
+     *  search(), but WITHOUT the songs filter, so Videos/remixes and
+     *  non-label uploads come back. Client order:
+     *    1. WEB (plain YouTube, www.youtube.com) — true regular-video
+     *       results (videoRenderer): remixes, dubstep edits, lyric
+     *       uploads. This is the leg the v1.5 embed-fallback needs,
+     *       because regular uploads allow embedding while YT Music
+     *       Art Tracks often do not (errors 101/150).
+     *    2. WEB_REMIX unfiltered (music.youtube.com) — mixed Songs +
+     *       Videos shelves, parsed by the existing parseSearch.
+     *    3. ANDROID_MUSIC unfiltered — same, other client.
+     *  First non-empty list wins; the callback shape is identical to
+     *  search() (tracks, clientUsed, error). The existing search()
+     *  is untouched — the web side still uses it for Songs. */
+    public void searchVideos(final String query, final SearchCallback cb) {
+        executor.execute(() -> {
+            long start = System.currentTimeMillis();
+            List<Track> out = null;
+            String used = "", lastErr = "";
+            // {client, host, plainYouTube}
+            Object[][] legs = {
+                    {WEB, "https://www.youtube.com/youtubei/v1/", Boolean.TRUE},
+                    {WEB_REMIX, "https://music.youtube.com/youtubei/v1/", Boolean.FALSE},
+                    {ANDROID_MUSIC, "https://music.youtube.com/youtubei/v1/", Boolean.FALSE},
+            };
+            for (Object[] leg : legs) {
+                if (System.currentTimeMillis() - start > SEARCH_DEADLINE_MS) {
+                    lastErr = "deadline " + SEARCH_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
+                ClientDef c = (ClientDef) leg[0];
+                String host = (String) leg[1];
+                boolean plain = (Boolean) leg[2];
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("query", query);
+                    // No "params": unfiltered search, mixed results.
+                    JSONObject res = postOnce(host, "search", body, c,
+                            SEARCH_DEADLINE_MS - (System.currentTimeMillis() - start));
+                    out = plain ? parseYouTubeSearch(res) : parseSearch(res);
+                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    lastErr = c.name + ": 0 results";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "searchVideos " + c.name + " failed", e);
                 }
             }
             final List<Track> fOut = out;
@@ -568,37 +632,50 @@ public class InnerTubeClient {
         for (String host : HOSTS) {
             long remaining = deadlineMs - (System.currentTimeMillis() - start);
             if (remaining <= 0) throw new Exception("deadline " + deadlineMs + "ms exceeded");
-            String urlStr = host + endpoint;
-            if (!INNER_TUBE_API_KEY.isEmpty()) urlStr += "?key=" + INNER_TUBE_API_KEY;
-            HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                conn.setConnectTimeout((int) Math.min(CONNECT_TIMEOUT_MS, remaining));
-                conn.setReadTimeout((int) Math.min(READ_TIMEOUT_MS, remaining));
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setRequestProperty("User-Agent", c.userAgent);
-                conn.setRequestProperty("X-YouTube-Client-Name", c.clientNameHeader);
-                conn.setRequestProperty("X-YouTube-Client-Version", c.version);
-                if (!INNER_TUBE_API_KEY.isEmpty()) {
-                    conn.setRequestProperty("X-Goog-Api-Key", INNER_TUBE_API_KEY);
-                }
-                conn.setRequestProperty("Origin", "https://music.youtube.com");
-                conn.setRequestProperty("Referer", c.referer);
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setRequestProperty("Content-Length", String.valueOf(bytes.length));
-                try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
-                int code = conn.getResponseCode();
-                if (code != 200) throw new Exception("HTTP " + code + " from " + host + endpoint);
-                return new JSONObject(readAll(conn.getInputStream()));
+                return postOnce(host, endpoint, body, c, remaining);
             } catch (Exception e) {
                 last = e;
-            } finally {
-                if (conn != null) conn.disconnect();
             }
         }
         throw last != null ? last : new Exception("InnerTube unreachable");
+    }
+
+    /** v1.5: one POST to one host — the per-host attempt extracted
+     *  from post() unchanged, so searchVideos can pin the WEB client
+     *  to www.youtube.com (posting it to music.youtube.com first would
+     *  return a 200 with an unusable payload and hide the real host). */
+    private JSONObject postOnce(String host, String endpoint, JSONObject body,
+                                ClientDef c, long deadlineMs) throws Exception {
+        long remaining = deadlineMs;
+        if (remaining <= 0) throw new Exception("deadline " + deadlineMs + "ms exceeded");
+        String urlStr = host + endpoint;
+        if (!INNER_TUBE_API_KEY.isEmpty()) urlStr += "?key=" + INNER_TUBE_API_KEY;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout((int) Math.min(CONNECT_TIMEOUT_MS, remaining));
+            conn.setReadTimeout((int) Math.min(READ_TIMEOUT_MS, remaining));
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("User-Agent", c.userAgent);
+            conn.setRequestProperty("X-YouTube-Client-Name", c.clientNameHeader);
+            conn.setRequestProperty("X-YouTube-Client-Version", c.version);
+            if (!INNER_TUBE_API_KEY.isEmpty()) {
+                conn.setRequestProperty("X-Goog-Api-Key", INNER_TUBE_API_KEY);
+            }
+            conn.setRequestProperty("Origin", "https://music.youtube.com");
+            conn.setRequestProperty("Referer", c.referer);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setRequestProperty("Content-Length", String.valueOf(bytes.length));
+            try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
+            int code = conn.getResponseCode();
+            if (code != 200) throw new Exception("HTTP " + code + " from " + host + endpoint);
+            return new JSONObject(readAll(conn.getInputStream()));
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private static String readAll(InputStream in) throws Exception {
@@ -704,6 +781,37 @@ public class InnerTubeClient {
             for (JSONObject it : items) {
                 Track t = trackFromListItem(it);
                 if (t != null && !t.videoId.isEmpty()) out.add(t);
+                if (out.size() >= 20) break;
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    /** v1.5: parse a plain-YouTube /search response — hits are
+     *  videoRenderer items (not musicResponsiveListItemRenderer).
+     *  Same Track shape and 20-item cap as parseSearch, so the bridge
+     *  and the web side treat both legs identically. Artist is the
+     *  channel name (first run of longBylineText/shortBylineText). */
+    static List<Track> parseYouTubeSearch(JSONObject res) {
+        List<Track> out = new ArrayList<>();
+        try {
+            List<JSONObject> items = new ArrayList<>();
+            collect(res, "videoRenderer", items);
+            for (JSONObject it : items) {
+                Track t = new Track();
+                t.videoId = it.optString("videoId", "");
+                t.title = runsText(it.optJSONObject("title"));
+                String byline = runsText(it.optJSONObject("longBylineText"));
+                if (byline.isEmpty()) byline = runsText(it.optJSONObject("shortBylineText"));
+                // Channel name is the first run ("Channel • 1.2M views"
+                // style lines aside, byline runs are channel names).
+                t.artist = byline;
+                String len = "";
+                JSONObject lt = it.optJSONObject("lengthText");
+                if (lt != null) len = lt.optString("simpleText", "");
+                t.durationSec = parseDuration(len);
+                t.thumbnail = lastThumb(it.optJSONObject("thumbnail"));
+                if (!t.videoId.isEmpty()) out.add(t);
                 if (out.size() >= 20) break;
             }
         } catch (Exception ignored) {}
@@ -855,6 +963,12 @@ public class InnerTubeClient {
 
     public static List<Track> parseSearchJson(String json) {
         try { return parseSearch(new JSONObject(json)); }
+        catch (Exception e) { return new ArrayList<>(); }
+    }
+
+    /** Exposed for tests: parse a raw plain-YouTube search JSON string. */
+    public static List<Track> parseYouTubeSearchJson(String json) {
+        try { return parseYouTubeSearch(new JSONObject(json)); }
         catch (Exception e) { return new ArrayList<>(); }
     }
 
