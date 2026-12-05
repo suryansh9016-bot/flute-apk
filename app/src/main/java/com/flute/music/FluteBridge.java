@@ -242,6 +242,31 @@ public class FluteBridge {
         });
     }
 
+    /** v1.8.0: generic InnerTube /browse — the web side needs the raw
+     *  browse JSON (YT Music charts FEmusic_charts → "Trending 20"
+     *  playlist) and parses it itself with the same collectKey /
+     *  parseSearchList helpers as the web leg, so no parsing is
+     *  duplicated natively. Callback:
+     *  __fluteInnerTubeBrowseResult(json {requestId, clientUsed,
+     *  error, json: <raw browse response>}). params is the browse
+     *  params string ("" when the page needs none — the charts page
+     *  takes none). Ladder is WEB_REMIX first, ANDROID_MUSIC fallback,
+     *  same as search(). */
+    @JavascriptInterface
+    public void innerTubeBrowse(final String browseId, final String params, final String requestId) {
+        innerTube.browse(browseId, params, (json, clientUsed, error) -> {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("clientUsed", clientUsed);
+                out.put("error", error == null ? "" : error);
+                if (json != null) out.put("json", json);
+                callJs("window.__fluteInnerTubeBrowseResult && window.__fluteInnerTubeBrowseResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
     /** Similar / radio tracks via InnerTube /next (RDAMVM). Callback:
      *  __fluteInnerTubeSimilarResult. v2.4: the JSON also carries the
      *  RDAMVM continuation token so the web side can top the queue up. */

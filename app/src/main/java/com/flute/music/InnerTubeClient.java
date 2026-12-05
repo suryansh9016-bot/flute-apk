@@ -501,6 +501,49 @@ public class InnerTubeClient {
         });
     }
 
+    /** v1.8.0: generic InnerTube /browse — returns the RAW browse JSON
+     *  to the caller (the web side parses it with its own
+     *  collectKey/parseSearchList helpers, so no parsing is duplicated
+     *  natively). Used by the "Trending on YouTube Music" section:
+     *  browse FEmusic_charts, find the "Trending 20" playlist
+     *  browseId, browse that playlist. params is the browse params
+     *  string ("" when the page needs none — the charts page takes
+     *  none); it is only sent when non-empty. Ladder is the same as
+     *  search(): WEB_REMIX first, ANDROID_MUSIC fallback, same
+     *  deadline. A 200 with valid JSON counts as success — the web
+     *  side decides whether the payload has what it needs. */
+    public interface BrowseCallback {
+        void onResult(JSONObject json, String clientUsed, String error);
+    }
+
+    public void browse(final String browseId, final String params, final BrowseCallback cb) {
+        executor.execute(() -> {
+            long start = System.currentTimeMillis();
+            JSONObject out = null;
+            String used = "", lastErr = "";
+            for (ClientDef c : SEARCH_CLIENTS) {
+                if (System.currentTimeMillis() - start > SEARCH_DEADLINE_MS) {
+                    lastErr = "deadline " + SEARCH_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("browseId", browseId);
+                    if (params != null && !params.isEmpty()) body.put("params", params);
+                    JSONObject res = post("browse", body, c, SEARCH_DEADLINE_MS - (System.currentTimeMillis() - start));
+                    if (res != null) { out = res; used = c.name; break; }
+                    lastErr = c.name + ": empty response";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "browse " + c.name + " failed", e);
+                }
+            }
+            final JSONObject fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(fOut, fUsed, fOut != null ? "" : fErr));
+        });
+    }
+
     /** Parse the "Artists" shelf of an unfiltered /search response.
      *  Shelf title is a runs object ("Artists"); rows are
      *  musicResponsiveListItemRenderer items with a browseEndpoint
