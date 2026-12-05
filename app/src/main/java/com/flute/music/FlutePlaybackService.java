@@ -276,6 +276,105 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     };
 
+    /**
+     * v1.8.3: STALL FIX backstop + instrumentation. There was
+     * previously NO transition/state listener on the player, so the
+     * only advance signal was the MainActivity MediaController — and
+     * onStop() disconnected it, so a track ending while the phone was
+     * locked fired ENDED into the void and playback sat stuck on the
+     * finished song (2026-12-05 stall log: only notification Next
+     * could un-stick it). onPlaybackStateChanged(STATE_ENDED) here
+     * forwards to the web through the same proven path the
+     * notification uses (see forwardEndedToWeb), and
+     * onMediaItemTransition + BUFFERING logs make the next stall
+     * diagnosable from Settings → Diagnostics instead of guesswork.
+     * APIs verified against real media3-common 1.4.1 sources
+     * (Player.java): onMediaItemTransition(@Nullable MediaItem,
+     * @MediaItemTransitionReason int) :833, onPlaybackStateChanged
+     * (@State int) :920, STATE_BUFFERING = 2 :1230, STATE_ENDED = 4
+     * :1239, MEDIA_ITEM_TRANSITION_REASON_REPEAT = 0 / AUTO = 1 /
+     * SEEK = 2 / PLAYLIST_CHANGED = 3 :1455-1473. */
+    private boolean wasBuffering = false;
+    private final Player.Listener playbackStateListener = new Player.Listener() {
+        @Override
+        public void onPlaybackStateChanged(int state) {
+            if (state == Player.STATE_ENDED) {
+                DiagnosticsLog.log("STATE", "native ENDED (ExoPlayer playlist ran out)");
+                forwardEndedToWeb();
+            } else if (state == Player.STATE_BUFFERING) {
+                wasBuffering = true;
+                DiagnosticsLog.log("STATE", "native BUFFERING");
+            } else if (state == Player.STATE_READY && wasBuffering) {
+                wasBuffering = false;
+                DiagnosticsLog.log("STATE", "native READY (buffering done)");
+            }
+        }
+
+        @Override
+        public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
+            String id = mediaItem != null && mediaItem.mediaId != null
+                    ? mediaItem.mediaId : "(none)";
+            String reasonName;
+            switch (reason) {
+                case Player.MEDIA_ITEM_TRANSITION_REASON_AUTO:
+                    reasonName = "AUTO";
+                    break;
+                case Player.MEDIA_ITEM_TRANSITION_REASON_SEEK:
+                    reasonName = "SEEK";
+                    break;
+                case Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT:
+                    reasonName = "REPEAT";
+                    break;
+                case Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED:
+                    reasonName = "PLAYLIST_CHANGED";
+                    break;
+                default:
+                    reasonName = "UNKNOWN(" + reason + ")";
+                    break;
+            }
+            DiagnosticsLog.log("STATE", "native transition to " + id + " reason=" + reasonName);
+        }
+    };
+
+    /**
+     * v1.8.3: STALL FIX backstop. When the native playlist runs out,
+     * the web must advance — but the MainActivity MediaController is
+     * the only path that used to carry ENDED, and onStop() used to
+     * disconnect it, so a track ending while the phone was locked
+     * fired into the void and playback sat stuck on the finished song
+     * (2026-12-05 stall log: only notification Next could un-stick
+     * it, because that path bypasses the controller entirely).
+     * Forwarding here uses that same proven path:
+     * MainActivity.onNotificationAction("next") →
+     * window.__fluteNativeCommand('next').
+     *
+     * The forward is CONDITIONAL on the controller being disconnected:
+     * firing it unconditionally would double-advance in the foreground,
+     * where the controller's ENDED callback also calls the web's next()
+     * — and the web reads its queue from stateRef, which only updates
+     * on re-render, so two next() calls in the same JS task would
+     * advance twice from the same queue. With the controller connected
+     * the controller path is the only advance; with it disconnected
+     * (native started while stopped, controller build failed, or the
+     * phone locked before the controller bound) this backstop is the
+     * only advance. Exactly one advance either way. */
+    private void forwardEndedToWeb() {
+        try {
+            MainActivity a = MainActivity.getCurrent();
+            if (a == null) {
+                DiagnosticsLog.log("STATE", "native ENDED backstop skipped — no activity");
+                return;
+            }
+            if (MainActivity.isControllerConnected()) {
+                DiagnosticsLog.log("STATE", "native ENDED via controller path (backstop skipped)");
+                return;
+            }
+            DiagnosticsLog.log("STATE", "native ENDED backstop -> web next (no controller)");
+            a.onNotificationAction("next");
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void updateCustomLayout(boolean isPlaying) {
         if (mediaSession == null) return;
         try {
@@ -383,6 +482,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 .build();
         player.addListener(playerErrorListener);
         player.addListener(layoutListener);
+        player.addListener(playbackStateListener); // v1.8.3: ENDED backstop + transition/buffering logs
         // v1.7.7: session activity (tap-to-open) + custom layout
         // (always-visible prev/play-pause/next). Wrapped so a failure
         // here degrades to a plain session instead of breaking the
@@ -591,13 +691,28 @@ public class FlutePlaybackService extends MediaSessionService {
                             int current = player.getCurrentMediaItemIndex();
                             if (current < 0) current = 0;
                             if (current > 0) player.removeMediaItems(0, current);
-                            if (player.getMediaItemCount() > 1) {
-                                player.replaceMediaItem(1, item);
+                            // v1.8.3: RACE HARDENING — re-read the current
+                            // index AFTER the trim. A transition landing
+                            // between the first read and the replace (e.g.
+                            // the current track ending while this intent
+                            // was queued) would otherwise retarget the
+                            // playing item with a hard-coded index 1. The
+                            // replace target is always current+1, never a
+                            // fixed index.
+                            int afterTrim = player.getCurrentMediaItemIndex();
+                            if (afterTrim < 0) afterTrim = 0;
+                            int target = afterTrim + 1;
+                            if (target < player.getMediaItemCount()) {
+                                player.replaceMediaItem(target, item);
                             } else {
                                 player.addMediaItem(item);
                             }
-                        } catch (Throwable ignored) {
+                            DiagnosticsLog.log("ENGINE", "SET_NEXT \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + afterTrim + " count=" + player.getMediaItemCount() + " target=" + target);
+                        } catch (Throwable t) {
+                            DiagnosticsLog.log("ENGINE", "SET_NEXT failed: " + t);
                         }
+                    } else {
+                        DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — " + (item == null ? "no item" : "empty playlist"));
                     }
                     break;
                 }

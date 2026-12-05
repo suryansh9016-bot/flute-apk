@@ -215,6 +215,14 @@ public class FluteBridge {
             if (a != null && result.url != null && !result.url.isEmpty()) {
                 a.setNativeNext(result.url, title, artist, artworkUrl, durationMs, videoId,
                         result.userAgent);
+            } else {
+                // v1.8.3: this was silent — a failed pre-resolve just
+                // meant "native ends the track and the web radio takes
+                // over", with nothing in Diagnostics to tell a failed
+                // extraction apart from a track that was never queued.
+                String why = (result.error != null && !result.error.isEmpty())
+                        ? result.error : result.playabilityStatus;
+                DiagnosticsLog.log("ENGINE", "SET_NEXT extract FAILED for \"" + videoId + "\" (" + why + ")");
             }
             // On failure: no next URL — native just ends the track and
             // the web radio path takes over, as in v1.2.

@@ -626,6 +626,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** v1.8.3: true while the MediaController is bound to the session.
+     *  FlutePlaybackService's ENDED backstop uses this to decide
+     *  whether the controller path will already advance the web —
+     *  firing both would double-advance (the web reads its queue from
+     *  stateRef, which only updates on re-render). */
+    static boolean isControllerConnected() {
+        try {
+            MainActivity a = getCurrent();
+            return a != null && a.mediaController != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void disconnectController() {
         if (mediaController != null) {
             mediaController.removeListener(controllerListener);
@@ -847,7 +861,10 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         // Reconnect after the app was stopped (e.g. screen locked and then
-        // unlocked): onStop disconnects the controller, so reconnect here.
+        // unlocked): onStop disconnects the controller when native is NOT
+        // playing (v1.8.3 — it stays connected while native plays, so a
+        // track ending on the lock screen still advances), so reconnect
+        // here in the cases where it did disconnect.
         // But ONLY when native playback is actually in use — binding the
         // controller starts FlutePlaybackService, and the current web app
         // never plays natively, so an unconditional bind would pointlessly
@@ -873,7 +890,22 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         progressHandler.removeCallbacks(progressRunnable);
-        disconnectController();
+        // v1.8.3: STALL FIX — only disconnect the controller when
+        // native is NOT playing. Disconnecting unconditionally (the old
+        // code) meant that with the phone locked, the native track's
+        // ENDED event fired into the void, the web never called next(),
+        // and playback sat stuck on the finished song until the user
+        // tapped notification Next (2026-12-05 stall log). While native
+        // is playing the service is alive and the bind is harmless;
+        // onStart reconnects in the cases where we did disconnect.
+        boolean nativePlaying = false;
+        try {
+            nativePlaying = FlutePlaybackService.isNativePlaying();
+        } catch (Throwable ignored) {
+        }
+        if (!nativePlaying) {
+            disconnectController();
+        }
     }
 
     @Override
