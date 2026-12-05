@@ -117,9 +117,10 @@ public final class SpotifyImport {
 
     /** Parse an embed-page HTML string. Same shape-matching strategy as
      *  the web side's parseEmbedHtml (lib/spotifyImport.ts): pull the
-     *  __NEXT_DATA__ JSON and collect every track-shaped object
-     *  (name + artists[{name}] + duration_ms), plus the og:title /
-     *  <title> for the playlist name. */
+     *  __NEXT_DATA__ JSON and collect every track-shaped object — the OLD
+     *  shape (name + artists[{name}] + duration_ms) and the NEW shape
+     *  (title + subtitle + duration in ms, in trackList arrays) — plus
+     *  the og:title / <title> for the playlist name. */
     public static JSONObject parseEmbedHtml(String html) {
         if (html == null || html.isEmpty()) return null;
         try {
@@ -211,6 +212,30 @@ public final class SpotifyImport {
                 }
                 return; // don't descend into a track already taken
             }
+        }
+        // New embed shape (Spotify's current format): trackList entries
+        // carry {uri:"spotify:track:...", title, subtitle, duration} —
+        // duration in MILLISECONDS, subtitle = artist(s), no album or
+        // artwork. Guard on the track URI / entityType so the playlist
+        // entity itself (which also has title/subtitle/duration) is
+        // never mistaken for a track.
+        String newTitle = rec.optString("title", "").trim();
+        long newDurMs = rec.optLong("duration", -1);
+        String newUri = rec.optString("uri", "");
+        String newType = rec.optString("entityType", "");
+        if (!newTitle.isEmpty() && newDurMs > 0
+                && (newUri.startsWith("spotify:track:") || "track".equals(newType))) {
+            try {
+                JSONObject t = new JSONObject();
+                t.put("title", newTitle);
+                t.put("artist", rec.optString("subtitle", "").trim());
+                t.put("album", "");
+                t.put("duration", Math.round(newDurMs / 1000.0));
+                t.put("artworkUrl", "");
+                out.put(t);
+            } catch (Exception ignored) {
+            }
+            return; // don't descend into a track already taken
         }
         java.util.Iterator<String> keys = rec.keys();
         while (keys.hasNext()) collectTracks(rec.opt(keys.next()), out);
