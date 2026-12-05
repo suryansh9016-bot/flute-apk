@@ -389,6 +389,46 @@ public class FluteBridge {
         });
     }
 
+    /**
+     * v1.8.2: gapless manual Next. Asks the service (on the main thread
+     * — ExoPlayer verifies the application thread) whether the requested
+     * videoId is already the queued next item; if so it seeks to it and
+     * the transition is seamless because ExoPlayer pre-buffered it. The
+     * answer comes back async through
+     * window.__fluteNativeAdvanceResult(json {requestId, ok}) — the web
+     * side wraps it in a Promise with a 3s timeout and falls back to the
+     * normal resolve-and-play path when ok is false.
+     */
+    @JavascriptInterface
+    public void advanceNativeNext(final String videoId, final String requestId) {
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("ok", false);
+                callJs("window.__fluteNativeAdvanceResult && window.__fluteNativeAdvanceResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+            return;
+        }
+        a.runOnUiThread(() -> {
+            boolean ok = false;
+            try {
+                ok = FlutePlaybackService.advanceToNextIfQueued(videoId);
+            } catch (Throwable ignored) {
+                ok = false;
+            }
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("ok", ok);
+                callJs("window.__fluteNativeAdvanceResult && window.__fluteNativeAdvanceResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
     // ------------------------------------------------------------------
     // v1.7 — "Import from Spotify". No API key, no Premium.
     //   openSpotifyBrowser() opens SpotifyBrowserActivity (its own

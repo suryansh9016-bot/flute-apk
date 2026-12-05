@@ -103,6 +103,45 @@ public class FlutePlaybackService extends MediaSessionService {
         return sNativePlaying;
     }
 
+    /** v1.8.2: the live service instance, so the web bridge can ask the
+     *  player a question synchronously (is the next track already
+     *  queued?) without an intent round-trip. Set in onCreate, cleared
+     *  in onDestroy — never used after release. */
+    private static volatile FlutePlaybackService sInstance;
+
+    /**
+     * v1.8.2: GAPLESS manual Next. If the requested videoId is already
+     * the queued next item, seek to it — ExoPlayer has it pre-buffered,
+     * so the transition is seamless with no stop/re-prepare. Returns
+     * false when it is not queued (the web then falls back to the
+     * normal resolve-and-play path). MUST be called on the main thread:
+     * ExoPlayerImpl verifies the application thread in (nearly) every
+     * public method (1.4.1 ExoPlayerImpl.java — verifyApplicationThread
+     * at the head of replaceMediaItems / removeMediaItems / seekToNext
+     * etc.), so the bridge posts here via runOnUiThread and gets the
+     * answer through __fluteNativeAdvanceResult. APIs used (Player.java,
+     * media3-common 1.4.1): hasNextMediaItem() :2752,
+     * getCurrentMediaItemIndex() :2978, getMediaItemCount() :3041,
+     * getMediaItemAt(int) :3049, seekToNextMediaItem() :2780.
+     */
+    public static boolean advanceToNextIfQueued(String videoId) {
+        try {
+            FlutePlaybackService s = sInstance;
+            if (s == null || s.player == null) return false;
+            if (videoId == null || videoId.isEmpty()) return false;
+            if (!s.player.hasNextMediaItem()) return false;
+            int current = s.player.getCurrentMediaItemIndex();
+            int nextIndex = current + 1;
+            if (nextIndex < 0 || nextIndex >= s.player.getMediaItemCount()) return false;
+            MediaItem next = s.player.getMediaItemAt(nextIndex);
+            if (next == null || !videoId.equals(next.mediaId)) return false;
+            s.player.seekToNextMediaItem();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     // ---- v1.7.7: notification tap-to-open + always-visible prev/next ----
     // Root cause (verified against Media3 1.4.1 source): the notification
     // is Media3's DefaultMediaNotificationProvider, and this session was
@@ -474,6 +513,7 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onCreate() {
         super.onCreate();
+        sInstance = this;
         // v1.8.1: EXACTLY three notification buttons (Prev / Play-Pause /
         // Next), always — see FluteNotificationProvider. The default
         // provider prepends its own Prev/Pause/Next and caps the expanded
@@ -531,14 +571,32 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 }
                 case ACTION_SET_NEXT: {
-                    // Rolling window: keep at most current + next. ExoPlayer
-                    // auto-advances to the next item on its own.
+                    // v1.8.2: GAPLESS FIX — the old code always wrote
+                    // index 1 ("keep at most current + next"). After an
+                    // auto-advance the playlist is [old, current] with
+                    // the CURRENT item at index 1, so replaceMediaItem(1)
+                    // replaced the item currently playing: ExoPlayer
+                    // 1.4.1 replaceMediaItems() computes
+                    // positionDiscontinuity from the periodUid
+                    // (ExoPlayerImpl.java ~line 775), so playback jumped
+                    // to the new item mid-song — the "next song cut"
+                    // the user feels at every change. Now: trim played
+                    // items behind the current index first (removing
+                    // non-current periods keeps the periodUid, so no
+                    // discontinuity — removeMediaItems, same file),
+                    // then write at current+1.
                     MediaItem item = toMediaItem(intent);
                     if (item != null && player.getMediaItemCount() > 0) {
-                        if (player.getMediaItemCount() == 1) {
-                            player.addMediaItem(item);
-                        } else {
-                            player.replaceMediaItem(1, item);
+                        try {
+                            int current = player.getCurrentMediaItemIndex();
+                            if (current < 0) current = 0;
+                            if (current > 0) player.removeMediaItems(0, current);
+                            if (player.getMediaItemCount() > 1) {
+                                player.replaceMediaItem(1, item);
+                            } else {
+                                player.addMediaItem(item);
+                            }
+                        } catch (Throwable ignored) {
                         }
                     }
                     break;
@@ -591,6 +649,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        sInstance = null;
         sNativePlaying = false;
         if (mediaSession != null) {
             mediaSession.release();
