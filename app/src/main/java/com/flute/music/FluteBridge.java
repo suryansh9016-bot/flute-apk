@@ -397,6 +397,35 @@ public class FluteBridge {
         });
     }
 
+    /** v1.8.5: mirror of setNativeNextTrack for the PREVIOUS track —
+     *  the [prev, current, next] window that makes Prev instant
+     *  instead of a ~1s re-extract. */
+    @JavascriptInterface
+    public void setNativePrevTrack(final String videoId, final String title, final String artist,
+                                   final String artworkUrl, final long durationMs) {
+        NewPipeAudio.extractAudio(videoId, result -> {
+            MainActivity a = activityRef.get();
+            if (a != null && result.url != null && !result.url.isEmpty()) {
+                a.setNativePrev(result.url, title, artist, artworkUrl,
+                        durationMs, videoId);
+            }
+        });
+    }
+
+    /** v1.8.5: drop the queued next / previous item (the track there
+     *  was removed or reordered away on the web side). */
+    @JavascriptInterface
+    public void clearNativeNextTrack() {
+        MainActivity a = activityRef.get();
+        if (a != null) a.clearNativeNext();
+    }
+
+    @JavascriptInterface
+    public void clearNativePrevTrack() {
+        MainActivity a = activityRef.get();
+        if (a != null) a.clearNativePrev();
+    }
+
     /**
      * v1.8.2: gapless manual Next. Asks the service (on the main thread
      * — ExoPlayer verifies the application thread) whether the requested
@@ -424,6 +453,45 @@ public class FluteBridge {
             boolean ok = false;
             try {
                 ok = FlutePlaybackService.advanceToNextIfQueued(videoId);
+            } catch (Throwable ignored) {
+                ok = false;
+            }
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("ok", ok);
+                callJs("window.__fluteNativeAdvanceResult && window.__fluteNativeAdvanceResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /**
+     * v1.8.5: instant manual Prev — mirror of advanceNativeNext.
+     * Asks the service (main thread) whether the requested videoId
+     * is already the queued PREVIOUS item; if so it seeks to it and
+     * the transition is seamless because ExoPlayer pre-buffered it.
+     * Answers through the SAME __fluteNativeAdvanceResult callback
+     * (the web side shares the pending map — the requestId prefix
+     * 'advp' keeps the two directions apart).
+     */
+    @JavascriptInterface
+    public void advanceNativePrev(final String videoId, final String requestId) {
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("ok", false);
+                callJs("window.__fluteNativeAdvanceResult && window.__fluteNativeAdvanceResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+            return;
+        }
+        a.runOnUiThread(() -> {
+            boolean ok = false;
+            try {
+                ok = FlutePlaybackService.advanceToPreviousIfQueued(videoId);
             } catch (Throwable ignored) {
                 ok = false;
             }

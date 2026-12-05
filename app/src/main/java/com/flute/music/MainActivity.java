@@ -520,6 +520,29 @@ public class MainActivity extends Activity {
         FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId, userAgent);
     }
 
+    /** v1.8.5: hand the previous track to the native player so Prev
+     *  is a pre-buffered seek — the other half of the [prev, current,
+     *  next] window. */
+    void setNativePrev(String url, String title, String artist, String artworkUrl,
+                       long durationMs, String videoId) {
+        setNativePrev(url, title, artist, artworkUrl, durationMs, videoId, null);
+    }
+
+    void setNativePrev(String url, String title, String artist, String artworkUrl,
+                       long durationMs, String videoId, String userAgent) {
+        FlutePlaybackService.startSetPrev(this, url, title, artist, artworkUrl, videoId, userAgent);
+    }
+
+    /** v1.8.5: drop the queued next / previous item (the track there
+     *  was removed or reordered away on the web side). */
+    void clearNativeNext() {
+        FlutePlaybackService.startClearNext(this);
+    }
+
+    void clearNativePrev() {
+        FlutePlaybackService.startClearPrev(this);
+    }
+
     void pauseNative() {
         FlutePlaybackService.startPause(this);
     }

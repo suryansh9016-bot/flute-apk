@@ -49,12 +49,22 @@ public class FlutePlaybackService extends MediaSessionService {
 
     public static final String ACTION_PLAY = "com.flute.music.PLAY";
     public static final String ACTION_SET_NEXT = "com.flute.music.SET_NEXT";
+    /** v1.8.5: pre-queue the PREVIOUS track — the native playlist
+     *  keeps a rolling [prev, current, next] window so Prev is a
+     *  pre-buffered seek (instant) instead of a full re-extract
+     *  (~1s of nothing while Next was instant). */
+    public static final String ACTION_SET_PREV = "com.flute.music.SET_PREV";
     public static final String ACTION_PAUSE = "com.flute.music.PAUSE";
     public static final String ACTION_RESUME = "com.flute.music.RESUME";
     public static final String ACTION_SEEK = "com.flute.music.SEEK";
     public static final String ACTION_STOP = "com.flute.music.STOP";
 
     public static final String EXTRA_URL = "url";
+    /** v1.8.5: with a SET_NEXT / SET_PREV intent — drop that slot's
+     *  item instead of writing one (the track there was removed or
+     *  reordered away on the web side). Without the clear, the
+     *  current song ending would auto-advance into the removed track. */
+    public static final String EXTRA_CLEAR_SLOT = "clearSlot";
     /** v2.7: the exact User-Agent that fetched this stream — ExoPlayer
      *  must send the SAME UA or YouTube's CDN rejects it with HTTP 403
      *  (ExoPlayer code 2004). */
@@ -136,6 +146,38 @@ public class FlutePlaybackService extends MediaSessionService {
             MediaItem next = s.player.getMediaItemAt(nextIndex);
             if (next == null || !videoId.equals(next.mediaId)) return false;
             s.player.seekToNextMediaItem();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * v1.8.5: INSTANT manual Prev — mirror of advanceToNextIfQueued.
+     * If the requested videoId is already the queued PREVIOUS item
+     * (the [prev, current, next] window), seek to it — ExoPlayer has
+     * it pre-buffered, so the transition is seamless with no
+     * stop/re-prepare and no NewPipe extraction. Returns false when
+     * it is not queued (the web then falls back to the normal
+     * resolve-and-play path). MUST be called on the main thread, same
+     * as advanceToNextIfQueued. APIs verified against the real
+     * media3-common 1.4.1 sources jar (Player.java):
+     * hasPreviousMediaItem() :2663, getCurrentMediaItemIndex() :2978,
+     * getMediaItemCount() :3041, getMediaItemAt(int) :3049,
+     * seekToPreviousMediaItem() :2691.
+     */
+    public static boolean advanceToPreviousIfQueued(String videoId) {
+        try {
+            FlutePlaybackService s = sInstance;
+            if (s == null || s.player == null) return false;
+            if (videoId == null || videoId.isEmpty()) return false;
+            if (!s.player.hasPreviousMediaItem()) return false;
+            int current = s.player.getCurrentMediaItemIndex();
+            int prevIndex = current - 1;
+            if (prevIndex < 0 || prevIndex >= s.player.getMediaItemCount()) return false;
+            MediaItem prev = s.player.getMediaItemAt(prevIndex);
+            if (prev == null || !videoId.equals(prev.mediaId)) return false;
+            s.player.seekToPreviousMediaItem();
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -581,6 +623,40 @@ public class FlutePlaybackService extends MediaSessionService {
         safeStartService(ctx, i);
     }
 
+    /** v1.8.5: mirror of startSetNext for the previous track — the
+     *  [prev, current, next] window that makes Prev instant. */
+    public static void startSetPrev(Context ctx, String url, String title, String artist,
+                                    String artworkUrl, String videoId) {
+        startSetPrev(ctx, url, title, artist, artworkUrl, videoId, null);
+    }
+
+    public static void startSetPrev(Context ctx, String url, String title, String artist,
+                                    String artworkUrl, String videoId, String userAgent) {
+        if (!sNativePlaying) return; // native never started: nothing to queue
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_PREV);
+        putTrack(i, url, title, artist, artworkUrl, videoId);
+        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
+        safeStartService(ctx, i);
+    }
+
+    /** v1.8.5: drop the queued next item (the track there was removed
+     *  or reordered away on the web side). Same guard as the set
+     *  calls — never start the service just to clear a slot. */
+    public static void startClearNext(Context ctx) {
+        if (!sNativePlaying) return;
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
+        i.putExtra(EXTRA_CLEAR_SLOT, true);
+        safeStartService(ctx, i);
+    }
+
+    /** v1.8.5: drop the queued previous item. */
+    public static void startClearPrev(Context ctx) {
+        if (!sNativePlaying) return;
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_PREV);
+        i.putExtra(EXTRA_CLEAR_SLOT, true);
+        safeStartService(ctx, i);
+    }
+
     public static void startPause(Context ctx) {
         if (!sNativePlaying) return;
         safeStartService(ctx,
@@ -692,12 +768,33 @@ public class FlutePlaybackService extends MediaSessionService {
                     // non-current periods keeps the periodUid, so no
                     // discontinuity — removeMediaItems, same file),
                     // then write at current+1.
+                    // v1.8.5: WINDOW — keep ONE item behind the current
+                    // index (the previous track), so the playlist is
+                    // [prev, current, next] and Prev is a pre-buffered
+                    // seek. The old trim removed everything before
+                    // current, which is exactly why the previous song
+                    // was never queued and Prev had to re-extract.
+                    if (intent.getBooleanExtra(EXTRA_CLEAR_SLOT, false)) {
+                        try {
+                            int current = player.getCurrentMediaItemIndex();
+                            if (current >= 0 && current + 1 < player.getMediaItemCount()) {
+                                // Drop the whole tail, not just one item:
+                                // a stale next-next would otherwise slide
+                                // into the next slot after the remove.
+                                player.removeMediaItems(current + 1, player.getMediaItemCount());
+                                DiagnosticsLog.log("ENGINE", "SET_NEXT cleared tail after current=" + current);
+                            }
+                        } catch (Throwable t) {
+                            DiagnosticsLog.log("ENGINE", "SET_NEXT clear failed: " + t);
+                        }
+                        break;
+                    }
                     MediaItem item = toMediaItem(intent);
                     if (item != null && player.getMediaItemCount() > 0) {
                         try {
                             int current = player.getCurrentMediaItemIndex();
                             if (current < 0) current = 0;
-                            if (current > 0) player.removeMediaItems(0, current);
+                            if (current > 1) player.removeMediaItems(0, current - 1);
                             // v1.8.3: RACE HARDENING — re-read the current
                             // index AFTER the trim. A transition landing
                             // between the first read and the replace (e.g.
@@ -710,6 +807,15 @@ public class FlutePlaybackService extends MediaSessionService {
                             if (afterTrim < 0) afterTrim = 0;
                             int target = afterTrim + 1;
                             if (target < player.getMediaItemCount()) {
+                                // v1.8.5: skip when the slot already holds
+                                // this track — a repeat call must not
+                                // re-extract or touch a buffered item.
+                                MediaItem existing = player.getMediaItemAt(target);
+                                if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
+                                        && intent.getStringExtra(EXTRA_VIDEO_ID).equals(existing.mediaId)) {
+                                    DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
+                                    break;
+                                }
                                 player.replaceMediaItem(target, item);
                             } else {
                                 player.addMediaItem(item);
@@ -720,6 +826,58 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                     } else {
                         DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — " + (item == null ? "no item" : "empty playlist"));
+                    }
+                    break;
+                }
+                case ACTION_SET_PREV: {
+                    // v1.8.5: the other half of the [prev, current,
+                    // next] window. The previous track is written at
+                    // current-1 (inserted at 0 when there is no slot
+                    // yet — the current index shifts right by one, but
+                    // the current periodUid is unchanged, so playback
+                    // does not jump). Replacing / inserting a
+                    // NON-current period never fires a media-item
+                    // transition, so the web is not told twice. The
+                    // tail is trimmed to current+2 so stale next-next
+                    // entries from back-seeks can't accumulate.
+                    if (intent.getBooleanExtra(EXTRA_CLEAR_SLOT, false)) {
+                        try {
+                            int current = player.getCurrentMediaItemIndex();
+                            if (current > 0) {
+                                player.removeMediaItems(current - 1, current);
+                                DiagnosticsLog.log("ENGINE", "SET_PREV cleared slot before current=" + current);
+                            }
+                        } catch (Throwable t) {
+                            DiagnosticsLog.log("ENGINE", "SET_PREV clear failed: " + t);
+                        }
+                        break;
+                    }
+                    MediaItem item = toMediaItem(intent);
+                    if (item != null && player.getMediaItemCount() > 0) {
+                        try {
+                            int current = player.getCurrentMediaItemIndex();
+                            if (current < 0) current = 0;
+                            String videoId = intent.getStringExtra(EXTRA_VIDEO_ID);
+                            if (current == 0) {
+                                player.addMediaItem(0, item);
+                            } else {
+                                MediaItem existing = player.getMediaItemAt(current - 1);
+                                if (existing != null && videoId != null && videoId.equals(existing.mediaId)) {
+                                    DiagnosticsLog.log("ENGINE", "SET_PREV skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
+                                    break;
+                                }
+                                player.replaceMediaItem(current - 1, item);
+                            }
+                            int after = player.getCurrentMediaItemIndex();
+                            if (after < 0) after = 0;
+                            int count = player.getMediaItemCount();
+                            if (count > after + 2) player.removeMediaItems(after + 2, count);
+                            DiagnosticsLog.log("ENGINE", "SET_PREV \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + after + " count=" + player.getMediaItemCount());
+                        } catch (Throwable t) {
+                            DiagnosticsLog.log("ENGINE", "SET_PREV failed: " + t);
+                        }
+                    } else {
+                        DiagnosticsLog.log("ENGINE", "SET_PREV skipped — " + (item == null ? "no item" : "empty playlist"));
                     }
                     break;
                 }
