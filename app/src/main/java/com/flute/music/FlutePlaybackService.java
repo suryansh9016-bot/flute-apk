@@ -188,8 +188,12 @@ public class FlutePlaybackService extends MediaSessionService {
     };
 
     /** Custom layout: prev (compact 0), play/pause (compact 1), next (compact 2).
-     *  Explicit indices are required — see the note above. */
-    private List<CommandButton> buildCustomLayout(boolean isPlaying) {
+     *  Package-private: FluteNotificationProvider builds the notification
+     *  from these buttons (v1.8.1 — the session's own layout, never the
+     *  controller-filtered copy). The extras indices are kept for the
+     *  legacy PlaybackStateCompat path; the provider sets compact 0/1/2
+     *  itself. */
+    List<CommandButton> buildCustomLayout(boolean isPlaying) {
         List<CommandButton> layout = new ArrayList<>(3);
         Bundle prevExtras = new Bundle();
         prevExtras.putInt(DefaultMediaNotificationProvider.COMMAND_KEY_COMPACT_VIEW_INDEX, 0);
@@ -277,6 +281,28 @@ public class FlutePlaybackService extends MediaSessionService {
         } catch (Throwable ignored) {
         }
         forwardToWeb("prev");
+    }
+
+    /**
+     * v1.8.1: FluteNotificationProvider routes notification taps here
+     * directly (its handleCustomCommand returns true), bypassing
+     * MediaNotificationManager.sendCustomCommandIfCommandIsAvailable —
+     * the availability check that can silently drop a tap whose command
+     * is not in the notification controller's available set. Returns
+     * true if the action was one of ours.
+     */
+    boolean handleNotificationAction(String action) {
+        if (CUSTOM_ACTION_NEXT.equals(action)) {
+            onNotificationNext();
+            return true;
+        } else if (CUSTOM_ACTION_PREV.equals(action)) {
+            onNotificationPrev();
+            return true;
+        } else if (CUSTOM_ACTION_TOGGLE.equals(action)) {
+            onNotificationToggle();
+            return true;
+        }
+        return false;
     }
 
     private void forwardToWeb(String action) {
@@ -448,6 +474,17 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onCreate() {
         super.onCreate();
+        // v1.8.1: EXACTLY three notification buttons (Prev / Play-Pause /
+        // Next), always — see FluteNotificationProvider. The default
+        // provider prepends its own Prev/Pause/Next and caps the expanded
+        // view at 5 actions, which cut the custom Next off and duplicated
+        // Prev/Pause. Must be set before onCreate() returns (the manager
+        // is created lazily, so any point inside onCreate works).
+        try {
+            setMediaNotificationProvider(new FluteNotificationProvider(this));
+        } catch (Throwable t) {
+            DiagnosticsLog.log("SESSION", "custom notification provider failed: " + t);
+        }
         // Crash audit (2026-12-04): ExoPlayer/MediaSession creation
         // throwing here used to kill the whole app process (this is the
         // service the old code started on every song tap). A failed
