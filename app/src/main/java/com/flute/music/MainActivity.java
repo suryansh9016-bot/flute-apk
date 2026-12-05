@@ -141,6 +141,10 @@ public class MainActivity extends Activity {
         return currentInstance.get();
     }
 
+    /** v1.7.1: version-gated WebView cache bust (see clearCacheOnUpdate). */
+    private static final String UPDATE_PREFS = "flute_update";
+    private static final String KEY_LAST_VERSION_CODE = "last_version_code";
+
     /** Crash reports: where the uncaught-exception handler saves the
      *  last trace, and the key the web Diagnostics section reads back
      *  through FluteBridge.getLastCrash(). */
@@ -206,6 +210,35 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * v1.7.1: the WebView HTTP cache survives app updates (same app data
+     * dir), so an updated APK can keep showing the previous web build.
+     * That is exactly the 1.7 report — no Sources toggle, no Browse My
+     * Spotify, songs stopping after ~1 second — which is the stale v1.5
+     * bundle (1px YT container, no toggle, no importer). On a version
+     * change, clear the HTTP cache once so the fresh site loads.
+     * clearCache(true) touches ONLY the HTTP cache — localStorage and
+     * IndexedDB (likes, playlists, downloads) are left alone.
+     * Note: this does not clear the service worker's Cache Storage —
+     * the worker is network-first for navigations, so once the HTTP
+     * cache is gone the next load fetches fresh and re-caches that.
+     */
+    private void clearCacheOnUpdate() {
+        try {
+            int lastVersion = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE)
+                    .getInt(KEY_LAST_VERSION_CODE, -1);
+            if (lastVersion != -1 && lastVersion != BuildConfig.VERSION_CODE) {
+                if (webView != null) webView.clearCache(true);
+            }
+            if (lastVersion != BuildConfig.VERSION_CODE) {
+                getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE)
+                        .edit().putInt(KEY_LAST_VERSION_CODE, BuildConfig.VERSION_CODE).apply();
+            }
+        } catch (Exception ignored) {
+            // A failed cache check must never block launch.
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -222,6 +255,10 @@ public class MainActivity extends Activity {
         ensureNotificationPermission();
 
         webView = findViewById(R.id.webview);
+
+        // v1.7.1: clear the WebView HTTP cache once when the app was
+        // updated, before the site loads (see clearCacheOnUpdate).
+        clearCacheOnUpdate();
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
