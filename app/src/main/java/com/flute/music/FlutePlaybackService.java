@@ -145,8 +145,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // layout is filtered against those same commands — so
             // publish all three commands (plus the default session
             // commands) to every controller.
-            SessionCommands commands = new SessionCommands.Builder()
-                    .addAllSessionCommands()
+            SessionCommands commands = SessionCommands.DEFAULT.buildUpon()
                     .add(CMD_PREV)
                     .add(CMD_TOGGLE)
                     .add(CMD_NEXT)
