@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.view.View;
 import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -45,6 +46,15 @@ import java.util.regex.Pattern;
 public class SpotifyBrowserActivity extends Activity {
 
     private static final String SPOTIFY_HOME = "https://open.spotify.com/";
+    /** v1.7.2: Spotify blocks the default WebView ("Playback disabled").
+     *  A stock WebView sends a User-Agent containing "; wv" (WebView),
+     *  which Spotify treats as an incompatible/embedded browser, and
+     *  it requires the protected-media permission. So this browser
+     *  pretends to be real mobile Chrome (no "; wv") and grants
+     *  RESOURCE_PROTECTED_MEDIA_ID for spotify.com (see below). */
+    private static final String CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
     private static final Pattern PLAYLIST_URL =
             Pattern.compile("open\\.spotify\\.com/playlist/([A-Za-z0-9]+)");
     private static final Pattern LIKED_URL =
@@ -108,7 +118,28 @@ public class SpotifyBrowserActivity extends Activity {
         settings.setSupportZoom(false);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        webView.setWebChromeClient(new WebChromeClient());
+        // v1.7.2: look like real mobile Chrome — the stock WebView UA
+        // contains "; wv" and Spotify answers "Playback disabled".
+        settings.setUserAgentString(CHROME_UA);
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                // v1.7.2: Spotify needs RESOURCE_PROTECTED_MEDIA_ID to
+                // play/load protected content. Grant it for Spotify
+                // origins only; deny everything else.
+                try {
+                    String origin = request.getOrigin() != null
+                            ? request.getOrigin().toString() : "";
+                    if (origin.contains("spotify.com")) {
+                        request.grant(request.getResources());
+                    } else {
+                        request.deny();
+                    }
+                } catch (Throwable ignored) {
+                    try { request.deny(); } catch (Throwable ignored2) {}
+                }
+            }
+        });
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {

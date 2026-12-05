@@ -55,6 +55,23 @@ public class FluteBridge {
     }
 
     /**
+     * v1.7.2: live playback diagnostics. Returns the native event log
+     * (audio focus, notification posts, NewPipe extraction results,
+     * ExoPlayer errors) as a JSON array of {t, tag, msg}. The web
+     * Playback Diagnostics panel polls this and merges it with the web
+     * log. Called from JS on a background thread — the ring buffer is
+     * synchronized, so this is safe there.
+     */
+    @JavascriptInterface
+    public String getNativeDiagnostics() {
+        try {
+            return DiagnosticsLog.toJson();
+        } catch (Exception ignored) {
+            return "[]";
+        }
+    }
+
+    /**
      * Crash catcher read-back (2026-12-04): the last uncaught-exception
      * trace saved by MainActivity's handler, or "" when the app has
      * never crashed (or the report was cleared). The web Diagnostics
@@ -298,6 +315,7 @@ public class FluteBridge {
                                 final String artworkUrl, final long durationMs,
                                 final String requestId) {
         currentNativeRequestId = requestId;
+        DiagnosticsLog.log("ENGINE", "native requested: \"" + title + "\" (" + videoId + ")");
         NewPipeAudio.extractAudio(videoId, result -> {
             try {
                 JSONObject out = new JSONObject();
@@ -308,6 +326,8 @@ public class FluteBridge {
                     out.put("bitrate", result.bitrate);
                     out.put("mimeType", result.mimeType == null ? "" : result.mimeType);
                     out.put("format", result.formatName == null ? "" : result.formatName);
+                    DiagnosticsLog.log("ENGINE", "NewPipe OK: " + (result.formatName == null ? "" : result.formatName)
+                            + " bitrate=" + result.bitrate + " — handing to ExoPlayer");
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
                     // Stale-request guard: only the newest tap may start
@@ -321,6 +341,7 @@ public class FluteBridge {
                 } else {
                     out.put("ok", false);
                     out.put("error", result.error == null ? "extraction failed" : result.error);
+                    DiagnosticsLog.log("ENGINE", "NewPipe FAILED: " + (result.error == null ? "extraction failed" : result.error) + " — falling back to YT.Player");
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
                 }
@@ -384,10 +405,12 @@ public class FluteBridge {
                     if (data == null) {
                         out.put("ok", false);
                         out.put("error", "Spotify did not share this playlist (it may be private).");
+                        DiagnosticsLog.log("SPOTIFY", "link import failed for " + id + " — embed page empty (private playlist?)");
                     } else {
                         out.put("ok", true);
                         out.put("name", data.optString("name", "Spotify Playlist"));
                         out.put("tracks", data.optJSONArray("tracks"));
+                        DiagnosticsLog.log("SPOTIFY", "link import OK: \"" + data.optString("name", "") + "\"");
                     }
                 }
                 callJs("window.__fluteSpotifyPlaylistResult && window.__fluteSpotifyPlaylistResult("
@@ -457,6 +480,7 @@ public class FluteBridge {
      */
     @JavascriptInterface
     public void keepAliveStart(String title, String artist) {
+        DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title + "\" (YT engine)");
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.keepAliveStart(title, artist));
@@ -465,6 +489,7 @@ public class FluteBridge {
     /** v1.4: artwork + duration so the media card shows the cover. */
     @JavascriptInterface
     public void keepAliveStart(String title, String artist, String artworkUrl, long durationMs) {
+        DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title + "\" (YT engine)");
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.keepAliveStart(title, artist, artworkUrl, durationMs));
@@ -474,6 +499,7 @@ public class FluteBridge {
      *  so the media card stays up while paused. */
     @JavascriptInterface
     public void keepAliveState(boolean playing) {
+        DiagnosticsLog.log("NOTIFY", "keepAliveState " + (playing ? "PLAYING" : "paused"));
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.keepAliveState(playing));
@@ -481,6 +507,7 @@ public class FluteBridge {
 
     @JavascriptInterface
     public void keepAliveStop() {
+        DiagnosticsLog.log("NOTIFY", "keepAliveStop");
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(a::keepAliveStop);

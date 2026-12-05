@@ -129,6 +129,7 @@ public class FlutePlaybackService extends MediaSessionService {
             String msg = error.getMessage() != null ? error.getMessage() : "playback error";
             String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
                     .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+            DiagnosticsLog.log("ERROR", "ExoPlayer error: " + msg + " (code " + error.errorCode + ")");
             MainActivity a = MainActivity.getCurrent();
             if (a != null) {
                 a.callJs("window.__fluteNativeError && window.__fluteNativeError('"
@@ -260,6 +261,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                 /* resetPosition= */ true);
                         player.prepare();
                         player.play();
+                        DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY \"" + intent.getStringExtra(EXTRA_TITLE) + "\"");
                     }
                     break;
                 }

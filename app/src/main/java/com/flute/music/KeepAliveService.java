@@ -83,10 +83,16 @@ public class KeepAliveService extends Service {
     public static final String EXTRA_DURATION_MS = "durationMs";
     public static final String EXTRA_PLAYING = "playing";
 
-    // New channel id (was "flute_playback"): a channel's importance is
-    // fixed at creation, so the old IMPORTANCE_LOW channel could never be
-    // raised for existing installs. A fresh id gets IMPORTANCE_DEFAULT.
-    private static final String CHANNEL_ID = "flute_playback_media";
+    // v1.7.2: SILENT channel. The old id "flute_playback_media" was
+    // created with IMPORTANCE_DEFAULT, so the first notification post
+    // played the system chime — the chime stole audio focus and the
+    // focus listener paused the song ~1 second in (user heard the
+    // chime on first play). A channel's sound is fixed at creation,
+    // so the old id can never be silenced for existing installs: a
+    // fresh id is mandatory. The old channel simply stops being used.
+    // IMPORTANCE_LOW + setSound(null) + no vibration/badge = the media
+    // card still shows, but nothing ever chimes.
+    private static final String CHANNEL_ID = "flute_media_silent_v2";
     private static final int NOTIFICATION_ID = 2;
 
     private static final int MAX_ART_PX = 512;
@@ -231,6 +237,7 @@ public class KeepAliveService extends Service {
                     } else {
                         startForeground(NOTIFICATION_ID, notification);
                     }
+                    DiagnosticsLog.log("NOTIFY", "foreground media notification posted (silent channel) — \"" + currentTitle + "\"");
                     fetchCoverAsync(currentArtworkUrl, artGeneration);
                 } catch (Throwable e) {
                     // Catch Throwable, not just Exception: a missing-method
@@ -470,14 +477,23 @@ public class KeepAliveService extends Service {
         try {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification());
+            DiagnosticsLog.log("NOTIFY", "media card updated (" + (isPlaying ? "PLAYING" : "paused") + ") — silent channel " + CHANNEL_ID);
         } catch (Throwable ignored) {
         }
     }
 
     // ------------------------------------------------------------------
-    // Audio focus (v1.4) — the WebView's YT iframe plays the audio, but
-    // the service owns the lifecycle: gain focus on play, give it up on
-    // pause/stop, and pause the web player when another app takes it.
+    // Audio focus (v1.4, fixed v1.7.2) — the WebView's YT iframe plays
+    // the audio, but the service owns the lifecycle: gain focus on
+    // play, give it up on pause/stop, and pause the web player when
+    // another app takes it.
+    //
+    // v1.7.2: ONLY a real AUDIOFOCUS_LOSS pauses. The old code also
+    // paused on LOSS_TRANSIENT — and a notification chime (our own
+    // IMPORTANCE_DEFAULT channel, now replaced by the silent channel)
+    // is exactly a transient loss, so the song stopped ~1s in. A
+    // transient loss or a duck request is now logged and ignored;
+    // posting/updating the notification never pauses anything.
     // ------------------------------------------------------------------
 
     private final AudioManager.OnAudioFocusChangeListener focusListener =
@@ -485,16 +501,16 @@ public class KeepAliveService extends Service {
                 @Override
                 public void onAudioFocusChange(int focusChange) {
                     try {
-                        if ((focusChange == AudioManager.AUDIOFOCUS_LOSS
-                                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
-                                && isPlaying) {
-                            // Call / notification sound / another player:
-                            // pause the web player instead of ducking.
-                            sendSessionCommand("toggle");
+                        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                            DiagnosticsLog.log("FOCUS", "LOSS — pausing web player");
+                            if (isPlaying) sendSessionCommand("toggle");
+                        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            DiagnosticsLog.log("FOCUS", "LOSS_TRANSIENT — ignored, no pause (v1.7.2)");
+                        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                            DiagnosticsLog.log("FOCUS", "CAN_DUCK — ignored, no pause (v1.7.2)");
+                        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                            DiagnosticsLog.log("FOCUS", "GAIN — not auto-resuming");
                         }
-                        // AUDIOFOCUS_GAIN: do not auto-resume — the user
-                        // paused it (or we did); resuming uninvited is
-                        // worse than staying paused.
                     } catch (Throwable ignored) {
                     }
                 }
@@ -521,6 +537,7 @@ public class KeepAliveService extends Service {
                 result = r;
             }
             hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            DiagnosticsLog.log("FOCUS", "requestAudioFocus → " + (hasAudioFocus ? "GRANTED" : "DENIED"));
         } catch (Throwable ignored) {
             hasAudioFocus = false;
         }
@@ -528,6 +545,7 @@ public class KeepAliveService extends Service {
 
     private void abandonAudioFocus() {
         if (audioManager == null || !hasAudioFocus) return;
+        DiagnosticsLog.log("FOCUS", "abandonAudioFocus");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
                 audioManager.abandonAudioFocusRequest(audioFocusRequest);
@@ -544,7 +562,26 @@ public class KeepAliveService extends Service {
 
     // ------------------------------------------------------------------
     // Notification — MediaStyle when a session exists, minimal fallback.
+    // v1.7.2: every playback notification goes through the SILENT
+    // channel (IMPORTANCE_LOW, no sound, no vibration, no badge).
+    // A channel's sound is fixed at creation, so the old
+    // IMPORTANCE_DEFAULT id is abandoned, never reused.
     // ------------------------------------------------------------------
+
+    /** Create the silent playback channel if it does not exist yet. */
+    private static void ensureSilentChannel(NotificationManager nm) {
+        if (nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("Shows while Flute is playing — silent, no sound or vibration");
+            channel.setSound(null, null);
+            channel.enableVibration(false);
+            channel.setShowBadge(false);
+            nm.createNotificationChannel(channel);
+        } catch (Throwable ignored) {
+        }
+    }
 
     private Notification buildNotification() {
         try {
@@ -563,11 +600,7 @@ public class KeepAliveService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 NotificationManager nm = getSystemService(NotificationManager.class);
-                if (nm != null) {
-                    nm.createNotificationChannel(new NotificationChannel(
-                            CHANNEL_ID, "Flute playback",
-                            NotificationManager.IMPORTANCE_DEFAULT));
-                }
+                ensureSilentChannel(nm);
             } catch (Exception ignored) {
                 // Channel creation failed; the Builder below still works
                 // on most devices, and the outer catch handles the rest.
@@ -591,10 +624,7 @@ public class KeepAliveService extends Service {
     private Notification buildMediaNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_DEFAULT);
-            channel.setDescription("Shows while Flute is playing");
-            nm.createNotificationChannel(channel);
+            ensureSilentChannel(nm);
         }
         NotificationCompat.Builder b;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
