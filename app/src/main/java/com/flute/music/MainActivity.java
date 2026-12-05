@@ -17,6 +17,7 @@ import android.view.ViewGroup;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -433,6 +434,32 @@ public class MainActivity extends Activity {
                 } else {
                     showOfflineView();
                 }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse errorResponse) {
+                // v1.7.7: native safety net for a stale deep link after
+                // the process was killed (e.g. /flute/search restored
+                // from recents after a long idle): Pages has no SPA
+                // fallback, so the user gets a raw GitHub 404 page.
+                // A main-frame HTTP error on any URL other than the app
+                // root reloads the root instead. Same guard discipline
+                // as onReceivedError: main frame only, never while the
+                // offline screen is up or the bundled copy is in use,
+                // and never redirect the root onto itself (that would
+                // loop if the site itself is down — a root 404 just
+                // stays on screen, same as before). loadSite() resets
+                // the retry counter, so a flaky root gets the normal
+                // retry/offline treatment from there.
+                if (request == null || !request.isForMainFrame()
+                        || triedFallback || offlineShown) return;
+                String url = request.getUrl() != null ? request.getUrl().toString() : "";
+                if (url.isEmpty() || SITE_URL.equals(url)) return;
+                DiagnosticsLog.log("WEB", "main-frame HTTP error "
+                        + (errorResponse != null ? errorResponse.getStatusCode() : "?")
+                        + " on " + url + " — reloading site root");
+                loadSite();
             }
         });
 

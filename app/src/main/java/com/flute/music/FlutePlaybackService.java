@@ -1,8 +1,10 @@
 package com.flute.music;
 
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.IBinder;
 
 import androidx.annotation.Nullable;
@@ -15,10 +17,20 @@ import androidx.media3.common.Player;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.session.CommandButton;
+import androidx.media3.session.DefaultMediaNotificationProvider;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
+import androidx.media3.session.SessionCommand;
+import androidx.media3.session.SessionCommands;
+import androidx.media3.session.SessionResult;
 
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * The real audio player. ExoPlayer inside a MediaSessionService is the
@@ -91,6 +103,181 @@ public class FlutePlaybackService extends MediaSessionService {
         return sNativePlaying;
     }
 
+    // ---- v1.7.7: notification tap-to-open + always-visible prev/next ----
+    // Root cause (verified against Media3 1.4.1 source): the notification
+    // is Media3's DefaultMediaNotificationProvider, and this session was
+    // built with NO session activity (so .setContentIntent(null) -> a tap
+    // on the notification body does nothing) and NO custom layout (so the
+    // Next button only exists when player.getAvailableCommands() has
+    // COMMAND_SEEK_TO_NEXT, which ExoPlayer only reports when a next item
+    // is queued — and the queue is usually just the one current item,
+    // because the web owns the queue and only pre-resolves the next track
+    // after playback starts). Fix: set the session activity (opens
+    // MainActivity) and publish a three-button custom layout (prev /
+    // play-pause / next) with explicit compact-view indices 0/1/2, wired
+    // through session commands handled here.
+    // NOTE on the compact view (1.4.1 DefaultMediaNotificationProvider.
+    // addNotificationActions): the moment ANY button claims a compact
+    // index, the built-in prev/play/next defaults are NOT applied at all
+    // — so all three buttons must be custom, or the middle slot ends up
+    // empty. That is why play/pause is custom too, with its icon
+    // refreshed on every isPlaying change (see layoutListener).
+
+    private static final String CUSTOM_ACTION_PREV = "com.flute.music.ACTION_PREV";
+    private static final String CUSTOM_ACTION_TOGGLE = "com.flute.music.ACTION_TOGGLE";
+    private static final String CUSTOM_ACTION_NEXT = "com.flute.music.ACTION_NEXT";
+
+    private static final SessionCommand CMD_PREV =
+            new SessionCommand(CUSTOM_ACTION_PREV, null);
+    private static final SessionCommand CMD_TOGGLE =
+            new SessionCommand(CUSTOM_ACTION_TOGGLE, null);
+    private static final SessionCommand CMD_NEXT =
+            new SessionCommand(CUSTOM_ACTION_NEXT, null);
+
+    private final MediaSession.Callback sessionCallback = new MediaSession.Callback() {
+        @Override
+        public MediaSession.ConnectionResult onConnect(
+                MediaSession session, MediaSession.ControllerInfo controller) {
+            // The media-notification controller only forwards a custom
+            // command if it is in this controller's available session
+            // commands (1.4.1 MediaNotificationManager.
+            // sendCustomCommandIfCommandIsAvailable), and the custom
+            // layout is filtered against those same commands — so
+            // publish all three commands (plus the default session
+            // commands) to every controller.
+            SessionCommands commands = new SessionCommands.Builder()
+                    .addAllSessionCommands()
+                    .add(CMD_PREV)
+                    .add(CMD_TOGGLE)
+                    .add(CMD_NEXT)
+                    .build();
+            return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailableSessionCommands(commands)
+                    .setCustomLayout(buildCustomLayout(player != null && player.isPlaying()))
+                    .build();
+        }
+
+        @Override
+        public ListenableFuture<SessionResult> onCustomCommand(
+                MediaSession session, MediaSession.ControllerInfo controller,
+                SessionCommand customCommand, Bundle args) {
+            String action = customCommand.customAction;
+            if (CUSTOM_ACTION_NEXT.equals(action)) {
+                onNotificationNext();
+            } else if (CUSTOM_ACTION_PREV.equals(action)) {
+                onNotificationPrev();
+            } else if (CUSTOM_ACTION_TOGGLE.equals(action)) {
+                onNotificationToggle();
+            } else {
+                return Futures.immediateFuture(
+                        new SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED));
+            }
+            return Futures.immediateFuture(
+                    new SessionResult(SessionResult.RESULT_SUCCESS));
+        }
+    };
+
+    /** Custom layout: prev (compact 0), play/pause (compact 1), next (compact 2).
+     *  Explicit indices are required — see the note above. */
+    private List<CommandButton> buildCustomLayout(boolean isPlaying) {
+        List<CommandButton> layout = new ArrayList<>(3);
+        Bundle prevExtras = new Bundle();
+        prevExtras.putInt(DefaultMediaNotificationProvider.COMMAND_KEY_COMPACT_VIEW_INDEX, 0);
+        layout.add(new CommandButton.Builder(CommandButton.ICON_PREVIOUS)
+                .setSessionCommand(CMD_PREV)
+                .setDisplayName("Previous")
+                .setExtras(prevExtras)
+                .build());
+        Bundle toggleExtras = new Bundle();
+        toggleExtras.putInt(DefaultMediaNotificationProvider.COMMAND_KEY_COMPACT_VIEW_INDEX, 1);
+        layout.add(new CommandButton.Builder(
+                isPlaying ? CommandButton.ICON_PAUSE : CommandButton.ICON_PLAY)
+                .setSessionCommand(CMD_TOGGLE)
+                .setDisplayName(isPlaying ? "Pause" : "Play")
+                .setExtras(toggleExtras)
+                .build());
+        Bundle nextExtras = new Bundle();
+        nextExtras.putInt(DefaultMediaNotificationProvider.COMMAND_KEY_COMPACT_VIEW_INDEX, 2);
+        layout.add(new CommandButton.Builder(CommandButton.ICON_NEXT)
+                .setSessionCommand(CMD_NEXT)
+                .setDisplayName("Next")
+                .setExtras(nextExtras)
+                .build());
+        return layout;
+    }
+
+    /** v1.7.7: tap the notification body -> open the app. Same flags as
+     *  KeepAliveService.contentPendingIntent (whose tap works). */
+    private PendingIntent sessionActivityPendingIntent() {
+        Intent openApp = new Intent(this, MainActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(this, 0, openApp,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    /** Keeps the custom play/pause icon in step with the player. */
+    private final Player.Listener layoutListener = new Player.Listener() {
+        @Override
+        public void onIsPlayingChanged(boolean isPlaying) {
+            updateCustomLayout(isPlaying);
+        }
+    };
+
+    private void updateCustomLayout(boolean isPlaying) {
+        if (mediaSession == null) return;
+        try {
+            mediaSession.setCustomLayout(buildCustomLayout(isPlaying));
+        } catch (Throwable ignored) {
+            // A layout refresh must never break playback.
+        }
+    }
+
+    private void onNotificationToggle() {
+        try {
+            if (player == null) return;
+            if (player.isPlaying()) player.pause();
+            else player.play();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void onNotificationNext() {
+        try {
+            if (player != null && player.hasNextMediaItem()) {
+                // Next track already queued natively: instant advance;
+                // __fluteNativeTrackChanged syncs the web UI.
+                player.seekToNextMediaItem();
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        // No native next item (the usual case — the web owns the queue):
+        // forward to the web's next(), the same path the in-app next
+        // button uses (MainActivity.onNotificationAction ->
+        // window.__fluteNativeCommand('next')).
+        forwardToWeb("next");
+    }
+
+    private void onNotificationPrev() {
+        try {
+            if (player != null && player.getCurrentPosition() > 3000) {
+                player.seekTo(0); // restart, like the web's prev
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        forwardToWeb("prev");
+    }
+
+    private void forwardToWeb(String action) {
+        try {
+            MainActivity a = MainActivity.getCurrent();
+            if (a != null) a.onNotificationAction(action);
+        } catch (Throwable ignored) {
+        }
+        DiagnosticsLog.log("NOTIF", "notification " + action + " -> web");
+    }
+
     private void buildPlayer(String userAgent) {
         if (userAgent != null && !userAgent.isEmpty()) currentUserAgent = userAgent;
         if (player != null) return;
@@ -120,7 +307,29 @@ public class FlutePlaybackService extends MediaSessionService {
                 .setWakeMode(C.WAKE_MODE_NETWORK)  // keep streaming with screen off
                 .build();
         player.addListener(playerErrorListener);
-        mediaSession = new MediaSession.Builder(this, player).build();
+        player.addListener(layoutListener);
+        // v1.7.7: session activity (tap-to-open) + custom layout
+        // (always-visible prev/play-pause/next). Wrapped so a failure
+        // here degrades to a plain session instead of breaking the
+        // player build — buildPlayer is also called from onCreate, where
+        // a throw would kill the whole process.
+        try {
+            mediaSession = new MediaSession.Builder(this, player)
+                    .setSessionActivity(sessionActivityPendingIntent())
+                    .setCallback(sessionCallback)
+                    .build();
+            mediaSession.setCustomLayout(buildCustomLayout(false));
+        } catch (Throwable ignored) {
+            try {
+                if (mediaSession != null) mediaSession.release();
+            } catch (Throwable ignored2) {
+            }
+            try {
+                mediaSession = new MediaSession.Builder(this, player).build();
+            } catch (Throwable ignored2) {
+                mediaSession = null;
+            }
+        }
     }
 
     private final Player.Listener playerErrorListener = new Player.Listener() {
