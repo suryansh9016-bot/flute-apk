@@ -170,10 +170,10 @@ public class NewPipeAudio {
      */
     private static class FluteDownloader extends Downloader {
         @Override
-        public Response execute(Request request) throws IOException, ExtractionException {
+        public Response execute(Request request) throws IOException {
             String method = "GET";
             try {
-                if (request.httpMethod() != null) method = request.httpMethod().name();
+                if (request.httpMethod() != null) method = request.httpMethod();
             } catch (Throwable ignored) {
             }
             HttpURLConnection conn = null;
@@ -211,7 +211,8 @@ public class NewPipeAudio {
                     } catch (Throwable ignored) {
                     }
                 }
-                return new Response(code, message == null ? "" : message, respHeaders, body);
+                return new Response(code, message == null ? "" : message, respHeaders, body,
+                        conn.getURL().toString());
             } finally {
                 if (conn != null) conn.disconnect();
             }
