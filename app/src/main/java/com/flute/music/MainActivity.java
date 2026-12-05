@@ -337,6 +337,20 @@ public class MainActivity extends Activity {
         }
         currentInstance = new WeakReference<>(this);
         setContentView(R.layout.activity_main);
+
+        // v1.7.6: system navigation bar must match the app's black theme
+        // (it rendered white with dark icons). The theme sets the colour
+        // too; this re-asserts it at runtime and clears the light-nav
+        // flag so the 3-button icons render light on black.
+        // setNavigationBarColor is API 21+ (minSdk 24); the light-nav
+        // flag is API 26+, hence the guard — both apply on API 30.
+        getWindow().setNavigationBarColor(0xFF000000);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            View decor = getWindow().getDecorView();
+            decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                    & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
+
         ensureNotificationPermission();
 
         webView = findViewById(R.id.webview);

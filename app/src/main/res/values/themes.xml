@@ -6,5 +6,10 @@
         <item name="android:colorPrimaryDark">#000000</item>
         <item name="android:colorAccent">#FFFFFF</item>
         <item name="android:windowNoTitle">true</item>
+        <!-- v1.7.6: system navigation bar matches the app's black theme
+             (it rendered white with dark icons). false = light nav-bar
+             icons on the black bar. Attribute is API 27+; ignored below. -->
+        <item name="android:windowNavigationBarColor">#000000</item>
+        <item name="android:windowLightNavigationBar">false</item>
     </style>
 </resources>
