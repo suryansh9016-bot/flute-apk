@@ -127,12 +127,23 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final String CUSTOM_ACTION_TOGGLE = "com.flute.music.ACTION_TOGGLE";
     private static final String CUSTOM_ACTION_NEXT = "com.flute.music.ACTION_NEXT";
 
+    // v1.7.9 — LAUNCH-CRASH FIX (2026-12-05): these MUST pass a real
+    // Bundle, never null. Media3 1.4.1 SessionCommand(String, Bundle)
+    // does `customExtras = new Bundle(checkNotNull(extras))`
+    // (SessionCommand.java:156), and checkNotNull throws NPE when
+    // MediaLibraryInfo.ASSERTIONS_ENABLED (media3-common 1.4.1,
+    // MediaLibraryInfo.java:53 — compiled ON, even in release builds).
+    // These are static initializers, so the NPE fired at FIRST CLASS
+    // LOAD as ExceptionInInitializerError — and MainActivity.onStart
+    // calls FlutePlaybackService.isNativePlaying() on EVERY launch, so
+    // 1.7.8 died the instant the icon was tapped, before anything
+    // rendered. A null extras looks harmless; it is a launch crash.
     private static final SessionCommand CMD_PREV =
-            new SessionCommand(CUSTOM_ACTION_PREV, null);
+            new SessionCommand(CUSTOM_ACTION_PREV, new Bundle());
     private static final SessionCommand CMD_TOGGLE =
-            new SessionCommand(CUSTOM_ACTION_TOGGLE, null);
+            new SessionCommand(CUSTOM_ACTION_TOGGLE, new Bundle());
     private static final SessionCommand CMD_NEXT =
-            new SessionCommand(CUSTOM_ACTION_NEXT, null);
+            new SessionCommand(CUSTOM_ACTION_NEXT, new Bundle());
 
     private final MediaSession.Callback sessionCallback = new MediaSession.Callback() {
         @Override
@@ -318,7 +329,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     .setCallback(sessionCallback)
                     .build();
             mediaSession.setCustomLayout(buildCustomLayout(false));
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            // v1.7.9: log it — a silent fallback hides the next crash.
+            // DiagnosticsLog never throws, so this cannot make it worse.
+            DiagnosticsLog.log("SESSION", "custom session build failed, plain fallback: " + t);
             try {
                 if (mediaSession != null) mediaSession.release();
             } catch (Throwable ignored2) {
@@ -441,12 +455,13 @@ public class FlutePlaybackService extends MediaSessionService {
         // already guards on player != null.
         try {
             buildPlayer(DEFAULT_UA);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
             // Throwable, not Exception (v1.7.4 hardening): an Error such
             // as NoSuchMethodError from a desugaring gap would otherwise
             // escape onCreate and kill the whole process. onStartCommand
             // already guards on player != null, so a failed build just
             // means "no native playback".
+            DiagnosticsLog.log("SESSION", "player build failed in onCreate: " + t);
             player = null;
             mediaSession = null;
         }

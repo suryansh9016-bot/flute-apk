@@ -617,11 +617,11 @@ public class MainActivity extends Activity {
                 try {
                     mediaController = controllerFuture.get();
                     mediaController.addListener(controllerListener);
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     mediaController = null;
                 }
             }, command -> progressHandler.post(command));
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             controllerFuture = null;
         }
     }
@@ -853,8 +853,18 @@ public class MainActivity extends Activity {
         // never plays natively, so an unconditional bind would pointlessly
         // start ExoPlayer + MediaSession on every app launch (crash fix,
         // 2026-12-04: that start is what killed the app on song tap).
-        if (FlutePlaybackService.isNativePlaying()) {
-            connectController();
+        // v1.7.9: this whole block is wrapped in Throwable, not just
+        // Exception. isNativePlaying() LOADS FlutePlaybackService — in
+        // 1.7.8 its static initializers threw (null Bundle in
+        // SessionCommand), surfacing as ExceptionInInitializerError,
+        // an Error that a catch (Exception) can never catch. A future
+        // class-init failure must degrade to "no controller", never
+        // kill the launch.
+        try {
+            if (FlutePlaybackService.isNativePlaying()) {
+                connectController();
+            }
+        } catch (Throwable ignored) {
         }
         progressHandler.post(progressRunnable);
     }
