@@ -843,6 +843,29 @@ public class InnerTubeClient {
     // ------------------------------------------------------------------
 
     /** Audio-only format preference: opus 251, aac 140, then bitrate. */
+    /** v1.8.9: tier for InnerTube adaptive audio formats — the same
+     *  rule as NewPipeAudio.audioTrackTier on the live path. This is
+     *  the legacy path (innerTubePlay / innerTubeSetNext /
+     *  innerTubeStreamUrl — currently uncalled by the web, which plays
+     *  through playNativeTrack/NewPipe), fixed for the same bug class:
+     *  the old formatRank/bitrate sort let a higher-bitrate AI-dubbed
+     *  track win. The player response marks each format's audioTrack
+     *  {displayName, audioIsDefault}: the original is "… (original)"
+     *  and/or audioIsDefault. 0 = original, 1 = no audioTrack object
+     *  (single-language video), 2 = anything else (a dub). */
+    static int audioTrackTier(JSONObject f) {
+        try {
+            JSONObject at = f.optJSONObject("audioTrack");
+            if (at == null) return 1;
+            String name = at.optString("displayName", "");
+            if (name.toLowerCase(java.util.Locale.ROOT).contains("original")) return 0;
+            if (at.optBoolean("audioIsDefault", false)) return 0;
+            return 2;
+        } catch (Throwable ignored) {
+            return 1;
+        }
+    }
+
     static int formatRank(int itag, String mime) {
         if (itag == 251) return 0;
         if (itag == 140) return 1;
@@ -888,6 +911,9 @@ public class InnerTubeClient {
             if (audio.isEmpty()) return r;
             Collections.sort(audio, new Comparator<JSONObject>() {
                 @Override public int compare(JSONObject a, JSONObject b) {
+                    int ta = audioTrackTier(a);
+                    int tb = audioTrackTier(b);
+                    if (ta != tb) return Integer.compare(ta, tb);
                     int ra = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
                     int rb = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
                     if (ra != rb) return Integer.compare(ra, rb);

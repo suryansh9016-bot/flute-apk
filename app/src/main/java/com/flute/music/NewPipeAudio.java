@@ -11,6 +11,7 @@ import org.schabi.newpipe.extractor.downloader.Request;
 import org.schabi.newpipe.extractor.downloader.Response;
 import org.schabi.newpipe.extractor.exceptions.ExtractionException;
 import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.AudioTrackType;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
 
 import java.io.BufferedReader;
@@ -67,6 +68,11 @@ public class NewPipeAudio {
         public long bitrate = 0;
         public String mimeType = "";
         public String formatName = "";
+        /** v1.8.9: the chosen stream's audio-track name ("English
+         *  (original)") and type (ORIGINAL/DUBBED/...) — surfaced to
+         *  the web so Diagnostics shows which track was picked. */
+        public String audioTrackName = "";
+        public String audioTrackType = "";
         public String error = "";
     }
 
@@ -92,8 +98,42 @@ public class NewPipeAudio {
     }
 
     /**
+     * v1.8.9: prefer the ORIGINAL audio track. YouTube serves
+     * AI-translated ("dubbed-auto") dubs as separate audio streams, and
+     * the old sort (formatRank, then bitrate) picked whichever dub had
+     * the higher bitrate — the user pasted a link and heard the AI voice
+     * instead of the original. NewPipeExtractor 0.27.1 exposes the track
+     * type on AudioStream (AudioStream.java:489 getAudioTrackType()),
+     * parsed from the adaptive format's xtags "acont" tag
+     * (YoutubeParsingHelper.extractAudioTrackType, :1380-1413:
+     * "original" -> ORIGINAL, "dubbed"/"dubbed-auto" -> DUBBED,
+     * "descriptive" -> DESCRIPTIVE, "secondary" -> SECONDARY; null when
+     * the tag is absent, which is the normal single-language case).
+     * Tier: ORIGINAL (0), unknown/null (1), SECONDARY (2), DESCRIPTIVE
+     * (3), DUBBED (4). Within a tier the old ranking is unchanged
+     * (opus 251 first, then bitrate) — a dub is only ever chosen when
+     * nothing better exists.
+     */
+    private static int audioTrackTier(AudioStream s) {
+        try {
+            AudioTrackType t = s.getAudioTrackType();
+            if (t == null) return 1;
+            switch (t) {
+                case ORIGINAL: return 0;
+                case SECONDARY: return 2;
+                case DESCRIPTIVE: return 3;
+                case DUBBED: return 4;
+                default: return 1;
+            }
+        } catch (Throwable ignored) {
+            return 1;
+        }
+    }
+
+    /**
      * Extract the best audio-only stream for a YouTube videoId.
-     * "Best" = highest bitrate, preferring opus (itag 251) then m4a
+     * "Best" = original audio track first (see audioTrackTier), then
+     * highest bitrate, preferring opus (itag 251) then m4a
      * (itag 140) — the same ranking InnerTubeClient.formatRank uses.
      * Runs on a background thread; the callback fires on the main thread.
      */
@@ -116,6 +156,9 @@ public class NewPipeAudio {
                         Collections.sort(sorted, new Comparator<AudioStream>() {
                             @Override
                             public int compare(AudioStream a, AudioStream b) {
+                                int ta = audioTrackTier(a);
+                                int tb = audioTrackTier(b);
+                                if (ta != tb) return Integer.compare(ta, tb);
                                 int ra = InnerTubeClient.formatRank(
                                         a.getItag(), mimeOf(a));
                                 int rb = InnerTubeClient.formatRank(
@@ -133,6 +176,18 @@ public class NewPipeAudio {
                                     ? "" : best.getFormat().getName();
                         } catch (Throwable ignored) {
                             out.formatName = "";
+                        }
+                        try {
+                            out.audioTrackName = best.getAudioTrackName() == null
+                                    ? "" : best.getAudioTrackName();
+                        } catch (Throwable ignored) {
+                            out.audioTrackName = "";
+                        }
+                        try {
+                            AudioTrackType t = best.getAudioTrackType();
+                            out.audioTrackType = t == null ? "" : t.name();
+                        } catch (Throwable ignored) {
+                            out.audioTrackType = "";
                         }
                         if (out.url.isEmpty()) out.error = "empty stream url";
                     }

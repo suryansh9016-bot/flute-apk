@@ -126,6 +126,39 @@ public class FlutePlaybackService extends MediaSessionService {
      *  in onDestroy — never used after release. */
     private static volatile FlutePlaybackService sInstance;
 
+    /** v1.8.9: repeat mode requested by the web (toggleRepeat). Stored
+     *  statically so it survives player rebuilds and is applied in
+     *  buildPlayer; the bridge applies it through setRepeatMode().
+     *  Only REPEAT_MODE_ONE is ever set natively — repeat-all is a web
+     *  queue rule (wrap to index 0), not a native playlist rule (the
+     *  native window is [prev, current, next, next2], not the queue).
+     *  Media3 1.4.1 Player.java:1344-1348: REPEAT_MODE_ONE "repeats the
+     *  currently playing MediaItem infinitely"; "Previous" and "Next"
+     *  behave as in OFF mode (:2656-2657, :2684-2685) — manual skips
+     *  still work under repeat-one. That is why the web's repeat-one
+     *  check in next() could never fire: the native auto-advance to the
+     *  pre-queued next item happens inside ExoPlayer and never asks the
+     *  web, so the song always moved on. */
+    private static volatile int sRepeatMode = Player.REPEAT_MODE_OFF;
+
+    /** v1.8.9: set the native repeat mode ('one' -> REPEAT_MODE_ONE,
+     *  anything else -> OFF). Safe before the player exists — the mode
+     *  is stored and applied in buildPlayer. Must be called on the main
+     *  thread (ExoPlayer verifies the application thread); the bridge
+     *  posts here via runOnUiThread. */
+    public static void setRepeatMode(String mode) {
+        try {
+            int m = "one".equals(mode) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
+            sRepeatMode = m;
+            FlutePlaybackService s = sInstance;
+            if (s != null && s.player != null) {
+                s.player.setRepeatMode(m);
+                DiagnosticsLog.log("STATE", "native repeat mode: " + ("one".equals(mode) ? "ONE" : "OFF"));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * v1.8.2: GAPLESS manual Next. If the requested videoId is already
      * the queued next item, seek to it — ExoPlayer has it pre-buffered,
@@ -627,6 +660,10 @@ public class FlutePlaybackService extends MediaSessionService {
         player.addListener(playerErrorListener);
         player.addListener(layoutListener);
         player.addListener(playbackStateListener); // v1.8.3: ENDED backstop + transition/buffering logs
+        // v1.8.9: apply the repeat mode the web asked for (or OFF when
+        // the service was recreated after a swipe-away stop — the web
+        // re-applies it on the next native play via tryPlayNative).
+        try { player.setRepeatMode(sRepeatMode); } catch (Throwable ignored) {}
         // v1.7.7: session activity (tap-to-open) + custom layout
         // (always-visible prev/play-pause/next). Wrapped so a failure
         // here degrades to a plain session instead of breaking the

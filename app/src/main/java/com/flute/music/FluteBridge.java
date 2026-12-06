@@ -413,8 +413,16 @@ public class FluteBridge {
                     out.put("bitrate", result.bitrate);
                     out.put("mimeType", result.mimeType == null ? "" : result.mimeType);
                     out.put("format", result.formatName == null ? "" : result.formatName);
+                    // v1.8.9: which audio track was picked (original vs
+                    // dubbed) — the web logs it so the user can see
+                    // from Diagnostics that the original voice won.
+                    out.put("audioTrack", result.audioTrackName == null ? "" : result.audioTrackName);
+                    out.put("audioTrackType", result.audioTrackType == null ? "" : result.audioTrackType);
                     DiagnosticsLog.log("ENGINE", "NewPipe OK: " + (result.formatName == null ? "" : result.formatName)
-                            + " bitrate=" + result.bitrate + " — handing to ExoPlayer");
+                            + " bitrate=" + result.bitrate
+                            + " track=" + (result.audioTrackName == null ? "" : result.audioTrackName)
+                            + " (" + (result.audioTrackType == null ? "" : result.audioTrackType) + ")"
+                            + " — handing to ExoPlayer");
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
                     MainActivity a = activityRef.get();
@@ -719,6 +727,18 @@ public class FluteBridge {
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.setNativeVolume(volume));
+    }
+
+    /** v1.8.9: repeat mode for native playback ('one' / 'off' / 'all'
+     *  — only 'one' changes the native player; 'all' is a web queue
+     *  rule, the service never sees it as a repeat mode). Mirrors
+     *  setVolumeNative: the bridge runs off the main thread, the
+     *  service applies it there. No-op when the activity is gone. */
+    @JavascriptInterface
+    public void setRepeatMode(final String mode) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> FlutePlaybackService.setRepeatMode(mode));
     }
 
     /** Play a resolved stream URL natively (ExoPlayer + foreground service). */
