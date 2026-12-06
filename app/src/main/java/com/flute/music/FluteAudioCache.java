@@ -1,0 +1,344 @@
+package com.flute.music;
+
+import android.content.Context;
+import android.net.Uri;
+
+import androidx.media3.common.C;
+import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.cache.Cache;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.ContentMetadata;
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
+import androidx.media3.datasource.cache.SimpleCache;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * v1.8.12: offline audio cache — one shared ExoPlayer disk cache for the
+ * whole app, plus a registry of which songs were deliberately saved.
+ *
+ * Two writers feed the SAME cache, under the SAME key (the videoId):
+ *  1. Normal playback — FlutePlaybackService wraps its HTTP factory in
+ *     the CacheDataSource.Factory built here, so every streamed song is
+ *     written to disk as it plays (see newCacheDataSourceFactory).
+ *  2. Background download — FluteBridge.cacheTrack resolves the stream
+ *     URL once (NewPipe) and fills the cache with a CacheWriter, so a
+ *     song the user played 5 times is on disk before they go offline.
+ *
+ * The cache key is ALWAYS the videoId, never the googlevideo URL:
+ * those URLs are signed and expire after hours, so a key built from
+ * one could never be found again. The key choice is what makes
+ * offline play work — see the setCustomCacheKey citation in
+ * FlutePlaybackService.toMediaItem and buildDownloadDataSpec below.
+ *
+ * All access is synchronized on LOCK (the bridge calls from JS threads,
+ * the service from the main thread, the downloader from a worker
+ * thread) and never throws: a cache failure degrades to "not cached",
+ * never to a crash.
+ *
+ * Media3 1.4.1 APIs verified against the real sources jars
+ * (dl.google.com, media3-datasource / media3-database 1.4.1):
+ *  - SimpleCache(File, CacheEvictor, DatabaseProvider):
+ *    SimpleCache.java:160 (3-arg ctor; the 2-arg ctor :141 is
+ *    @Deprecated and uses the legacy index — the database index is
+ *    the documented preferred path).
+ *  - StandaloneDatabaseProvider(Context):
+ *    StandaloneDatabaseProvider.java:50 (implements DatabaseProvider,
+ *    DatabaseProvider.java:27).
+ *  - LeastRecentlyUsedCacheEvictor(long maxBytes):
+ *    LeastRecentlyUsedCacheEvictor.java:31.
+ *  - CacheDataSource.Factory.setCache :93,
+ *    .setUpstreamDataSourceFactory :171, .setFlags :236,
+ *    FLAG_IGNORE_CACHE_ON_ERROR = 1 << 1 :373,
+ *    .createDataSourceForDownloading :274 (FLAG_BLOCK_ON_CACHE +
+ *    C.PRIORITY_DOWNLOAD — the instance CacheWriter wants).
+ *  - Cache.getCachedBytes(key, position, length): Cache.java:297;
+ *    Cache.getContentMetadata(key): Cache.java:319;
+ *    ContentMetadata.getContentLength: ContentMetadata.java:76-77;
+ *    SimpleCache.removeResource(key): SimpleCache.java:444.
+ *  - DataSpec.Builder(): DataSpec.java:64, .setUri(Uri):107,
+ *    .setKey(String):195, .build().
+ */
+public final class FluteAudioCache {
+
+    /**
+     * 500 MB cap. A song is ~3-6 MB (opus ~128-160 kbps, 3-4 min), so
+     * 500 MB holds roughly 100-150 songs. The evictor is LRU: when the
+     * cap is reached the least-recently-played/downloaded spans are
+     * deleted first to make room, so the cache never grows past the cap
+     * and never fills the phone. Evicted songs disappear from
+     * Downloads automatically — getCachedTracks() purges any registry
+     * entry whose spans are gone, so the list always reflects reality.
+     */
+    public static final long MAX_CACHE_BYTES = 500L * 1024 * 1024;
+
+    /** Directory under getFilesDir() — NOT getCacheDir(): the system
+     *  may clear getCacheDir() when storage runs low, which would
+     *  silently delete the user's downloads. Files in getFilesDir()
+     *  survive until the app is uninstalled or the user clears data. */
+    private static final String CACHE_DIR_NAME = "audio-cache";
+
+    /** SharedPreferences registry: videoId -> JSON {url, title,
+     *  artist, artworkUrl, durationMs, cachedAtMs, bytes}. The cache
+     *  itself knows only keys and spans; the registry is what turns a
+     *  key back into a playable track (title/artist for the list, and
+     *  the stored stream URL so offline play can build its MediaItem
+     *  without a network extraction — see FluteBridge.playCachedTrack).
+     *  The stored URL may be EXPIRED by play time: that is fine,
+     *  because CacheDataSource serves fully-cached content from disk
+     *  without opening upstream (the URL is only the MediaItem's uri;
+     *  the custom cache key is what the cache looks up). */
+    private static final String PREFS_NAME = "flute_downloads";
+
+    private static final Object LOCK = new Object();
+    private static SimpleCache sCache;
+
+    private FluteAudioCache() {
+    }
+
+    /** One registry entry — a downloaded song. */
+    public static final class DownloadEntry {
+        public final String videoId;
+        public final String url;
+        public final String title;
+        public final String artist;
+        public final String artworkUrl;
+        public final long durationMs;
+        public final long cachedAtMs;
+        public final long bytes;
+
+        public DownloadEntry(String videoId, String url, String title, String artist,
+                             String artworkUrl, long durationMs, long cachedAtMs, long bytes) {
+            this.videoId = videoId == null ? "" : videoId;
+            this.url = url == null ? "" : url;
+            this.title = title == null ? "" : title;
+            this.artist = artist == null ? "" : artist;
+            this.artworkUrl = artworkUrl == null ? "" : artworkUrl;
+            this.durationMs = durationMs;
+            this.cachedAtMs = cachedAtMs;
+            this.bytes = bytes;
+        }
+
+        public JSONObject toJson() {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("videoId", videoId);
+                o.put("title", title);
+                o.put("artist", artist);
+                o.put("artworkUrl", artworkUrl);
+                o.put("durationMs", durationMs);
+                o.put("cachedAtMs", cachedAtMs);
+                o.put("bytes", bytes);
+                return o;
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
+
+        static DownloadEntry fromJson(String videoId, String json) {
+            try {
+                JSONObject o = new JSONObject(json);
+                return new DownloadEntry(
+                        videoId,
+                        o.optString("url", ""),
+                        o.optString("title", ""),
+                        o.optString("artist", ""),
+                        o.optString("artworkUrl", ""),
+                        o.optLong("durationMs", 0),
+                        o.optLong("cachedAtMs", 0),
+                        o.optLong("bytes", 0));
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
+    /** The singleton SimpleCache for the whole app. Created lazily on
+     *  first use (playback, download or query) so a cache failure at
+     *  launch can never block the app — getCache is only ever called
+     *  from code paths that already tolerate failure. */
+    public static SimpleCache getCache(Context ctx) {
+        synchronized (LOCK) {
+            if (sCache == null) {
+                Context appCtx = ctx.getApplicationContext();
+                File dir = new File(appCtx.getFilesDir(), CACHE_DIR_NAME);
+                sCache = new SimpleCache(
+                        dir,
+                        new LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
+                        new StandaloneDatabaseProvider(appCtx));
+            }
+            return sCache;
+        }
+    }
+
+    /**
+     * The CacheDataSource.Factory the player (and the downloader) use.
+     * Wraps the given upstream factory — the player's per-request-UA
+     * httpFactory, or the downloader's DEFAULT_UA factory — so reads
+     * hit disk first and only go to the network for missing spans, and
+     * writes go to the shared SimpleCache. FLAG_IGNORE_CACHE_ON_ERROR
+     * means a corrupt cache entry degrades to a plain network stream
+     * instead of failing playback.
+     */
+    public static CacheDataSource.Factory newCacheDataSourceFactory(
+            Context ctx, DataSource.Factory upstreamFactory) {
+        return new CacheDataSource.Factory()
+                .setCache(getCache(ctx))
+                .setUpstreamDataSourceFactory(upstreamFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+    }
+
+    /** A CacheDataSource ready for CacheWriter: same cache and UA as
+     *  playback, FLAG_BLOCK_ON_CACHE + download priority (see the
+     *  createDataSourceForDownloading citation above). The UA must be
+     *  FlutePlaybackService.DEFAULT_UA — the stream URL was extracted
+     *  with NewPipe's Chrome UA, which is that same string
+     *  (StreamUrlCache), and YouTube's CDN 403s a mismatched UA. */
+    public static CacheDataSource buildCacheDataSourceForDownload(Context ctx, String userAgent) {
+        DataSource.Factory upstream = () -> new DefaultHttpDataSource.Factory()
+                .setUserAgent(userAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .createDataSource();
+        return newCacheDataSourceFactory(ctx, upstream).createDataSourceForDownloading();
+    }
+
+    /**
+     * The DataSpec CacheWriter downloads. Key = videoId (see the class
+     * header — the URL expires, the videoId does not). Length is unset
+     * so the writer reads to the end of the stream; CacheWriter skips
+     * spans that are already cached, so re-downloading a half-streamed
+     * song only fetches the missing tail. CacheWriter derives its own
+     * cache key from this spec via the factory's CacheKeyFactory
+     * (CacheWriter.java:71-84: buildCacheKey(dataSpec)) — with the
+     * default factory that is dataSpec.key when set, else the URI
+     * (CacheKeyFactory.java DEFAULT) — so the key set here is exactly
+     * the key playback looks up later.
+     */
+    public static DataSpec buildDownloadDataSpec(String url, String videoId) {
+        return new DataSpec.Builder()
+                .setUri(Uri.parse(url))
+                .setKey(videoId)
+                .build();
+    }
+
+    /** Bytes actually on disk for this key (0 when nothing cached). */
+    public static long getCachedBytes(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return 0;
+        try {
+            Cache cache = getCache(ctx);
+            return cache.getCachedBytes(videoId, 0, C.LENGTH_UNSET);
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Is the whole track on disk? With a known size (the registry's
+     * recorded bytes, or the CacheWriter's final count) the cached
+     * bytes in [0, expected) must cover it. Without one, the content
+     * length the cache recorded when the stream was first opened is
+     * the size — a fully-streamed song has that metadata, a never-
+     * touched key has LENGTH_UNSET and is not cached. Partial spans
+     * (a song streamed halfway, or LRU-evicted mid-track) return
+     * false: the web must stream, not claim an offline copy exists.
+     */
+    public static boolean isFullyCached(Context ctx, String videoId, long expectedBytes) {
+        if (videoId == null || videoId.isEmpty()) return false;
+        try {
+            Cache cache = getCache(ctx);
+            if (expectedBytes > 0) {
+                return cache.getCachedBytes(videoId, 0, expectedBytes) >= expectedBytes;
+            }
+            long len = ContentMetadata.getContentLength(cache.getContentMetadata(videoId));
+            return len != C.LENGTH_UNSET && len > 0
+                    && cache.getCachedBytes(videoId, 0, len) >= len;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** Record a finished download in the registry. */
+    public static void recordDownload(Context ctx, String videoId, String url, String title,
+                                      String artist, String artworkUrl, long durationMs,
+                                      long bytes) {
+        if (videoId == null || videoId.isEmpty()) return;
+        try {
+            DownloadEntry e = new DownloadEntry(videoId, url, title, artist, artworkUrl,
+                    durationMs, System.currentTimeMillis(), bytes);
+            JSONObject o = e.toJson();
+            o.put("url", e.url);
+            ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(videoId, o.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** One registry entry, or null when never downloaded. */
+    public static DownloadEntry getDownload(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return null;
+        try {
+            String json = ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(videoId, null);
+            if (json == null) return null;
+            return DownloadEntry.fromJson(videoId, json);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** All registry entries, newest first. Malformed entries are
+     *  skipped (never dropped from the prefs here — the caller
+     *  decides; getCachedTracks purges entries whose spans are gone). */
+    public static List<DownloadEntry> getDownloads(Context ctx) {
+        List<DownloadEntry> out = new ArrayList<>();
+        try {
+            Map<String, ?> all = ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getAll();
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                if (!(e.getValue() instanceof String)) continue;
+                DownloadEntry d = DownloadEntry.fromJson(e.getKey(), (String) e.getValue());
+                if (d != null) out.add(d);
+            }
+        } catch (Exception ignored) {
+        }
+        Collections.sort(out, new Comparator<DownloadEntry>() {
+            @Override
+            public int compare(DownloadEntry a, DownloadEntry b) {
+                return Long.compare(b.cachedAtMs, a.cachedAtMs);
+            }
+        });
+        return out;
+    }
+
+    /** Remove a download: its spans from the cache AND its registry
+     *  entry. The cache is the source of truth for bytes, the
+     *  registry for metadata — both go, or a ghost entry would keep
+     *  claiming a deleted song exists. */
+    public static void removeDownload(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return;
+        synchronized (LOCK) {
+            try {
+                getCache(ctx).removeResource(videoId);
+            } catch (Exception ignored) {
+            }
+            try {
+                ctx.getApplicationContext()
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().remove(videoId).apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+}

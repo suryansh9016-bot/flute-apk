@@ -14,6 +14,7 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -97,6 +98,16 @@ public class FlutePlaybackService extends MediaSessionService {
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
     private static final String DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+    /** v1.8.12: the UA background downloads must use. The stream URL
+     *  was extracted with NewPipe's Chrome UA, which is this same
+     *  string (StreamUrlCache), and YouTube's CDN 403s a mismatched
+     *  UA — so the CacheWriter's upstream stamps DEFAULT_UA, exactly
+     *  as the player does for a NewPipe track (no explicit UA is ever
+     *  passed for those). */
+    public static String getDefaultUserAgent() {
+        return DEFAULT_UA;
+    }
 
     /**
      * Crash fix (2026-12-04): whether native (ExoPlayer) playback is
@@ -679,8 +690,23 @@ public class FlutePlaybackService extends MediaSessionService {
                         .setUserAgent(currentUserAgent)
                         .setAllowCrossProtocolRedirects(true)
                         .createDataSource();
+        // v1.8.12: OFFLINE CACHE. Wrap the HTTP factory in a
+        // CacheDataSource.Factory backed by FluteAudioCache's shared
+        // SimpleCache (500 MB LRU, audio-cache/ under getFilesDir()),
+        // so every streamed song is written to disk under its videoId
+        // key as it plays — no extra network, no extra code path.
+        // FluteAudioCache.newCacheDataSourceFactory sets the cache
+        // (CacheDataSource.Factory.setCache, CacheDataSource.java:93),
+        // the upstream factory (:171) and FLAG_IGNORE_CACHE_ON_ERROR
+        // (:236, flag = 1 << 1 :373), so a corrupt cache entry falls
+        // back to a plain network stream instead of failing playback.
+        // The factory is a DataSource.Factory, so DefaultMediaSource-
+        // Factory takes it exactly as it took the HTTP factory
+        // (DefaultMediaSourceFactory.java:162-163).
+        DataSource.Factory cacheFactory =
+                FluteAudioCache.newCacheDataSourceFactory(this, httpFactory);
         player = new ExoPlayer.Builder(this)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
                 // v1.8.7: LoadControl tuned for music, not video.
                 // The defaults (DefaultLoadControl.java 1.4.1:48-80:
                 // min/max 50s, bufferForPlayback 2.5s, after-rebuffer
@@ -1198,6 +1224,25 @@ public class FlutePlaybackService extends MediaSessionService {
         return new MediaItem.Builder()
                 .setMediaId(intent.getStringExtra(EXTRA_VIDEO_ID))
                 .setUri(Uri.parse(url))
+                // v1.8.12: OFFLINE CACHE KEY. setCustomCacheKey exists
+                // in 1.4.1 (MediaItem.java:412-415, @UnstableApi,
+                // "only used for progressive streams") and flows
+                // through ProgressiveMediaSource.createPeriod, which
+                // passes localConfiguration.customCacheKey into the
+                // period (ProgressiveMediaSource.java:313), which
+                // builds its DataSpec with .setKey(customCacheKey)
+                // (ProgressiveMediaPeriod.java:1127, DataSpec.Builder.
+                // setKey DataSpec.java:195); CacheDataSource.open then
+                // looks the key up via the default CacheKeyFactory
+                // (CacheKeyFactory.java: dataSpec.key when set, else
+                // the URI; CacheDataSource.java:584). The key MUST be
+                // the videoId, not the googlevideo URL: those URLs are
+                // signed and expire after hours, so a URL key could
+                // never be found again, while the videoId is stable —
+                // it is the same key the background CacheWriter stores
+                // under, so a downloaded song plays from disk without
+                // touching the network even after its URL expired.
+                .setCustomCacheKey(intent.getStringExtra(EXTRA_VIDEO_ID))
                 .setMediaMetadata(meta.build())
                 .build();
     }

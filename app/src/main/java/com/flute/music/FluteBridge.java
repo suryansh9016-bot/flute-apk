@@ -9,18 +9,27 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 
 import androidx.core.content.FileProvider;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.CacheWriter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -453,6 +462,325 @@ public class FluteBridge {
                 }
             } catch (Exception ignored) {}
         });
+    }
+
+    // ------------------------------------------------------------------
+    // v1.8.12 — offline auto-cache (Downloads). A song the web has
+    // played 5 times is saved to disk by cacheTrack() and listed by
+    // getCachedTracks(); playCachedTrack() plays it with NO network
+    // extraction. All three share FluteAudioCache's SimpleCache with
+    // normal playback (same keys, same directory), so a song that was
+    // fully streamed is already on disk and a download only fetches
+    // the missing spans. Callbacks:
+    //  __fluteNativeCacheResult(json {requestId, videoId, action,
+    //    ok, bytes?, error?, cached?}) — cache / removed / is-cached
+    //  __fluteNativeCacheProgress(json {videoId, bytesCached,
+    //    totalBytes}) — throttled to ~2/s while downloading
+    //  __fluteNativeCacheListResult(json {requestId, tracks:[...]})
+    //  __fluteNativePlayResult(json {requestId, ok, backend:"Cache",
+    //    error?}) — the cached-play answer, same callback as
+    //  playNativeTrack so the web's pending map is shared.
+    // ------------------------------------------------------------------
+
+    /** One background download at a time (serial: a phone on mobile
+     *  data should not fetch two songs at once). CacheWriter.cache()
+     *  blocks, so it always runs here, never on the JS thread. */
+    private static final ExecutorService sCacheExecutor =
+            Executors.newSingleThreadExecutor();
+
+    /** In-flight cacheTrack downloads: videoId -> requestIds waiting
+     *  on it. A second cacheTrack for the same videoId while one is
+     *  running JOINS the first (no second download, no second
+     *  extraction) and is answered with the same result. */
+    private static final Object sCacheLock = new Object();
+    private static final Map<String, List<String>> sCacheWaiters = new HashMap<>();
+
+    private void sendCacheResult(String requestId, String videoId, String action,
+                                 boolean ok, long bytes, String error) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("requestId", requestId);
+            out.put("videoId", videoId);
+            out.put("action", action);
+            out.put("ok", ok);
+            out.put("bytes", bytes);
+            if (error != null) out.put("error", error);
+            callJs("window.__fluteNativeCacheResult && window.__fluteNativeCacheResult("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
+    }
+
+    private void sendCacheProgress(String videoId, long bytesCached, long totalBytes) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("videoId", videoId);
+            out.put("bytesCached", bytesCached);
+            out.put("totalBytes", totalBytes);
+            callJs("window.__fluteNativeCacheProgress && window.__fluteNativeCacheProgress("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
+    }
+
+    /** Save a song to disk in the background. Fast-paths when the
+     *  registry already has it AND the spans are all present (a song
+     *  fully streamed earlier is already cached — no re-download).
+     *  Otherwise resolves the stream URL exactly like playNativeTrack
+     *  (same NewPipe extraction, same 15-min URL cache) and fills the
+     *  shared SimpleCache with a CacheWriter on a worker thread.
+     *  On success the registry records the stream URL so offline play
+     *  can build its MediaItem later; on failure ok:false with the
+     *  error, partial spans left in place (they are usable for later
+     *  streaming) but NOT recorded as a download. */
+    @JavascriptInterface
+    public void cacheTrack(final String videoId, final String title, final String artist,
+                           final String artworkUrl, final long durationMs,
+                           final String requestId) {
+        MainActivity a0 = activityRef.get();
+        if (a0 == null) {
+            sendCacheResult(requestId, videoId, "cache", false, 0, "Flute is not running.");
+            return;
+        }
+        final Context appCtx = a0.getApplicationContext();
+        if (videoId == null || videoId.isEmpty()) {
+            sendCacheResult(requestId, videoId, "cache", false, 0, "No video id.");
+            return;
+        }
+        FluteAudioCache.DownloadEntry existing = FluteAudioCache.getDownload(appCtx, videoId);
+        if (existing != null
+                && FluteAudioCache.isFullyCached(appCtx, videoId, existing.bytes)) {
+            DiagnosticsLog.log("CACHE", "already cached \"" + title + "\" (" + videoId + ")");
+            sendCacheResult(requestId, videoId, "cache", true, existing.bytes, null);
+            return;
+        }
+        synchronized (sCacheLock) {
+            List<String> waiters = sCacheWaiters.get(videoId);
+            if (waiters != null) {
+                waiters.add(requestId);
+                DiagnosticsLog.log("CACHE", "cacheTrack joined in-flight download for " + videoId);
+                return;
+            }
+            List<String> list = new ArrayList<>();
+            list.add(requestId);
+            sCacheWaiters.put(videoId, list);
+        }
+        DiagnosticsLog.log("CACHE", "download start \"" + title + "\" (" + videoId + ")");
+        resolveAudio(videoId, result -> {
+            if (result.url == null || result.url.isEmpty()) {
+                String err = result.error == null || result.error.isEmpty()
+                        ? "extraction failed" : result.error;
+                DiagnosticsLog.log("CACHE", "download extract FAILED for " + videoId + " (" + err + ")");
+                finishCacheDownload(videoId, false, 0, err);
+                return;
+            }
+            final String url = result.url;
+            sCacheExecutor.execute(() -> downloadToCache(
+                    appCtx, videoId, url, title, artist, artworkUrl, durationMs));
+        });
+    }
+
+    /** The worker-thread half of cacheTrack: CacheWriter fills the
+     *  shared SimpleCache under key = videoId (see
+     *  FluteAudioCache.buildDownloadDataSpec). Media3 1.4.1, verified
+     *  against the real sources: CacheWriter(CacheDataSource,
+     *  DataSpec, byte[] tempBuffer, ProgressListener) CacheWriter.
+     *  java:71-84; ProgressListener.onProgress(requestLength,
+     *  bytesCached, newBytesCached) :34-45; cache() :111 skips spans
+     *  already cached, so a half-streamed song only fetches its tail.
+     *  The upstream stamps FlutePlaybackService.DEFAULT_UA — the URL
+     *  was extracted with NewPipe's Chrome UA, which is that same
+     *  string, and the CDN 403s a mismatched UA. */
+    private void downloadToCache(Context appCtx, String videoId, String url,
+                                 String title, String artist, String artworkUrl,
+                                 long durationMs) {
+        CacheDataSource cds = null;
+        try {
+            cds = FluteAudioCache.buildCacheDataSourceForDownload(
+                    appCtx, FlutePlaybackService.getDefaultUserAgent());
+            DataSpec spec = FluteAudioCache.buildDownloadDataSpec(url, videoId);
+            final long[] lastReportMs = {0};
+            CacheWriter writer = new CacheWriter(cds, spec, null,
+                    (requestLength, bytesCached, newBytesCached) -> {
+                        long now = SystemClock.elapsedRealtime();
+                        if (now - lastReportMs[0] >= 500) {
+                            lastReportMs[0] = now;
+                            sendCacheProgress(videoId, bytesCached, requestLength);
+                        }
+                    });
+            writer.cache();
+            long bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
+            sendCacheProgress(videoId, bytes, bytes);
+            if (!FluteAudioCache.isFullyCached(appCtx, videoId, bytes)) {
+                DiagnosticsLog.log("CACHE", "download incomplete for " + videoId
+                        + " (" + bytes + " bytes, spans missing)");
+                finishCacheDownload(videoId, false, bytes, "incomplete download");
+                return;
+            }
+            FluteAudioCache.recordDownload(appCtx, videoId, url, title, artist,
+                    artworkUrl, durationMs, bytes);
+            DiagnosticsLog.log("CACHE", "downloaded \"" + title + "\" (" + videoId
+                    + ") " + bytes + " bytes");
+            finishCacheDownload(videoId, true, bytes, null);
+        } catch (Exception e) {
+            String err = e.getMessage() == null ? "download failed" : e.getMessage();
+            DiagnosticsLog.log("CACHE", "download FAILED for " + videoId + " (" + err + ")");
+            finishCacheDownload(videoId, false, 0, err);
+        } finally {
+            if (cds != null) {
+                try {
+                    cds.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** Answer every requestId that joined this videoId's download. */
+    private void finishCacheDownload(String videoId, boolean ok, long bytes, String error) {
+        List<String> waiters;
+        synchronized (sCacheLock) {
+            waiters = sCacheWaiters.remove(videoId);
+        }
+        if (waiters == null) return;
+        for (String reqId : waiters) {
+            sendCacheResult(reqId, videoId, "cache", ok, bytes, error);
+        }
+    }
+
+    /** The Downloads list: registry entries verified against the real
+     *  spans, newest first. An entry whose spans were LRU-evicted (or
+     *  deleted some other way) is PURGED from the registry and left
+     *  out of the list, so Downloads never shows a song that cannot
+     *  actually play offline. */
+    @JavascriptInterface
+    public void getCachedTracks(final String requestId) {
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("tracks", new JSONArray());
+                callJs("window.__fluteNativeCacheListResult && window.__fluteNativeCacheListResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+            return;
+        }
+        final Context appCtx = a.getApplicationContext();
+        try {
+            JSONArray arr = new JSONArray();
+            for (FluteAudioCache.DownloadEntry e : FluteAudioCache.getDownloads(appCtx)) {
+                if (FluteAudioCache.isFullyCached(appCtx, e.videoId, e.bytes)) {
+                    arr.put(e.toJson());
+                } else {
+                    FluteAudioCache.removeDownload(appCtx, e.videoId);
+                    DiagnosticsLog.log("CACHE", "purged stale download " + e.videoId
+                            + " (spans gone — evicted)");
+                }
+            }
+            JSONObject out = new JSONObject();
+            out.put("requestId", requestId);
+            out.put("tracks", arr);
+            callJs("window.__fluteNativeCacheListResult && window.__fluteNativeCacheListResult("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
+    }
+
+    /** Delete a download: its spans AND its registry entry (see
+     *  FluteAudioCache.removeDownload). Answers action "removed". */
+    @JavascriptInterface
+    public void removeCachedTrack(final String videoId, final String requestId) {
+        MainActivity a = activityRef.get();
+        if (a != null && videoId != null && !videoId.isEmpty()) {
+            FluteAudioCache.removeDownload(a.getApplicationContext(), videoId);
+            DiagnosticsLog.log("CACHE", "removed download " + videoId);
+        }
+        sendCacheResult(requestId, videoId, "removed", true, 0, null);
+    }
+
+    /** Is this song in Downloads AND fully on disk? "Cached" here
+     *  means the registry entry exists and its spans verify — the
+     *  same definition getCachedTracks uses, so the badge and the
+     *  list can never disagree. A song merely half-streamed (spans
+     *  but no registry entry) reports false: it is not a download
+     *  yet, and playCachedTrack could not play it without a stored
+     *  URL. Answers action "is-cached" with cached + bytes. */
+    @JavascriptInterface
+    public void isTrackCached(final String videoId, final String requestId) {
+        MainActivity a = activityRef.get();
+        boolean cached = false;
+        long bytes = 0;
+        if (a != null && videoId != null && !videoId.isEmpty()) {
+            Context appCtx = a.getApplicationContext();
+            FluteAudioCache.DownloadEntry e = FluteAudioCache.getDownload(appCtx, videoId);
+            bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
+            cached = e != null && FluteAudioCache.isFullyCached(appCtx, videoId, e.bytes);
+        }
+        try {
+            JSONObject out = new JSONObject();
+            out.put("requestId", requestId);
+            out.put("videoId", videoId);
+            out.put("action", "is-cached");
+            out.put("ok", true);
+            out.put("cached", cached);
+            out.put("bytes", bytes);
+            callJs("window.__fluteNativeCacheResult && window.__fluteNativeCacheResult("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
+    }
+
+    /** Play a downloaded song OFFLINE. NO NewPipe extraction — that
+     *  needs network, which is the whole point: the registry holds
+     *  the stream URL from download time, and the MediaItem's custom
+     *  cache key (videoId, set in FlutePlaybackService.toMediaItem)
+     *  makes CacheDataSource serve the bytes from disk without
+     *  opening upstream. The stored URL is very likely EXPIRED by
+     *  now — that does not matter: for a fully-cached key
+     *  CacheDataSource never issues the upstream request, so the
+     *  expired URL is never fetched (it is only the MediaItem's uri).
+     *  If the entry is missing or its spans are incomplete, answer
+     *  ok:false error "not-cached" (backend "Cache") and play
+     *  nothing — the web falls back to streaming. Same
+     *  currentNativeRequestId stale-check discipline as
+     *  playNativeTrack, and the same ACTION_PLAY path via
+     *  MainActivity.playNative (run on the UI thread: this method
+     *  runs on a JS bridge thread, and ExoPlayer calls must be on
+     *  the main thread). */
+    @JavascriptInterface
+    public void playCachedTrack(final String videoId, final String title, final String artist,
+                                final String artworkUrl, final long durationMs,
+                                final String requestId) {
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            sendCachedPlayResult(requestId, false, "not-cached");
+            return;
+        }
+        final Context appCtx = a.getApplicationContext();
+        FluteAudioCache.DownloadEntry entry = FluteAudioCache.getDownload(appCtx, videoId);
+        if (entry == null || entry.url == null || entry.url.isEmpty()
+                || !FluteAudioCache.isFullyCached(appCtx, videoId, entry.bytes)) {
+            DiagnosticsLog.log("CACHE", "cached play refused for " + videoId
+                    + " (not fully cached — web falls back to streaming)");
+            sendCachedPlayResult(requestId, false, "not-cached");
+            return;
+        }
+        currentNativeRequestId = requestId;
+        DiagnosticsLog.log("CACHE", "playing from cache \"" + title + "\" (" + videoId
+                + ") — no extraction, stored URL may be expired, CacheDataSource serves disk");
+        sendCachedPlayResult(requestId, true, null);
+        final String storedUrl = entry.url;
+        a.runOnUiThread(() -> a.playNative(storedUrl, title, artist, artworkUrl,
+                durationMs, videoId));
+    }
+
+    private void sendCachedPlayResult(String requestId, boolean ok, String error) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("requestId", requestId);
+            out.put("ok", ok);
+            out.put("backend", "Cache");
+            if (error != null) out.put("error", error);
+            callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
     }
 
     /** Pre-resolve the next track's audio URL so ExoPlayer auto-advances.
