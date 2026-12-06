@@ -427,6 +427,65 @@ public class FluteBridge {
     }
 
     /**
+     * v1.9.12: what the native player is doing RIGHT NOW. The web's
+     * boot re-sync calls this once on load: the service may have
+     * outlived the WebView reload (it owns the notification and the
+     * audio), so instead of guessing, the web adopts the service's
+     * live track + position. Answers through
+     * window.__fluteNativeStateResult(json {requestId, playing,
+     * videoId, title, artist, artworkUrl, durationMs, positionMs}).
+     * playing:false (with empty fields) when there is no player or no
+     * current item — the web then falls back to the persisted-queue
+     * resume decision. Must read the player on the main thread.
+     */
+    @JavascriptInterface
+    public void getNativeState(final String requestId) {
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("playing", false);
+                out.put("videoId", "");
+                out.put("title", "");
+                out.put("artist", "");
+                out.put("artworkUrl", "");
+                out.put("durationMs", 0);
+                out.put("positionMs", 0);
+                callJs("window.__fluteNativeStateResult && window.__fluteNativeStateResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+            return;
+        }
+        a.runOnUiThread(() -> {
+            try {
+                JSONObject state = FlutePlaybackService.getCurrentStateJson();
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                if (state != null) {
+                    out.put("playing", state.optBoolean("playing", false));
+                    out.put("videoId", state.optString("videoId", ""));
+                    out.put("title", state.optString("title", ""));
+                    out.put("artist", state.optString("artist", ""));
+                    out.put("artworkUrl", state.optString("artworkUrl", ""));
+                    out.put("durationMs", state.optLong("durationMs", 0));
+                    out.put("positionMs", state.optLong("positionMs", 0));
+                } else {
+                    out.put("playing", false);
+                    out.put("videoId", "");
+                    out.put("title", "");
+                    out.put("artist", "");
+                    out.put("artworkUrl", "");
+                    out.put("durationMs", 0);
+                    out.put("positionMs", 0);
+                }
+                callJs("window.__fluteNativeStateResult && window.__fluteNativeStateResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /**
      * v1.8.2: gapless manual Next. Asks the service (on the main thread
      * — ExoPlayer verifies the application thread) whether the requested
      * videoId is already the queued next item; if so it seeks to it and

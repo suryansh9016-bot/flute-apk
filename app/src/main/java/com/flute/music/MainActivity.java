@@ -452,14 +452,54 @@ public class MainActivity extends Activity {
                 // stays on screen, same as before). loadSite() resets
                 // the retry counter, so a flaky root gets the normal
                 // retry/offline treatment from there.
+                // v1.9.12: a 404 on a VALID in-app route (e.g.
+                // /flute/queue) is NOT a stale link — GitHub Pages
+                // serves 404.html with a 404 status for every deep
+                // link, and 404.html saves the route to sessionStorage
+                // and redirects to /flute/ so the app restores it.
+                // The old code reloaded the root BEFORE that redirect
+                // could run, which also wiped the in-memory queue
+                // (the 2026-12-05 "Fill The Void" loop: reload → queue
+                // forgotten → radio replayed the one song it knew).
+                // So: a main-frame 404 under the site root is left
+                // alone for 404.html to handle; anything else (5xx,
+                // errors outside the site) still reloads the root.
                 if (request == null || !request.isForMainFrame()
                         || triedFallback || offlineShown) return;
                 String url = request.getUrl() != null ? request.getUrl().toString() : "";
                 if (url.isEmpty() || SITE_URL.equals(url)) return;
+                int status = errorResponse != null ? errorResponse.getStatusCode() : -1;
+                if (status == 404 && url.startsWith(SITE_URL)) {
+                    DiagnosticsLog.log("WEB", "main-frame 404 on " + url
+                            + " — SPA route, letting 404.html redirect");
+                    return;
+                }
                 DiagnosticsLog.log("WEB", "main-frame HTTP error "
-                        + (errorResponse != null ? errorResponse.getStatusCode() : "?")
+                        + (status < 0 ? "?" : status)
                         + " on " + url + " — reloading site root");
                 loadSite();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view,
+                                               android.webkit.RenderProcessGoneDetail detail) {
+                // v1.9.12: when the WebView renderer dies (low memory
+                // on the phone kills it), the view stays BLACK forever
+                // with no callback — the "unable to see queue though
+                // black screen" report, while the notification (a
+                // separate service) kept going. Recover by loading
+                // the site again on the SAME WebView — it spawns a
+                // fresh renderer for the new navigation (do NOT
+                // destroy() it first; a destroyed WebView cannot load
+                // anything). Returning true means the crash is handled
+                // (the activity is not killed). The queue is restored
+                // from localStorage by the web boot path, and the
+                // native service is re-synced, so the reload does not
+                // lose the session.
+                DiagnosticsLog.log("WEB", "WebView renderer gone (crashed="
+                        + detail.didCrash() + ") — reloading site");
+                loadSite();
+                return true;
             }
         });
 

@@ -139,16 +139,62 @@ public class FlutePlaybackService extends MediaSessionService {
             FlutePlaybackService s = sInstance;
             if (s == null || s.player == null) return false;
             if (videoId == null || videoId.isEmpty()) return false;
-            if (!s.player.hasNextMediaItem()) return false;
+            if (!s.player.hasNextMediaItem()) {
+                // v1.9.12: a miss used to be silent — the web logged
+                // "not queued" with no way to tell an empty slot from
+                // a wrong one. Log the actual slot contents so the
+                // next diagnosis is instant.
+                DiagnosticsLog.log("ENGINE", "advance NEXT miss: no next item (count="
+                        + s.player.getMediaItemCount() + ", current="
+                        + s.player.getCurrentMediaItemIndex() + ")");
+                return false;
+            }
             int current = s.player.getCurrentMediaItemIndex();
             int nextIndex = current + 1;
             if (nextIndex < 0 || nextIndex >= s.player.getMediaItemCount()) return false;
             MediaItem next = s.player.getMediaItemAt(nextIndex);
-            if (next == null || !videoId.equals(next.mediaId)) return false;
+            if (next == null || !videoId.equals(next.mediaId)) {
+                DiagnosticsLog.log("ENGINE", "advance NEXT miss: expected " + videoId
+                        + " but slot holds " + (next == null ? "(null)" : next.mediaId));
+                return false;
+            }
             s.player.seekToNextMediaItem();
             return true;
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    /**
+     * v1.9.12: what the native player is doing RIGHT NOW — the boot
+     * re-sync asks the service (which may have outlived the WebView
+     * reload) for its current track + position instead of the web
+     * guessing. MUST be called on the main thread (ExoPlayer verifies
+     * the application thread). Returns null when there is no player
+     * or no current item. The JSON shape matches what the web's
+     * requestNativeState expects.
+     */
+    public static org.json.JSONObject getCurrentStateJson() {
+        try {
+            FlutePlaybackService s = sInstance;
+            if (s == null || s.player == null) return null;
+            MediaItem item = s.player.getCurrentMediaItem();
+            if (item == null) return null;
+            org.json.JSONObject out = new org.json.JSONObject();
+            out.put("playing", s.player.isPlaying());
+            out.put("videoId", item.mediaId == null ? "" : item.mediaId);
+            out.put("title", item.mediaMetadata != null && item.mediaMetadata.title != null
+                    ? item.mediaMetadata.title.toString() : "");
+            out.put("artist", item.mediaMetadata != null && item.mediaMetadata.artist != null
+                    ? item.mediaMetadata.artist.toString() : "");
+            out.put("artworkUrl", item.mediaMetadata != null && item.mediaMetadata.artworkUri != null
+                    ? item.mediaMetadata.artworkUri.toString() : "");
+            long dur = s.player.getDuration();
+            out.put("durationMs", dur == androidx.media3.common.C.TIME_UNSET ? 0 : dur);
+            out.put("positionMs", s.player.getCurrentPosition());
+            return out;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -171,12 +217,22 @@ public class FlutePlaybackService extends MediaSessionService {
             FlutePlaybackService s = sInstance;
             if (s == null || s.player == null) return false;
             if (videoId == null || videoId.isEmpty()) return false;
-            if (!s.player.hasPreviousMediaItem()) return false;
+            if (!s.player.hasPreviousMediaItem()) {
+                // v1.9.12: same miss diagnostics as Next (see above).
+                DiagnosticsLog.log("ENGINE", "advance PREV miss: no previous item (count="
+                        + s.player.getMediaItemCount() + ", current="
+                        + s.player.getCurrentMediaItemIndex() + ")");
+                return false;
+            }
             int current = s.player.getCurrentMediaItemIndex();
             int prevIndex = current - 1;
             if (prevIndex < 0 || prevIndex >= s.player.getMediaItemCount()) return false;
             MediaItem prev = s.player.getMediaItemAt(prevIndex);
-            if (prev == null || !videoId.equals(prev.mediaId)) return false;
+            if (prev == null || !videoId.equals(prev.mediaId)) {
+                DiagnosticsLog.log("ENGINE", "advance PREV miss: expected " + videoId
+                        + " but slot holds " + (prev == null ? "(null)" : prev.mediaId));
+                return false;
+            }
             s.player.seekToPreviousMediaItem();
             return true;
         } catch (Throwable ignored) {
