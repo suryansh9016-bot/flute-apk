@@ -57,7 +57,7 @@ public class StreamUrlCache {
     private static final Map<String, Entry> CACHE =
             new LinkedHashMap<String, Entry>(64, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Entry> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, StreamUrlCache.Entry> eldest) {
                     return size() > MAX_ENTRIES;
                 }
             };
