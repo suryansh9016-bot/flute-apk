@@ -308,6 +308,30 @@ public class KeepAliveService extends Service {
         super.onDestroy();
     }
 
+    /**
+     * v1.8.8: when the user removes Flute from recents, this service
+     * (the YT-iframe path's foreground service + media card) must stop
+     * and its notification must go away. A plain Service's default
+     * onTaskRemoved does nothing, so without this the service kept the
+     * process alive and the card stayed up after a swipe-away. Fires
+     * ONLY on task removal — backgrounded/locked listening is untouched
+     * (onTaskRemoved is not called for that). stopEverything() is the
+     * existing teardown: wake lock, audio focus, session, then
+     * stopForeground(true) + stopSelf(). The web queue is not touched.
+     */
+    @Override
+    public void onTaskRemoved(@Nullable Intent rootIntent) {
+        try {
+            DiagnosticsLog.log("TASK", "task removed from recents — stopping keep-alive");
+            stopEverything();
+        } catch (Throwable ignored) {
+        }
+        try {
+            super.onTaskRemoved(rootIntent);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Release everything: session, focus, wake lock, foreground state. */
     private void stopEverything() {
         try {

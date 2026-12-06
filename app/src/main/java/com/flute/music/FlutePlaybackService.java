@@ -1121,6 +1121,50 @@ public class FlutePlaybackService extends MediaSessionService {
         super.onDestroy();
     }
 
+    /**
+     * v1.8.8: when the user removes Flute from recents, playback must
+     * stop and the notification must go away. MediaSessionService's
+     * DEFAULT onTaskRemoved (media3-session 1.4.1,
+     * MediaSessionService.java:521-527) stops the service ONLY when
+     * playback is NOT ongoing — while a song plays it deliberately
+     * keeps the foreground service (and its notification) alive:
+     * isPlaybackOngoing() (:478-480) is just
+     * getMediaNotificationManager().isStartedInForeground(). The base
+     * class javadoc (same file :497-509) explicitly blesses overriding
+     * this without calling super to stop even while playing — so we
+     * do the same teardown as ACTION_STOP, then let super run its own
+     * (now redundant) check. This fires ONLY on task removal from
+     * recents — it is NOT called when the app is merely backgrounded
+     * or the screen locks, so normal background listening is
+     * untouched. The persisted web queue (flute_queue) is NOT
+     * cleared: on the next open the service has no current item, so
+     * the existing boot resume path plays the saved last song.
+     * stopSelf() -> onDestroy() releases the session and the player,
+     * and the MediaNotificationManager cancels the notification
+     * (MediaNotificationManager.java:239-248 maybeStopForegroundService
+     * -> stopForeground(true) + notificationManagerCompat.cancel).
+     */
+    @Override
+    public void onTaskRemoved(@Nullable Intent rootIntent) {
+        try {
+            DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
+            sNativePlaying = false;
+            if (player != null) {
+                player.stop();
+                player.clearMediaItems();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            stopSelf();
+        } catch (Throwable ignored) {
+        }
+        try {
+            super.onTaskRemoved(rootIntent);
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return super.onBind(intent);
