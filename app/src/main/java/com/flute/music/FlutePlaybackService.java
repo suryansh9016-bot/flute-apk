@@ -17,6 +17,7 @@ import androidx.media3.common.Player;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.session.CommandButton;
 import androidx.media3.session.DefaultMediaNotificationProvider;
 import androidx.media3.session.MediaSession;
@@ -54,6 +55,12 @@ public class FlutePlaybackService extends MediaSessionService {
      *  pre-buffered seek (instant) instead of a full re-extract
      *  (~1s of nothing while Next was instant). */
     public static final String ACTION_SET_PREV = "com.flute.music.SET_PREV";
+    /** v1.8.7: the SECOND-next slot — the window is now
+     *  [prev, current, next, next2], so a rapid second Next tap can
+     *  seek to an already-queued item instead of falling back to a
+     *  full re-extract + ACTION_PLAY teardown (the play ->
+     *  micro-stop -> play stutter on every fast tap). */
+    public static final String ACTION_SET_NEXT2 = "com.flute.music.SET_NEXT2";
     public static final String ACTION_PAUSE = "com.flute.music.PAUSE";
     public static final String ACTION_RESUME = "com.flute.music.RESUME";
     public static final String ACTION_SEEK = "com.flute.music.SEEK";
@@ -576,6 +583,38 @@ public class FlutePlaybackService extends MediaSessionService {
                         .createDataSource();
         player = new ExoPlayer.Builder(this)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
+                // v1.8.7: LoadControl tuned for music, not video.
+                // The defaults (DefaultLoadControl.java 1.4.1:48-80:
+                // min/max 50s, bufferForPlayback 2.5s, after-rebuffer
+                // 5s, no back buffer) are the direct cause of the
+                // ~1s micro-stop on every Next/Prev:
+                //  - maxBuffer 50s means the loader only starts on the
+                //    NEXT period once the current track is fully
+                //    fetched — for a 3-min song that is the last ~50s,
+                //    so a Next tap early in the song always seeks to
+                //    an item with ~nothing buffered.
+                //  - a seek then demands 2.5s buffered before it
+                //    resumes (shouldStartPlayback), and 5s after any
+                //    rebuffer.
+                // New values (all asserts in setBufferDurationsMs
+                // pass: 15000 >= 1000, 15000 >= 2000, 180000 >=
+                // 15000): maxBuffer 180s fetches the whole current
+                // track early and the loader moves on to the next
+                // item(s) — audio is ~145kbps, so 180s is ~3MB;
+                // resume thresholds of 1s/2s mean a seek resumes as
+                // soon as 1s of audio is in. A tap in the first
+                // seconds of a song still buffers briefly (the bytes
+                // physically have to arrive — one sequential loader),
+                // but ~0.3s, not ~1s, and with no second stop.
+                // setBackBuffer(30s) keeps the played part behind
+                // the playhead so the Prev-restart seekTo(0) is
+                // instant. It does NOT preload the previous TRACK
+                // (that is the queued prev item's job — a common
+                // misreading of this API, corrected here).
+                .setLoadControl(new DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(15_000, 180_000, 1_000, 2_000)
+                        .setBackBuffer(30_000, true)
+                        .build())
                 .setAudioAttributes(
                         new AudioAttributes.Builder()
                                 .setUsage(C.USAGE_MEDIA)
@@ -695,6 +734,22 @@ public class FlutePlaybackService extends MediaSessionService {
         safeStartService(ctx, i);
     }
 
+    /** v1.8.7: mirror of startSetNext for the second-next track —
+     *  the [prev, current, next, next2] window. */
+    public static void startSetNext2(Context ctx, String url, String title, String artist,
+                                     String artworkUrl, String videoId) {
+        startSetNext2(ctx, url, title, artist, artworkUrl, videoId, null);
+    }
+
+    public static void startSetNext2(Context ctx, String url, String title, String artist,
+                                     String artworkUrl, String videoId, String userAgent) {
+        if (!sNativePlaying) return; // native never started: nothing to queue
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT2);
+        putTrack(i, url, title, artist, artworkUrl, videoId);
+        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
+        safeStartService(ctx, i);
+    }
+
     /** v1.8.5: drop the queued next item (the track there was removed
      *  or reordered away on the web side). Same guard as the set
      *  calls — never start the service just to clear a slot. */
@@ -709,6 +764,14 @@ public class FlutePlaybackService extends MediaSessionService {
     public static void startClearPrev(Context ctx) {
         if (!sNativePlaying) return;
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_PREV);
+        i.putExtra(EXTRA_CLEAR_SLOT, true);
+        safeStartService(ctx, i);
+    }
+
+    /** v1.8.7: drop the queued second-next item. */
+    public static void startClearNext2(Context ctx) {
+        if (!sNativePlaying) return;
+        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT2);
         i.putExtra(EXTRA_CLEAR_SLOT, true);
         safeStartService(ctx, i);
     }
@@ -885,6 +948,63 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     break;
                 }
+                case ACTION_SET_NEXT2: {
+                    // v1.8.7: the second-next slot — [prev, current,
+                    // next, next2]. Same rules as SET_NEXT: trim
+                    // behind to one prev item, re-read the index
+                    // after the trim, write at current+2, skip when
+                    // the slot already holds it. The addMediaItem
+                    // path only runs when target == count (the slot
+                    // does not exist yet); when target > count the
+                    // next slot is not filled yet (intents are
+                    // delivered in order, so SET_NEXT normally lands
+                    // first — but never write a next2 into the next
+                    // slot by mistake), so skip and wait for the
+                    // next sync instead of misplacing the item.
+                    if (intent.getBooleanExtra(EXTRA_CLEAR_SLOT, false)) {
+                        try {
+                            int current = player.getCurrentMediaItemIndex();
+                            if (current >= 0 && current + 2 < player.getMediaItemCount()) {
+                                player.removeMediaItems(current + 2, player.getMediaItemCount());
+                                DiagnosticsLog.log("ENGINE", "SET_NEXT2 cleared tail after current=" + current);
+                            }
+                        } catch (Throwable t) {
+                            DiagnosticsLog.log("ENGINE", "SET_NEXT2 clear failed: " + t);
+                        }
+                        break;
+                    }
+                    MediaItem item = toMediaItem(intent);
+                    if (item != null && player.getMediaItemCount() > 0) {
+                        try {
+                            int current = player.getCurrentMediaItemIndex();
+                            if (current < 0) current = 0;
+                            if (current > 1) player.removeMediaItems(0, current - 1);
+                            int afterTrim = player.getCurrentMediaItemIndex();
+                            if (afterTrim < 0) afterTrim = 0;
+                            int target = afterTrim + 2;
+                            if (target < player.getMediaItemCount()) {
+                                MediaItem existing = player.getMediaItemAt(target);
+                                if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
+                                        && intent.getStringExtra(EXTRA_VIDEO_ID).equals(existing.mediaId)) {
+                                    DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
+                                    break;
+                                }
+                                player.replaceMediaItem(target, item);
+                            } else if (target == player.getMediaItemCount()) {
+                                player.addMediaItem(item);
+                            } else {
+                                DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — next slot not filled yet (target=" + target + " count=" + player.getMediaItemCount() + ")");
+                                break;
+                            }
+                            DiagnosticsLog.log("ENGINE", "SET_NEXT2 \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + afterTrim + " count=" + player.getMediaItemCount() + " target=" + target);
+                        } catch (Throwable t) {
+                            DiagnosticsLog.log("ENGINE", "SET_NEXT2 failed: " + t);
+                        }
+                    } else {
+                        DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — " + (item == null ? "no item" : "empty playlist"));
+                    }
+                    break;
+                }
                 case ACTION_SET_PREV: {
                     // v1.8.5: the other half of the [prev, current,
                     // next] window. The previous track is written at
@@ -927,7 +1047,10 @@ public class FlutePlaybackService extends MediaSessionService {
                             int after = player.getCurrentMediaItemIndex();
                             if (after < 0) after = 0;
                             int count = player.getMediaItemCount();
-                            if (count > after + 2) player.removeMediaItems(after + 2, count);
+                            // v1.8.7: the tail is now current+3 (next2),
+                            // not current+2 — trimming to +2 would drop
+                            // the second-next item on every back-seek.
+                            if (count > after + 3) player.removeMediaItems(after + 3, count);
                             DiagnosticsLog.log("ENGINE", "SET_PREV \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + after + " count=" + player.getMediaItemCount());
                         } catch (Throwable t) {
                             DiagnosticsLog.log("ENGINE", "SET_PREV failed: " + t);

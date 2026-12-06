@@ -7,6 +7,7 @@ import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The "FluteNative" object the web app sees as window.FluteNative.
@@ -343,14 +344,67 @@ public class FluteBridge {
      *  result (JS ignores it by requestId) but never starts playback. */
     private volatile String currentNativeRequestId = null;
 
+    /** v1.8.7: generation guards for the neighbour slots + the
+     *  stream-URL cache (see StreamUrlCache). NewPipe extraction is
+     *  a ~1s network call with no cancellation (NewPipeAudio uses a
+     *  cached thread pool), so rapid Next/Prev taps launch several
+     *  extractions in parallel and the SLOWEST one used to win: a
+     *  stale SET_NEXT/SET_PREV result landed after the pointer had
+     *  moved and overwrote the neighbour slot with the wrong track
+     *  (2026-12-06 log: "advance PREV miss: expected eqQRPRcoIYo
+     *  but slot holds 9jdLnFYQh4s"). Each neighbour write captures
+     *  its generation; the callback applies only when it is still
+     *  the latest. playNativeTrack already had a requestId guard —
+     *  it just ran AFTER the JS callback; now it runs BEFORE it, so
+     *  a stale result never reaches the web at all. */
+    private final AtomicLong nextGen = new AtomicLong(0);
+    private final AtomicLong prevGen = new AtomicLong(0);
+    private final AtomicLong next2Gen = new AtomicLong(0);
+
+    /** v1.8.7: resolve a stream URL through the cache first. On a
+     *  hit the callback fires on the main thread with the cached
+     *  result (no network, no extraction); on a miss it extracts
+     *  and stores the result for the next 15 minutes. The callback
+     *  always runs on the main thread, exactly like
+     *  NewPipeAudio.extractAudio's own contract. */
+    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb) {
+        StreamUrlCache.Entry cached = StreamUrlCache.get(videoId);
+        if (cached != null) {
+            DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
+            final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+            hit.url = cached.url;
+            hit.bitrate = cached.bitrate;
+            hit.mimeType = cached.mimeType;
+            hit.formatName = cached.formatName;
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> cb.onResult(hit));
+            return;
+        }
+        NewPipeAudio.extractAudio(videoId, result -> {
+            if (result.url != null && !result.url.isEmpty()) {
+                StreamUrlCache.put(videoId, result.url, result.bitrate,
+                        result.mimeType, result.formatName);
+            }
+            cb.onResult(result);
+        });
+    }
+
     @JavascriptInterface
     public void playNativeTrack(final String videoId, final String title, final String artist,
                                 final String artworkUrl, final long durationMs,
                                 final String requestId) {
         currentNativeRequestId = requestId;
         DiagnosticsLog.log("ENGINE", "native requested: \"" + title + "\" (" + videoId + ")");
-        NewPipeAudio.extractAudio(videoId, result -> {
+        resolveAudio(videoId, result -> {
             try {
+                // v1.8.7: stale check FIRST — the old code fired
+                // __fluteNativePlayResult and only then checked the
+                // guard, so a stale extraction still reached the web
+                // (the web ignored it by requestId, but the log made
+                // every rapid tap look like a double-load).
+                if (!requestId.equals(currentNativeRequestId)) {
+                    DiagnosticsLog.log("ENGINE", "stale extraction discarded for \"" + title + "\" (" + videoId + ")");
+                    return;
+                }
                 JSONObject out = new JSONObject();
                 out.put("requestId", requestId);
                 if (result.url != null && !result.url.isEmpty()) {
@@ -363,9 +417,6 @@ public class FluteBridge {
                             + " bitrate=" + result.bitrate + " — handing to ExoPlayer");
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
-                    // Stale-request guard: only the newest tap may start
-                    // playback (see currentNativeRequestId above).
-                    if (!requestId.equals(currentNativeRequestId)) return;
                     MainActivity a = activityRef.get();
                     if (a != null) {
                         a.playNative(result.url, title, artist, artworkUrl,
@@ -384,11 +435,20 @@ public class FluteBridge {
 
     /** Pre-resolve the next track's audio URL so ExoPlayer auto-advances.
      *  Silent on failure — the web side advances itself on
-     *  __fluteNativeEnded when no next track was queued. */
+     *  __fluteNativeEnded when no next track was queued.
+     *  v1.8.7: generation-guarded + cached — a stale extraction (the
+     *  pointer moved on while it was running) is discarded instead
+     *  of overwriting the next slot with the wrong track, and a
+     *  recently-resolved URL skips the ~1s extraction entirely. */
     @JavascriptInterface
     public void setNativeNextTrack(final String videoId, final String title, final String artist,
                                    final String artworkUrl, final long durationMs) {
-        NewPipeAudio.extractAudio(videoId, result -> {
+        final long gen = nextGen.incrementAndGet();
+        resolveAudio(videoId, result -> {
+            if (gen != nextGen.get()) {
+                DiagnosticsLog.log("ENGINE", "stale SET_NEXT discarded for \"" + videoId + "\"");
+                return;
+            }
             MainActivity a = activityRef.get();
             if (a != null && result.url != null && !result.url.isEmpty()) {
                 a.setNativeNext(result.url, title, artist, artworkUrl,
@@ -399,14 +459,41 @@ public class FluteBridge {
 
     /** v1.8.5: mirror of setNativeNextTrack for the PREVIOUS track —
      *  the [prev, current, next] window that makes Prev instant
-     *  instead of a ~1s re-extract. */
+     *  instead of a ~1s re-extract. v1.8.7: same generation guard +
+     *  cache as setNativeNextTrack. */
     @JavascriptInterface
     public void setNativePrevTrack(final String videoId, final String title, final String artist,
                                    final String artworkUrl, final long durationMs) {
-        NewPipeAudio.extractAudio(videoId, result -> {
+        final long gen = prevGen.incrementAndGet();
+        resolveAudio(videoId, result -> {
+            if (gen != prevGen.get()) {
+                DiagnosticsLog.log("ENGINE", "stale SET_PREV discarded for \"" + videoId + "\"");
+                return;
+            }
             MainActivity a = activityRef.get();
             if (a != null && result.url != null && !result.url.isEmpty()) {
                 a.setNativePrev(result.url, title, artist, artworkUrl,
+                        durationMs, videoId);
+            }
+        });
+    }
+
+    /** v1.8.7: mirror of setNativeNextTrack for the SECOND-next
+     *  track — the [prev, current, next, next2] window. A rapid
+     *  second Next tap seeks to an already-queued item instead of
+     *  falling back to a full re-extract + ACTION_PLAY teardown. */
+    @JavascriptInterface
+    public void setNativeNext2Track(final String videoId, final String title, final String artist,
+                                    final String artworkUrl, final long durationMs) {
+        final long gen = next2Gen.incrementAndGet();
+        resolveAudio(videoId, result -> {
+            if (gen != next2Gen.get()) {
+                DiagnosticsLog.log("ENGINE", "stale SET_NEXT2 discarded for \"" + videoId + "\"");
+                return;
+            }
+            MainActivity a = activityRef.get();
+            if (a != null && result.url != null && !result.url.isEmpty()) {
+                a.setNativeNext2(result.url, title, artist, artworkUrl,
                         durationMs, videoId);
             }
         });
@@ -424,6 +511,13 @@ public class FluteBridge {
     public void clearNativePrevTrack() {
         MainActivity a = activityRef.get();
         if (a != null) a.clearNativePrev();
+    }
+
+    /** v1.8.7: drop the queued second-next item. */
+    @JavascriptInterface
+    public void clearNativeNext2Track() {
+        MainActivity a = activityRef.get();
+        if (a != null) a.clearNativeNext2();
     }
 
     /**

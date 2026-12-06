@@ -573,6 +573,18 @@ public class MainActivity extends Activity {
         FlutePlaybackService.startSetPrev(this, url, title, artist, artworkUrl, videoId, userAgent);
     }
 
+    /** v1.8.7: hand the second-next track to the native player so a
+     *  rapid second Next tap seeks to an already-queued item. */
+    void setNativeNext2(String url, String title, String artist, String artworkUrl,
+                        long durationMs, String videoId) {
+        setNativeNext2(url, title, artist, artworkUrl, durationMs, videoId, null);
+    }
+
+    void setNativeNext2(String url, String title, String artist, String artworkUrl,
+                        long durationMs, String videoId, String userAgent) {
+        FlutePlaybackService.startSetNext2(this, url, title, artist, artworkUrl, videoId, userAgent);
+    }
+
     /** v1.8.5: drop the queued next / previous item (the track there
      *  was removed or reordered away on the web side). */
     void clearNativeNext() {
@@ -581,6 +593,11 @@ public class MainActivity extends Activity {
 
     void clearNativePrev() {
         FlutePlaybackService.startClearPrev(this);
+    }
+
+    /** v1.8.7: drop the queued second-next item. */
+    void clearNativeNext2() {
+        FlutePlaybackService.startClearNext2(this);
     }
 
     void pauseNative() {
