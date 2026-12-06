@@ -12,6 +12,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- v1.9.17: in-app updates — the app downloads its own new APK
+         and fires the system installer. Android 8+ additionally needs
+         the per-source "Install unknown apps" toggle, checked at
+         runtime via PackageManager.canRequestPackageInstalls(). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
@@ -92,6 +97,21 @@
                 <action android:name="com.flute.music.ACTION_PREV" />
             </intent-filter>
         </receiver>
+
+        <!-- v1.9.17: in-app updates — hands the downloaded APK to the
+             system installer as a content:// URI (a file:// URI is
+             refused since Android 7). Only the app's external
+             Downloads dir is shared, and only with grantUriPermissions
+             on the install intent. Not exported. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.flute.music.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

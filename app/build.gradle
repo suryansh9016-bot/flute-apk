@@ -38,8 +38,8 @@ android {
         // v1.6: native audio engine switches to NewPipeExtractor +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 27
-        versionName "1.8.9"
+        versionCode 28
+        versionName "1.8.10"
     }
 
     signingConfigs {
@@ -85,6 +85,11 @@ dependencies {
     implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
     // Added live 2026-12-03 (commit e49c128) — FlutePlaybackService / KeepAliveService use androidx.annotation.Nullable, build failed without this
     implementation 'androidx.annotation:annotation:1.8.2'
+    // v1.9.17: FileProvider for the in-app updater (FluteBridge hands
+    // the downloaded APK to the system installer as a content:// URI).
+    // 1.13.1 is the version Media3 1.4.1 already pulls in, so this
+    // explicit dep only pins what is already on the classpath.
+    implementation 'androidx.core:core:1.13.1'
     // v1.4: MediaSessionCompat + NotificationCompat.MediaStyle for the
     // real Android media-player notification in KeepAliveService.
     // (Media3's session is for the ExoPlayer path only; the web player

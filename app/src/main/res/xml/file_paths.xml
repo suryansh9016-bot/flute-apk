@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.9.17: FileProvider paths for the in-app updater — the
+     downloaded APK lives in the app's external Downloads dir
+     (getExternalFilesDir(DIRECTORY_DOWNLOADS)/flute-latest.apk). -->
+<paths>
+    <external-files-path name="apk" path="Download/" />
+</paths>

@@ -1,12 +1,26 @@
 package com.flute.music;
 
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.Settings;
 import android.webkit.JavascriptInterface;
+
+import androidx.core.content.FileProvider;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -739,6 +753,251 @@ public class FluteBridge {
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> FlutePlaybackService.setRepeatMode(mode));
+    }
+
+    // ------------------------------------------------------------------
+    // v1.9.17 — in-app updates. The site already updates itself (the
+    // app loads it), but the APK needs a download + install.
+    // version.json on the site is the source of truth; the web side
+    // only calls downloadAndInstallApk after verifying the file is
+    // reachable (HEAD 200 / ranged GET). DownloadManager does the
+    // download (system-managed, survives the app being backgrounded);
+    // the system installer does the install, which refuses a
+    // mismatched signature by itself — no own signature check needed.
+    // HTTPS only. The web side never blocks boot on this: every call
+    // here is async and every failure reports back through
+    // __fluteApkUpdateResult instead of throwing.
+    // ------------------------------------------------------------------
+
+    private static final String UPDATE_PREFS = "flute_update";
+    private static final String KEY_DOWNLOADED_VERSION = "downloaded_version_code";
+    private static final String APK_FILE_NAME = "flute-latest.apk";
+    private static final String FILE_PROVIDER_AUTHORITY = "com.flute.music.fileprovider";
+
+    private long updateDownloadId = -1;
+    private int pendingUpdateVersionCode = 0;
+    private BroadcastReceiver updateDownloadReceiver = null;
+
+    /** Installed APK version, from BuildConfig (buildConfig = true
+     *  in build.gradle). The web compares it with version.json. */
+    @JavascriptInterface
+    public int getVersionCode() {
+        return BuildConfig.VERSION_CODE;
+    }
+
+    @JavascriptInterface
+    public String getVersionName() {
+        return BuildConfig.VERSION_NAME;
+    }
+
+    /** versionCode of an already-downloaded update APK, or 0 when
+     *  none is downloaded (or the file is gone). The web offers
+     *  "Install" instead of "Download & install" when this matches
+     *  the latest versionCode. */
+    @JavascriptInterface
+    public int getDownloadedApkVersionCode() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a == null) return 0;
+            int code = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                    .getInt(KEY_DOWNLOADED_VERSION, 0);
+            File f = downloadedApkFile(a);
+            return (code > 0 && f != null && f.exists()) ? code : 0;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private File downloadedApkFile(Context ctx) {
+        File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        return dir == null ? null : new File(dir, APK_FILE_NAME);
+    }
+
+    /** Download the update APK and install it. Progress comes back
+     *  through window.__fluteApkUpdateResult(json {stage, error?}).
+     *  The unknown-sources gate is checked BEFORE downloading: on
+     *  Android 8+ the install is refused without it, so downloading
+     *  5 MB first would just waste the user's data. */
+    @JavascriptInterface
+    public void downloadAndInstallApk(final String url, final int versionCode) {
+        if (url == null || !url.toLowerCase(Locale.US).startsWith("https://")) {
+            sendUpdateResult("failed", "Only HTTPS downloads are allowed.");
+            return;
+        }
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            sendUpdateResult("failed", "Flute is not running.");
+            return;
+        }
+        pendingUpdateVersionCode = versionCode;
+        a.runOnUiThread(() -> startApkDownload(a, url));
+    }
+
+    private void startApkDownload(MainActivity a, String url) {
+        // Android 8+ (API 26): the per-source "Install unknown apps"
+        // toggle gates every install. canRequestPackageInstalls() is
+        // API 26+ so the SDK check is required (minSdk is 24).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !a.getPackageManager().canRequestPackageInstalls()) {
+            sendUpdateResult("needs-permission", null);
+            try {
+                Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + a.getPackageName()));
+                settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                a.startActivity(settings);
+            } catch (Exception ignored) {
+                // Settings screen failed to open — the web already
+                // shows the one-line explanation; the user can retry.
+            }
+            return;
+        }
+        try {
+            DownloadManager dm = (DownloadManager) a.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) {
+                sendUpdateResult("failed", "Downloads are unavailable on this device.");
+                return;
+            }
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            req.setTitle("Flute update");
+            req.setDescription("Downloading the latest Flute");
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalFilesDir(a, Environment.DIRECTORY_DOWNLOADS, APK_FILE_NAME);
+            req.setMimeType("application/vnd.android.package-archive");
+            updateDownloadId = dm.enqueue(req);
+            registerUpdateReceiver(a.getApplicationContext());
+            sendUpdateResult("downloading", null);
+        } catch (Exception e) {
+            sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
+        }
+    }
+
+    private void registerUpdateReceiver(final Context appCtx) {
+        if (updateDownloadReceiver != null) return;
+        updateDownloadReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                if (id != updateDownloadId) return;
+                unregisterUpdateReceiver(appCtx);
+                handleDownloadComplete(appCtx, id);
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        try {
+            // API 33+: dynamic receivers must declare an export flag.
+            // The DownloadManager broadcast is a system broadcast, so
+            // RECEIVER_NOT_EXPORTED is correct — it can still receive
+            // broadcasts from the system and from this app.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(updateDownloadReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                appCtx.registerReceiver(updateDownloadReceiver, filter);
+            }
+        } catch (Exception ignored) {
+            updateDownloadReceiver = null;
+        }
+    }
+
+    private void unregisterUpdateReceiver(Context ctx) {
+        if (updateDownloadReceiver == null) return;
+        try {
+            ctx.unregisterReceiver(updateDownloadReceiver);
+        } catch (Exception ignored) {
+        }
+        updateDownloadReceiver = null;
+    }
+
+    private void handleDownloadComplete(Context ctx, long id) {
+        try {
+            DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) {
+                sendUpdateResult("failed", "Downloads are unavailable on this device.");
+                return;
+            }
+            DownloadManager.Query query = new DownloadManager.Query().setFilterById(id);
+            Cursor cursor = dm.query(query);
+            int status = DownloadManager.STATUS_FAILED;
+            if (cursor != null) {
+                try {
+                    if (cursor.moveToFirst()) {
+                        status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                    }
+                } finally {
+                    cursor.close();
+                }
+            }
+            if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                sendUpdateResult("failed", "The download did not finish. Check your connection and try again.");
+                return;
+            }
+            // Remember which version this file is, so a later boot can
+            // offer "Install" without re-downloading.
+            MainActivity a = activityRef.get();
+            if (a != null && pendingUpdateVersionCode > 0) {
+                a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                        .edit().putInt(KEY_DOWNLOADED_VERSION, pendingUpdateVersionCode).apply();
+            }
+            // Fire the installer now when the app is in the
+            // foreground. From the background Android 10+ may block
+            // the launch (no visible window) — the failure falls
+            // through to "downloaded" and the user taps Install
+            // instead, which is a foreground gesture and always works.
+            if (!fireInstallIntent(ctx)) {
+                sendUpdateResult("downloaded", null);
+            } else {
+                sendUpdateResult("installing", null);
+            }
+        } catch (Exception e) {
+            sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
+        }
+    }
+
+    /** Fire the system installer for an already-downloaded update
+     *  (the "Install" button — a foreground user gesture). */
+    @JavascriptInterface
+    public void installDownloadedApk() {
+        MainActivity a = activityRef.get();
+        if (a == null) {
+            sendUpdateResult("failed", "Flute is not running.");
+            return;
+        }
+        a.runOnUiThread(() -> {
+            if (!fireInstallIntent(a)) {
+                sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
+            } else {
+                sendUpdateResult("installing", null);
+            }
+        });
+    }
+
+    /** ACTION_VIEW + FileProvider URI: the system installer opens
+     *  and verifies the APK itself — a build signed with a different
+     *  key is refused by Android, not by us. Returns false when the
+     *  file is missing or the launch was refused. */
+    private boolean fireInstallIntent(Context ctx) {
+        try {
+            File apk = downloadedApkFile(ctx);
+            if (apk == null || !apk.exists()) return false;
+            Uri uri = FileProvider.getUriForFile(ctx, FILE_PROVIDER_AUTHORITY, apk);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void sendUpdateResult(String stage, String error) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("stage", stage);
+            if (error != null) out.put("error", error);
+            callJs("window.__fluteApkUpdateResult && window.__fluteApkUpdateResult("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {
+        }
     }
 
     /** Play a resolved stream URL natively (ExoPlayer + foreground service). */
