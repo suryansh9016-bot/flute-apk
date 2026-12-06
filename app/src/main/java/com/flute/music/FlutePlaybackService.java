@@ -362,6 +362,47 @@ public class FlutePlaybackService extends MediaSessionService {
             return Futures.immediateFuture(
                     new SessionResult(SessionResult.RESULT_SUCCESS));
         }
+
+        // v1.9.18: headset / Bluetooth / external-controller Next under
+        // repeat-one must RESTART too. There is NO
+        // MediaSession.Callback.onSkipToNext in Media3 1.4.1 — a skip
+        // arrives as a PLAYER command instead: MediaSessionStub.
+        // seekToNextForControllerInfo queues COMMAND_SEEK_TO_NEXT
+        // (headset KEYCODE_MEDIA_NEXT, incl. double-tap-play/pause
+        // rewritten to NEXT, MediaSessionImpl.applyMediaButtonKeyEvent)
+        // and MediaSessionLegacyStub.onSkipToNext queues
+        // COMMAND_SEEK_TO_NEXT(_MEDIA_ITEM). Both go through
+        // MediaSessionStub.queueSessionTaskWithPlayerCommandForControllerInfo,
+        // which consults this callback and SKIPS the command when the
+        // result is not RESULT_SUCCESS — so restart here and deny the
+        // advance, and the player never moves on. The method is
+        // @Deprecated in 1.4.1 (MediaSession.java:1364) because the
+        // non-deprecated alternatives can only allow/deny a command,
+        // never redirect one — redirecting is exactly what this needs,
+        // hence the suppression. The notification/lockscreen Next
+        // never reaches here (custom command -> onNotificationNext)
+        // and the web's gapless advance calls player.seekToNextMediaItem
+        // directly, not through the session — both unaffected.
+        @Override
+        @SuppressWarnings("deprecation")
+        public int onPlayerCommandRequest(
+                MediaSession session, MediaSession.ControllerInfo controller,
+                int playerCommand) {
+            if ((playerCommand == Player.COMMAND_SEEK_TO_NEXT
+                    || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    && player != null
+                    && player.getRepeatMode() == Player.REPEAT_MODE_ONE
+                    && player.getCurrentMediaItem() != null) {
+                try {
+                    player.seekTo(0);
+                    player.play();
+                    DiagnosticsLog.log("NOTIF", "session next -> restart (repeat-one)");
+                } catch (Throwable ignored) {
+                }
+                return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+            }
+            return SessionResult.RESULT_SUCCESS;
+        }
     };
 
     /** Custom layout: prev (compact 0), play/pause (compact 1), next (compact 2).
@@ -532,6 +573,30 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void onNotificationNext() {
+        // v1.9.18: repeat-one manual Next RESTARTS the current song
+        // (user 2026-12-06: "even if i click next song start again").
+        // Media3 1.4.1 Player.java:1344-1348: REPEAT_MODE_ONE repeats
+        // the current item on natural end, but "Previous" and "Next"
+        // behave as in OFF mode — the native advance does NOT stop
+        // itself, so the service must check the mode first. Exactly
+        // one restart: seekTo(0) + play() on the current item, then
+        // return WITHOUT forwarding to the web (the web's next()
+        // would restart too, and only after the advance already
+        // moved). Guarded on a current item: after a YT fallback the
+        // native player was stopped and has no current item, so the
+        // tap falls through to forwardToWeb("next") and the web
+        // restarts the YT player instead.
+        try {
+            if (player != null
+                    && player.getRepeatMode() == Player.REPEAT_MODE_ONE
+                    && player.getCurrentMediaItem() != null) {
+                player.seekTo(0);
+                player.play();
+                DiagnosticsLog.log("NOTIF", "notification next -> restart (repeat-one)");
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             if (player != null && player.hasNextMediaItem()) {
                 // Next track already queued natively: instant advance;
