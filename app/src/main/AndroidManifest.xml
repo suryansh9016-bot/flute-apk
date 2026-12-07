@@ -18,6 +18,19 @@
          runtime via PackageManager.canRequestPackageInstalls(). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- v1.8.15 (BUG 3): Android 11+ package visibility — without
+         this the system installer is invisible to Flute, so the
+         ACTION_VIEW install intent cannot resolve
+         (ActivityNotFoundException) on API 30+. Declaring the intent
+         (not a package) keeps it working whatever installer the
+         device ships. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"

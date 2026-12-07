@@ -1,10 +1,12 @@
 package com.flute.music;
 
+import android.app.ActivityManager;
 import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -50,6 +52,10 @@ public class FluteBridge {
 
     FluteBridge(MainActivity activity) {
         this.activityRef = new WeakReference<>(activity);
+        // v1.8.15 (BUG 3): a download that outlived the process left
+        // no receiver behind — recover it (see
+        // recoverPendingUpdateDownload).
+        recoverPendingUpdateDownload(activity);
     }
 
     // ------------------------------------------------------------------
@@ -1138,6 +1144,14 @@ public class FluteBridge {
 
     private static final String UPDATE_PREFS = "flute_update";
     private static final String KEY_DOWNLOADED_VERSION = "downloaded_version_code";
+    /** v1.8.15 (BUG 3): the DownloadManager id + version of a download
+     *  still in flight, persisted at enqueue time. A dynamic receiver
+     *  dies with the process, so without this record a download that
+     *  finished while the app was dead could never be offered for
+     *  install (see recoverPendingUpdateDownload). Cleared once the
+     *  download reaches a terminal state in handleDownloadComplete. */
+    private static final String KEY_PENDING_DOWNLOAD_ID = "pending_download_id";
+    private static final String KEY_PENDING_VERSION = "pending_version_code";
     private static final String APK_FILE_NAME = "flute-latest.apk";
     private static final String FILE_PROVIDER_AUTHORITY = "com.flute.music.fileprovider";
 
@@ -1231,6 +1245,14 @@ public class FluteBridge {
             req.setDestinationInExternalFilesDir(a, Environment.DIRECTORY_DOWNLOADS, APK_FILE_NAME);
             req.setMimeType("application/vnd.android.package-archive");
             updateDownloadId = dm.enqueue(req);
+            // v1.8.15 (BUG 3): persist the id + version BEFORE the
+            // download can outlive us. The dynamic receiver below dies
+            // with the process (swipe-away, low-memory kill); only
+            // this record lets the next launch find the finished file
+            // and offer Install instead of a second download.
+            a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                    .putLong(KEY_PENDING_DOWNLOAD_ID, updateDownloadId)
+                    .putInt(KEY_PENDING_VERSION, pendingUpdateVersionCode).apply();
             registerUpdateReceiver(a.getApplicationContext());
             sendUpdateResult("downloading", null);
         } catch (Exception e) {
@@ -1294,21 +1316,40 @@ public class FluteBridge {
                 }
             }
             if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                // Terminal state (failed / cancelled) — drop the
+                // pending record so a later launch does not try to
+                // recover a download that will never finish.
+                ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_PENDING_DOWNLOAD_ID)
+                        .remove(KEY_PENDING_VERSION).apply();
                 sendUpdateResult("failed", "The download did not finish. Check your connection and try again.");
                 return;
             }
             // Remember which version this file is, so a later boot can
-            // offer "Install" without re-downloading.
-            MainActivity a = activityRef.get();
-            if (a != null && pendingUpdateVersionCode > 0) {
-                a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
-                        .edit().putInt(KEY_DOWNLOADED_VERSION, pendingUpdateVersionCode).apply();
+            // offer "Install" without re-downloading. Via ctx (not the
+            // activity): the activity may be gone by the time a
+            // backgrounded download completes, and the prefs file is
+            // the same either way. Clear the pending record too — this
+            // download is done.
+            SharedPreferences prefs = ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
+            SharedPreferences.Editor ed = prefs.edit();
+            if (pendingUpdateVersionCode > 0) {
+                ed.putInt(KEY_DOWNLOADED_VERSION, pendingUpdateVersionCode);
             }
-            // Fire the installer now when the app is in the
-            // foreground. From the background Android 10+ may block
-            // the launch (no visible window) — the failure falls
-            // through to "downloaded" and the user taps Install
-            // instead, which is a foreground gesture and always works.
+            ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
+            // Fire the installer only when the app is in the
+            // foreground. From the background Android 10+ SILENTLY
+            // drops startActivity() — no exception — so the old code
+            // reported "installing" while nothing opened, and the web
+            // sat on "Opening installer…" with the button disabled
+            // and no way back (the "downloads but never installs"
+            // report). Report "downloaded" instead: the card then
+            // offers Install, which is a foreground gesture and
+            // always works.
+            if (!isAppInForeground(ctx)) {
+                sendUpdateResult("downloaded", null);
+                return;
+            }
             if (!fireInstallIntent(ctx)) {
                 sendUpdateResult("downloaded", null);
             } else {
@@ -1341,6 +1382,7 @@ public class FluteBridge {
      *  and verifies the APK itself — a build signed with a different
      *  key is refused by Android, not by us. Returns false when the
      *  file is missing or the launch was refused. */
+    @SuppressWarnings("deprecation")
     private boolean fireInstallIntent(Context ctx) {
         try {
             File apk = downloadedApkFile(ctx);
@@ -1349,10 +1391,105 @@ public class FluteBridge {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            // v1.8.15 (BUG 3): Android 11+ package visibility — without
+            // the <queries> entry for this intent in the manifest the
+            // system installer is invisible to Flute, so startActivity
+            // throws ActivityNotFoundException on API 30+ (the user's
+            // phone). Check resolution first and fail as "not fired":
+            // the caller then reports "downloaded" and the card offers
+            // Install, instead of the old silent loss. With the
+            // <queries> entry this resolves on every installer.
+            if (intent.resolveActivity(ctx.getPackageManager()) == null) return false;
             ctx.startActivity(intent);
             return true;
         } catch (Exception ignored) {
             return false;
+        }
+    }
+
+    /** True only while our process has a resumed, visible activity.
+     *  A foreground service alone (music playing with the screen
+     *  locked) does NOT count — Android 10+ blocks activity launches
+     *  from that state just the same. Used by handleDownloadComplete
+     *  so a backgrounded completion never reports a phantom
+     *  "installing". */
+    private static boolean isAppInForeground(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null) return false;
+            int pid = android.os.Process.myPid();
+            for (ActivityManager.RunningAppProcessInfo p : procs) {
+                if (p.pid == pid) {
+                    return p.importance
+                            == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    /** v1.8.15 (BUG 3): recover a download that outlived the process.
+     *  Runs from the constructor (every cold start). If the persisted
+     *  download finished while we were dead, record its version so the
+     *  web offers Install; if it failed, drop the record; if it is
+     *  still running, re-arm the completion receiver for that id —
+     *  the old receiver died with the process and the broadcast would
+     *  otherwise go nowhere. */
+    private void recoverPendingUpdateDownload(MainActivity a) {
+        try {
+            SharedPreferences prefs = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
+            long id = prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1);
+            int version = prefs.getInt(KEY_PENDING_VERSION, 0);
+            if (id < 0) return;
+            DownloadManager dm = (DownloadManager) a.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) return;
+            Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id));
+            int status = DownloadManager.STATUS_FAILED;
+            if (cursor != null) {
+                try {
+                    if (cursor.moveToFirst()) {
+                        status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                    }
+                } finally {
+                    cursor.close();
+                }
+            }
+            SharedPreferences.Editor ed = prefs.edit();
+            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                if (version > 0) ed.putInt(KEY_DOWNLOADED_VERSION, version);
+                ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
+            } else if (status == DownloadManager.STATUS_FAILED) {
+                ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
+            } else {
+                // Still running / pending / paused — re-arm the
+                // receiver for this id (the old one died with the
+                // process) so completion still fires the installer.
+                updateDownloadId = id;
+                pendingUpdateVersionCode = version;
+                registerUpdateReceiver(a.getApplicationContext());
+            }
+        } catch (Exception ignored) {
+            // A failed recovery must never block launch; the user can
+            // just tap Download again.
+        }
+    }
+
+    /** MainActivity.onStart nudge: if an update APK is downloaded but
+     *  the install never fired (backgrounded completion, or the user
+     *  cancelled the installer and came back), tell the web the file
+     *  is ready so the card offers Install again instead of sitting
+     *  on "Opening installer…" with a disabled button. No-op unless a
+     *  downloaded version newer than the installed one is on disk. */
+    void notifyDownloadedUpdateIfReady() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a == null) return;
+            if (getDownloadedApkVersionCode() <= BuildConfig.VERSION_CODE) return;
+            sendUpdateResult("downloaded", null);
+        } catch (Exception ignored) {
         }
     }
 

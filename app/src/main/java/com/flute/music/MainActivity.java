@@ -75,6 +75,11 @@ public class MainActivity extends Activity {
     private BackgroundWebView webView;
     private boolean triedFallback = false;
 
+    /** v1.8.15 (BUG 3): keep the bridge so onStart can nudge the web
+     *  when a downloaded update is waiting (installer cancelled, or
+     *  the download finished while backgrounded). */
+    private FluteBridge fluteBridge;
+
     /** v1.7.5: the site gets up to 3 automatic retries (1s / 2s / 3s
      *  backoff) before the app admits defeat. A single transient
      *  main-frame failure on slow mobile data used to swap straight to
@@ -381,7 +386,8 @@ public class MainActivity extends Activity {
         // The bridge the web app talks to: window.FluteNative.play(...) etc.
         // Only exists inside this APK — in a browser the same site just
         // plays through <audio> as before.
-        webView.addJavascriptInterface(new FluteBridge(this), "FluteNative");
+        fluteBridge = new FluteBridge(this);
+        webView.addJavascriptInterface(fluteBridge, "FluteNative");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -1027,6 +1033,17 @@ public class MainActivity extends Activity {
         // drain any queued lockscreen command here too (pageReady
         // guards it: the page must already be loaded).
         drainPendingNativeCommand();
+        // v1.8.15 (BUG 3): returning from the installer (cancelled)
+        // or from a backgrounded download — offer Install again
+        // instead of leaving the update card stuck on "Opening
+        // installer…". pageReady guards it: on a cold start the
+        // boot check reads the same state from prefs instead.
+        try {
+            if (pageReady && fluteBridge != null) {
+                fluteBridge.notifyDownloadedUpdateIfReady();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

@@ -1847,18 +1847,57 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** v1.8.15 (BUG 1): the actions this service handles itself in
+     *  onStartCommand. Everything else — Media3 notification taps
+     *  (CUSTOM_NOTIFICATION_ACTION), media-button events, and any
+     *  future library intent — must reach the base class, whose
+     *  onStartCommand is @CallSuper and routes them to the session. */
+    private static boolean isFluteAction(String action) {
+        return ACTION_PLAY.equals(action)
+                || ACTION_SET_NEXT.equals(action)
+                || ACTION_SET_PREV.equals(action)
+                || ACTION_SET_NEXT2.equals(action)
+                || ACTION_PAUSE.equals(action)
+                || ACTION_RESUME.equals(action)
+                || ACTION_SEEK.equals(action)
+                || ACTION_STOP.equals(action);
+    }
+
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
-        // v1.8.14: MediaButtonReceiver (manifest) restarts this service
-        // with ACTION_MEDIA_BUTTON when a headset button is pressed
-        // while the session is idle. The base MediaSessionService
-        // onStartCommand is @CallSuper — it is the code that routes
-        // that intent to the session — and this override never called
-        // super, so without this forward the intent would die in
-        // `default:` below. Only media-button intents are forwarded;
-        // every other action keeps the existing handling (and
-        // START_STICKY) below.
-        if (intent != null && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
+        // v1.8.15 (BUG 1): every notification button was dead — Next,
+        // Back and Pause did nothing on 1.8.14, although the
+        // notification itself showed.
+        // ROOT CAUSE (verified against the real Media3 1.4.1 sources
+        // jar): a notification tap arrives as an intent with action
+        // "androidx.media3.session.CUSTOM_NOTIFICATION_ACTION"
+        // (DefaultActionFactory.ACTION_CUSTOM), data = the session URI,
+        // extras = the custom action string (e.g.
+        // "com.flute.music.ACTION_NEXT"). The ONLY code that turns
+        // that intent into an action is the base
+        // MediaSessionService.onStartCommand — it is @CallSuper and
+        // its custom-action branch calls
+        // MediaNotificationManager.onCustomAction -> provider
+        // .handleCustomCommand -> FluteNotificationProvider
+        // .handleNotificationAction -> onNotificationNext/Prev/Toggle.
+        // This override forwarded ONLY ACTION_MEDIA_BUTTON to super
+        // (v1.8.14, for the headset receiver), so a notification tap
+        // matched none of Flute's own actions, fell into `default:`
+        // below, and was silently dropped. The notification still
+        // showed — it is posted by the notification manager on
+        // playback state, not by onStartCommand — so the buttons were
+        // present-but-dead, not missing. Pause died exactly the same
+        // way as Next/Prev: all three are custom commands on this one
+        // path (there is no separate Pause route).
+        // FIX: any intent that is not one of Flute's own actions is
+        // forwarded to super (media-button intents included — the base
+        // routes those to the session too, and returns START_STICKY
+        // for anything it does not recognise, so the forward is safe
+        // for unknown actions). Flute's own actions keep the existing
+        // handling below; the base is a no-op for them (neither
+        // isMediaAction nor isCustomAction), so they stay owned here.
+        if (intent != null && intent.getAction() != null && !isFluteAction(intent.getAction())) {
+            DiagnosticsLog.log("NOTIF", "forwarding library intent to super: " + intent.getAction());
             try {
                 return super.onStartCommand(intent, flags, startId);
             } catch (Throwable ignored) {
