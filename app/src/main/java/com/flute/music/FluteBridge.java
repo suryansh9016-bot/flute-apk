@@ -789,10 +789,13 @@ public class FluteBridge {
      *  v1.8.7: generation-guarded + cached — a stale extraction (the
      *  pointer moved on while it was running) is discarded instead
      *  of overwriting the next slot with the wrong track, and a
-     *  recently-resolved URL skips the ~1s extraction entirely. */
+     *  recently-resolved URL skips the ~1s extraction entirely.
+     *  v1.8.13: optional 6th arg — the web queue entry's instance id,
+     *  threaded to the service so the MediaItem carries
+     *  videoId#instanceId (stacked copies of one song stay distinct). */
     @JavascriptInterface
     public void setNativeNextTrack(final String videoId, final String title, final String artist,
-                                   final String artworkUrl, final long durationMs) {
+                                   final String artworkUrl, final long durationMs, final String instanceId) {
         final long gen = nextGen.incrementAndGet();
         resolveAudio(videoId, result -> {
             if (gen != nextGen.get()) {
@@ -802,7 +805,7 @@ public class FluteBridge {
             MainActivity a = activityRef.get();
             if (a != null && result.url != null && !result.url.isEmpty()) {
                 a.setNativeNext(result.url, title, artist, artworkUrl,
-                        durationMs, videoId);
+                        durationMs, videoId, null, instanceId);
             }
         });
     }
@@ -810,10 +813,11 @@ public class FluteBridge {
     /** v1.8.5: mirror of setNativeNextTrack for the PREVIOUS track —
      *  the [prev, current, next] window that makes Prev instant
      *  instead of a ~1s re-extract. v1.8.7: same generation guard +
-     *  cache as setNativeNextTrack. */
+     *  cache as setNativeNextTrack. v1.8.13: 6th arg instanceId, same
+     *  as setNativeNextTrack. */
     @JavascriptInterface
     public void setNativePrevTrack(final String videoId, final String title, final String artist,
-                                   final String artworkUrl, final long durationMs) {
+                                   final String artworkUrl, final long durationMs, final String instanceId) {
         final long gen = prevGen.incrementAndGet();
         resolveAudio(videoId, result -> {
             if (gen != prevGen.get()) {
@@ -823,7 +827,7 @@ public class FluteBridge {
             MainActivity a = activityRef.get();
             if (a != null && result.url != null && !result.url.isEmpty()) {
                 a.setNativePrev(result.url, title, artist, artworkUrl,
-                        durationMs, videoId);
+                        durationMs, videoId, null, instanceId);
             }
         });
     }
@@ -831,10 +835,10 @@ public class FluteBridge {
     /** v1.8.7: mirror of setNativeNextTrack for the SECOND-next
      *  track — the [prev, current, next, next2] window. A rapid
      *  second Next tap seeks to an already-queued item instead of
-     *  falling back to a full re-extract + ACTION_PLAY teardown. */
+     *  falling back to a full re-extract + ACTION_PLAY teardown. v1.8.13: 6th arg instanceId, same as setNativeNextTrack. */
     @JavascriptInterface
     public void setNativeNext2Track(final String videoId, final String title, final String artist,
-                                    final String artworkUrl, final long durationMs) {
+                                    final String artworkUrl, final long durationMs, final String instanceId) {
         final long gen = next2Gen.incrementAndGet();
         resolveAudio(videoId, result -> {
             if (gen != next2Gen.get()) {
@@ -844,7 +848,7 @@ public class FluteBridge {
             MainActivity a = activityRef.get();
             if (a != null && result.url != null && !result.url.isEmpty()) {
                 a.setNativeNext2(result.url, title, artist, artworkUrl,
-                        durationMs, videoId);
+                        durationMs, videoId, null, instanceId);
             }
         });
     }

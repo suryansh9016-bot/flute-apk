@@ -237,20 +237,22 @@ public class KeepAliveService extends Service {
             // action below so the service at least stops itself.
         }
         if (intent == null) {
-            stopEverything();
-            return START_NOT_STICKY;
+            // v1.8.13: a null intent means the system restarted us after
+            // a kill — that is exactly when the service must SURVIVE,
+            // not stop itself. Only ACTION_STOP stops it.
+            return START_STICKY;
         }
         try {
             if (ACTION_STOP.equals(intent.getAction())) {
                 stopEverything();
-                return START_NOT_STICKY;
+                return START_STICKY;
             }
             if (ACTION_STATE.equals(intent.getAction())) {
                 // Pause/resume: only meaningful while a session exists.
                 if (mediaSession != null) {
                     setPlaying(intent.getBooleanExtra(EXTRA_PLAYING, false));
                 }
-                return START_NOT_STICKY;
+                return START_STICKY;
             }
             if (ACTION_START.equals(intent.getAction())) {
                 // Crash fix (2026-12-04, kept): ANY throw in a service
@@ -295,7 +297,7 @@ public class KeepAliveService extends Service {
         } catch (Throwable ignored) {
             // Never let onStartCommand itself throw.
         }
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     @Override

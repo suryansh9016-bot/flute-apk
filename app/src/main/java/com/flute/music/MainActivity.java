@@ -397,6 +397,12 @@ public class MainActivity extends Activity {
                     hideOfflineView();
                 }
                 deliverPendingSpotifyImports();
+                // v1.8.13 (BUG 1): a lockscreen command that arrived
+                // while the activity was gone was queued in the
+                // service — deliver it now that the web handlers
+                // exist. Only 'next' / 'prev-back' / 'toggle' ever
+                // land here (see FlutePlaybackService).
+                drainPendingNativeCommand();
             }
 
             @Override
@@ -545,6 +551,14 @@ public class MainActivity extends Activity {
     void playNative(String url, String title, String artist, String artworkUrl,
                     long durationMs, String videoId, String userAgent) {
         stopKeepAlive();
+        // v1.8.13 (BUG 1): keep the WebView reporting VISIBLE while
+        // native is the engine — without this, JS timers (queue save,
+        // progress, unlock re-sync) throttle on lock in native mode
+        // and the web loses track of the queue.
+        try {
+            if (webView != null) webView.setKeepVisible(true);
+        } catch (Exception ignored) {
+        }
         FlutePlaybackService.startPlay(this, url, title, artist, artworkUrl, videoId, userAgent);
         connectController();
     }
@@ -557,7 +571,14 @@ public class MainActivity extends Activity {
 
     void setNativeNext(String url, String title, String artist, String artworkUrl,
                        long durationMs, String videoId, String userAgent) {
-        FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId, userAgent);
+        setNativeNext(url, title, artist, artworkUrl, durationMs, videoId, userAgent, null);
+    }
+
+    /** v1.8.13: instanceId — the web queue entry's id, threaded to the
+     *  service so the MediaItem carries videoId#instanceId. */
+    void setNativeNext(String url, String title, String artist, String artworkUrl,
+                       long durationMs, String videoId, String userAgent, String instanceId) {
+        FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId, userAgent, instanceId);
     }
 
     /** v1.8.5: hand the previous track to the native player so Prev
@@ -570,7 +591,13 @@ public class MainActivity extends Activity {
 
     void setNativePrev(String url, String title, String artist, String artworkUrl,
                        long durationMs, String videoId, String userAgent) {
-        FlutePlaybackService.startSetPrev(this, url, title, artist, artworkUrl, videoId, userAgent);
+        setNativePrev(url, title, artist, artworkUrl, durationMs, videoId, userAgent, null);
+    }
+
+    /** v1.8.13: instanceId — see setNativeNext. */
+    void setNativePrev(String url, String title, String artist, String artworkUrl,
+                       long durationMs, String videoId, String userAgent, String instanceId) {
+        FlutePlaybackService.startSetPrev(this, url, title, artist, artworkUrl, videoId, userAgent, instanceId);
     }
 
     /** v1.8.7: hand the second-next track to the native player so a
@@ -582,7 +609,13 @@ public class MainActivity extends Activity {
 
     void setNativeNext2(String url, String title, String artist, String artworkUrl,
                         long durationMs, String videoId, String userAgent) {
-        FlutePlaybackService.startSetNext2(this, url, title, artist, artworkUrl, videoId, userAgent);
+        setNativeNext2(url, title, artist, artworkUrl, durationMs, videoId, userAgent, null);
+    }
+
+    /** v1.8.13: instanceId — see setNativeNext. */
+    void setNativeNext2(String url, String title, String artist, String artworkUrl,
+                        long durationMs, String videoId, String userAgent, String instanceId) {
+        FlutePlaybackService.startSetNext2(this, url, title, artist, artworkUrl, videoId, userAgent, instanceId);
     }
 
     /** v1.8.5: drop the queued next / previous item (the track there
@@ -628,6 +661,12 @@ public class MainActivity extends Activity {
         // Crash fix (2026-12-04): a bridge call must never kill the app.
         try {
             FlutePlaybackService.startStop(this);
+        } catch (Exception ignored) {
+        }
+        // v1.8.13 (BUG 1): native engine stopping — the WebView no
+        // longer needs to report VISIBLE (mirror of playNative).
+        try {
+            if (webView != null) webView.setKeepVisible(false);
         } catch (Exception ignored) {
         }
     }
@@ -745,8 +784,13 @@ public class MainActivity extends Activity {
             MediaItem item = mediaController != null
                     ? mediaController.getCurrentMediaItem() : null;
             if (item != null && item.mediaId != null) {
+                // v1.8.13: mediaId may be "videoId#instanceId" — strip
+                // it and pass the instance as the 2nd arg so the web
+                // lands on the right copy of a stacked song.
+                String vid = FlutePlaybackService.videoIdOf(item.mediaId);
+                String inst = FlutePlaybackService.instanceIdOf(item.mediaId);
                 callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
-                        + item.mediaId + "')");
+                        + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
             }
         }
 
@@ -781,6 +825,22 @@ public class MainActivity extends Activity {
             callJs("window.__fluteNativeProgress && window.__fluteNativeProgress("
                     + pos + "," + dur + ")");
         } catch (Exception ignored) {
+        }
+    }
+
+    /** v1.8.13: deliver a lockscreen command queued while the activity
+     *  was gone (FlutePlaybackService.queuePendingWebCommand). Only
+     *  runs once the page is ready — the web's __fluteNativeCommand
+     *  handler must exist, or the tap would vanish a second time. */
+    void drainPendingNativeCommand() {
+        try {
+            if (!pageReady) return;
+            String action = FlutePlaybackService.takePendingWebCommand();
+            if (action != null && !action.isEmpty()) {
+                DiagnosticsLog.log("NOTIF", "delivering queued lockscreen command: " + action);
+                onNotificationAction(action);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -941,10 +1001,8 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         // Reconnect after the app was stopped (e.g. screen locked and then
-        // unlocked): onStop disconnects the controller when native is NOT
-        // playing (v1.8.3 — it stays connected while native plays, so a
-        // track ending on the lock screen still advances), so reconnect
-        // here in the cases where it did disconnect.
+        // unlocked): v1.8.13 onStop no longer disconnects the controller
+        // at all, but a destroyed activity still needs a fresh bind here.
         // But ONLY when native playback is actually in use — binding the
         // controller starts FlutePlaybackService, and the current web app
         // never plays natively, so an unconditional bind would pointlessly
@@ -964,27 +1022,32 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         progressHandler.post(progressRunnable);
+        // v1.8.13 (BUG 1): a relaunch with SINGLE_TOP reuses the
+        // existing activity, so onPageFinished does NOT fire again —
+        // drain any queued lockscreen command here too (pageReady
+        // guards it: the page must already be loaded).
+        drainPendingNativeCommand();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        progressHandler.removeCallbacks(progressRunnable);
-        // v1.8.3: STALL FIX — only disconnect the controller when
-        // native is NOT playing. Disconnecting unconditionally (the old
-        // code) meant that with the phone locked, the native track's
-        // ENDED event fired into the void, the web never called next(),
-        // and playback sat stuck on the finished song until the user
-        // tapped notification Next (2026-12-05 stall log). While native
-        // is playing the service is alive and the bind is harmless;
-        // onStart reconnects in the cases where we did disconnect.
+        // v1.8.13 (BUG 1): NEVER disconnect the controller on lock.
+        // The v1.8.3 rule kept it only while sNativePlaying was true,
+        // but that flag is false during the ~1s extraction window, so
+        // a lock in that window still dropped the controller and the
+        // ENDED / TrackChanged events fired into the void. The bind is
+        // harmless while the service is alive, and onStart reconnects
+        // in the cases where the activity was truly destroyed.
+        // Progress callbacks are likewise kept while native is playing
+        // (removing them stopped position reports on lock).
         boolean nativePlaying = false;
         try {
             nativePlaying = FlutePlaybackService.isNativePlaying();
         } catch (Throwable ignored) {
         }
         if (!nativePlaying) {
-            disconnectController();
+            progressHandler.removeCallbacks(progressRunnable);
         }
     }
 

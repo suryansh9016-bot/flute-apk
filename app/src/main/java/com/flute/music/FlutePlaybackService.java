@@ -81,7 +81,56 @@ public class FlutePlaybackService extends MediaSessionService {
     public static final String EXTRA_ARTIST = "artist";
     public static final String EXTRA_ARTWORK = "artwork";
     public static final String EXTRA_VIDEO_ID = "videoId";
+    /** v1.8.13: the web queue ENTRY's instance id (one per placement —
+     *  the same song queued N times gets N ids). Carried in the
+     *  MediaItem.mediaId as "videoId#instanceId" (see toMediaItem) so
+     *  a TrackChanged can tell stacked copies apart; the bare videoId
+     *  is still the cache key and the advance-match key (see
+     *  videoIdOf). */
+    public static final String EXTRA_INSTANCE_ID = "instanceId";
     public static final String EXTRA_POSITION_MS = "positionMs";
+
+    /** v1.8.13: split a "videoId#instanceId" mediaId back into its
+     *  parts. Bare videoIds (old APKs, ACTION_PLAY items) pass
+     *  through unchanged. */
+    public static String videoIdOf(@Nullable String mediaId) {
+        if (mediaId == null) return "";
+        int hash = mediaId.indexOf('#');
+        return hash >= 0 ? mediaId.substring(0, hash) : mediaId;
+    }
+
+    public static String instanceIdOf(@Nullable String mediaId) {
+        if (mediaId == null) return "";
+        int hash = mediaId.indexOf('#');
+        return hash >= 0 ? mediaId.substring(hash + 1) : "";
+    }
+
+    /** v1.8.13: the mediaId an intent SHOULD produce — videoId, plus
+     *  #instanceId when the web supplied one. The SET_NEXT / SET_NEXT2
+     *  / SET_PREV dedup compares against this (not the bare videoId). */
+    private static String expectedMediaId(Intent intent) {
+        String videoId = intent.getStringExtra(EXTRA_VIDEO_ID);
+        if (videoId == null) return "";
+        String inst = intent.getStringExtra(EXTRA_INSTANCE_ID);
+        return (inst != null && !inst.isEmpty()) ? videoId + "#" + inst : videoId;
+    }
+
+    /** v1.8.13: a lockscreen command (Prev/Next/toggle) that arrived
+     *  while the activity was gone — queued here, the activity is
+     *  (re)launched, and MainActivity drains it from onPageFinished
+     *  once the web handlers exist. Without this the tap was silently
+     *  dropped (forwardToWeb / forwardEndedToWeb just returned). */
+    private static volatile String sPendingWebCommand = null;
+
+    public static void queuePendingWebCommand(String action) {
+        sPendingWebCommand = action;
+    }
+
+    public static String takePendingWebCommand() {
+        String action = sPendingWebCommand;
+        sPendingWebCommand = null;
+        return action;
+    }
 
     private ExoPlayer player;
     private MediaSession mediaSession;
@@ -204,7 +253,7 @@ public class FlutePlaybackService extends MediaSessionService {
             int nextIndex = current + 1;
             if (nextIndex < 0 || nextIndex >= s.player.getMediaItemCount()) return false;
             MediaItem next = s.player.getMediaItemAt(nextIndex);
-            if (next == null || !videoId.equals(next.mediaId)) {
+            if (next == null || !videoId.equals(videoIdOf(next.mediaId))) {
                 DiagnosticsLog.log("ENGINE", "advance NEXT miss: expected " + videoId
                         + " but slot holds " + (next == null ? "(null)" : next.mediaId));
                 return false;
@@ -233,7 +282,11 @@ public class FlutePlaybackService extends MediaSessionService {
             if (item == null) return null;
             org.json.JSONObject out = new org.json.JSONObject();
             out.put("playing", s.player.isPlaying());
-            out.put("videoId", item.mediaId == null ? "" : item.mediaId);
+            out.put("videoId", videoIdOf(item.mediaId));
+            // v1.8.13: the current item's queue-entry instance id, so
+            // the web boot re-sync lands on the right copy of a
+            // stacked song (empty on old items / old web calls).
+            out.put("instanceId", instanceIdOf(item.mediaId));
             out.put("title", item.mediaMetadata != null && item.mediaMetadata.title != null
                     ? item.mediaMetadata.title.toString() : "");
             out.put("artist", item.mediaMetadata != null && item.mediaMetadata.artist != null
@@ -279,7 +332,7 @@ public class FlutePlaybackService extends MediaSessionService {
             int prevIndex = current - 1;
             if (prevIndex < 0 || prevIndex >= s.player.getMediaItemCount()) return false;
             MediaItem prev = s.player.getMediaItemAt(prevIndex);
-            if (prev == null || !videoId.equals(prev.mediaId)) {
+            if (prev == null || !videoId.equals(videoIdOf(prev.mediaId))) {
                 DiagnosticsLog.log("ENGINE", "advance PREV miss: expected " + videoId
                         + " but slot holds " + (prev == null ? "(null)" : prev.mediaId));
                 return false;
@@ -523,6 +576,36 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
             }
             DiagnosticsLog.log("STATE", "native transition to " + id + " reason=" + reasonName);
+            // v1.8.13 (BUG 1): TrackChanged backstop — the service's own
+            // transition is the one event that ALWAYS fires when the
+            // native playlist moves, even with the phone locked and the
+            // controller disconnected. Mirror forwardEndedToWeb: when
+            // the controller is connected it already reports the move
+            // to the web (MainActivity controllerListener), so firing
+            // here too would double-deliver; with it disconnected this
+            // is the only path, and without it a lockscreen auto-advance
+            // left the web pointer on the finished song. REPEAT and
+            // PLAYLIST_CHANGED are not moves to a new track (repeat-one
+            // restarts the same song; a playlist rebuild is followed by
+            // its own seek), so only AUTO / SEEK forward.
+            if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
+                    && mediaItem != null && mediaItem.mediaId != null
+                    && !MainActivity.isControllerConnected()) {
+                try {
+                    MainActivity a = MainActivity.getCurrent();
+                    if (a != null) {
+                        String vid = videoIdOf(mediaItem.mediaId);
+                        String inst = instanceIdOf(mediaItem.mediaId);
+                        DiagnosticsLog.log("STATE", "native transition backstop -> web TrackChanged " + vid + " (no controller)");
+                        a.callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
+                                + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
+                    } else {
+                        DiagnosticsLog.log("STATE", "native transition backstop skipped — no activity");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
         }
     };
 
@@ -552,7 +635,12 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             MainActivity a = MainActivity.getCurrent();
             if (a == null) {
-                DiagnosticsLog.log("STATE", "native ENDED backstop skipped — no activity");
+                // v1.8.13 (BUG 1): don't drop the command — queue it
+                // and relaunch the activity; MainActivity drains it
+                // from onPageFinished once the web handlers exist.
+                DiagnosticsLog.log("STATE", "native ENDED backstop: no activity — queueing next + relaunching");
+                queuePendingWebCommand("next");
+                relaunchActivity();
                 return;
             }
             if (MainActivity.isControllerConnected()) {
@@ -561,6 +649,18 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             DiagnosticsLog.log("STATE", "native ENDED backstop -> web next (no controller)");
             a.onNotificationAction("next");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** v1.8.13: bring the activity back (lockscreen command with the
+     *  activity gone) — SINGLE_TOP so an existing instance is reused
+     *  rather than stacked. */
+    private void relaunchActivity() {
+        try {
+            Intent i = new Intent(this, MainActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(i);
         } catch (Throwable ignored) {
         }
     }
@@ -667,7 +767,16 @@ public class FlutePlaybackService extends MediaSessionService {
     private void forwardToWeb(String action) {
         try {
             MainActivity a = MainActivity.getCurrent();
-            if (a != null) a.onNotificationAction(action);
+            if (a != null) {
+                a.onNotificationAction(action);
+            } else {
+                // v1.8.13 (BUG 1): a lockscreen Prev/Next/toggle with
+                // the activity gone used to vanish silently — queue it
+                // and relaunch; MainActivity drains it onPageFinished.
+                DiagnosticsLog.log("NOTIF", "notification " + action + " — no activity, queueing + relaunching");
+                queuePendingWebCommand(action);
+                relaunchActivity();
+            }
         } catch (Throwable ignored) {
         }
         DiagnosticsLog.log("NOTIF", "notification " + action + " -> web");
@@ -839,10 +948,18 @@ public class FlutePlaybackService extends MediaSessionService {
 
     public static void startSetNext(Context ctx, String url, String title, String artist,
                                     String artworkUrl, String videoId, String userAgent) {
+        startSetNext(ctx, url, title, artist, artworkUrl, videoId, userAgent, null);
+    }
+
+    /** v1.8.13: instanceId threads the web queue entry's id through
+     *  so toMediaItem can stamp it on the MediaItem (videoId#id). */
+    public static void startSetNext(Context ctx, String url, String title, String artist,
+                                    String artworkUrl, String videoId, String userAgent, String instanceId) {
         if (!sNativePlaying) return; // native never started: nothing to queue
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
+        if (instanceId != null && !instanceId.isEmpty()) i.putExtra(EXTRA_INSTANCE_ID, instanceId);
         safeStartService(ctx, i);
     }
 
@@ -855,10 +972,17 @@ public class FlutePlaybackService extends MediaSessionService {
 
     public static void startSetPrev(Context ctx, String url, String title, String artist,
                                     String artworkUrl, String videoId, String userAgent) {
+        startSetPrev(ctx, url, title, artist, artworkUrl, videoId, userAgent, null);
+    }
+
+    /** v1.8.13: instanceId — see startSetNext. */
+    public static void startSetPrev(Context ctx, String url, String title, String artist,
+                                    String artworkUrl, String videoId, String userAgent, String instanceId) {
         if (!sNativePlaying) return; // native never started: nothing to queue
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_PREV);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
+        if (instanceId != null && !instanceId.isEmpty()) i.putExtra(EXTRA_INSTANCE_ID, instanceId);
         safeStartService(ctx, i);
     }
 
@@ -871,10 +995,17 @@ public class FlutePlaybackService extends MediaSessionService {
 
     public static void startSetNext2(Context ctx, String url, String title, String artist,
                                      String artworkUrl, String videoId, String userAgent) {
+        startSetNext2(ctx, url, title, artist, artworkUrl, videoId, userAgent, null);
+    }
+
+    /** v1.8.13: instanceId — see startSetNext. */
+    public static void startSetNext2(Context ctx, String url, String title, String artist,
+                                     String artworkUrl, String videoId, String userAgent, String instanceId) {
         if (!sNativePlaying) return; // native never started: nothing to queue
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT2);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
+        if (instanceId != null && !instanceId.isEmpty()) i.putExtra(EXTRA_INSTANCE_ID, instanceId);
         safeStartService(ctx, i);
     }
 
@@ -1057,9 +1188,15 @@ public class FlutePlaybackService extends MediaSessionService {
                                 // v1.8.5: skip when the slot already holds
                                 // this track — a repeat call must not
                                 // re-extract or touch a buffered item.
+                                // v1.8.13: dedup by INSTANCE (the full
+                                // mediaId, videoId#instanceId), not the
+                                // bare videoId — the same song stacked
+                                // twice is two different entries, and
+                                // the slot must be rewritten when the
+                                // pointer moves from copy 1 to copy 2.
                                 MediaItem existing = player.getMediaItemAt(target);
                                 if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
-                                        && intent.getStringExtra(EXTRA_VIDEO_ID).equals(existing.mediaId)) {
+                                        && expectedMediaId(intent).equals(existing.mediaId)) {
                                     DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
                                 }
@@ -1113,7 +1250,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             if (target < player.getMediaItemCount()) {
                                 MediaItem existing = player.getMediaItemAt(target);
                                 if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
-                                        && intent.getStringExtra(EXTRA_VIDEO_ID).equals(existing.mediaId)) {
+                                        && expectedMediaId(intent).equals(existing.mediaId)) {
                                     DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
                                 }
@@ -1166,7 +1303,9 @@ public class FlutePlaybackService extends MediaSessionService {
                                 player.addMediaItem(0, item);
                             } else {
                                 MediaItem existing = player.getMediaItemAt(current - 1);
-                                if (existing != null && videoId != null && videoId.equals(existing.mediaId)) {
+                                // v1.8.13: instance-aware dedup, same as
+                                // SET_NEXT (see above).
+                                if (existing != null && videoId != null && expectedMediaId(intent).equals(existing.mediaId)) {
                                     DiagnosticsLog.log("ENGINE", "SET_PREV skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
                                 }
@@ -1207,7 +1346,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
             }
         }
-        return super.onStartCommand(intent, flags, startId);
+        // v1.8.13: START_STICKY — if the system kills the service
+        // (memory pressure on lock), Android restarts it so playback
+        // survives; the old super.onStartCommand default was
+        // START_STICKY_COMPATIBILITY, which does not restart a service
+        // killed while its process is gone.
+        return START_STICKY;
     }
 
     @Nullable
@@ -1222,7 +1366,12 @@ public class FlutePlaybackService extends MediaSessionService {
             meta.setArtworkUri(Uri.parse(artwork));
         }
         return new MediaItem.Builder()
-                .setMediaId(intent.getStringExtra(EXTRA_VIDEO_ID))
+                // v1.8.13: mediaId carries the queue-entry instance id
+                // ("videoId#instanceId") so TrackChanged can tell
+                // stacked copies of one song apart. The cache key
+                // below stays the BARE videoId (signed-URL-proof,
+                // shared across copies — the audio bytes are identical).
+                .setMediaId(expectedMediaId(intent))
                 .setUri(Uri.parse(url))
                 // v1.8.12: OFFLINE CACHE KEY. setCustomCacheKey exists
                 // in 1.4.1 (MediaItem.java:412-415, @UnstableApi,
