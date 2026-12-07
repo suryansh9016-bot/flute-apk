@@ -368,8 +368,16 @@ public class FlutePlaybackService extends MediaSessionService {
      * "artworkUrl","durationMs"}],"index":n,"positionMs":ms}.
      * The queue REPLACES the stored one wholesale (the web is the
      * author; this side never merges), the index is clamped into
-     * range, and the result is persisted at once. A fresh sync
-     * invalidates any in-flight native advance (generation bump).
+     * range, and the result is persisted at once. Entries with an
+     * empty videoId are KEPT as placeholders, never dropped:
+     * unresolved imported / Spotify tracks ride the web queue with
+     * videoId '' so the index never shifts (see
+     * buildNativeQueuePayload), so dropping them here would shorten
+     * the native queue, misplace the pointer, and let sync-back
+     * overwrite the web queue with the truncated one. Placeholders
+     * are skipped at PLAY time instead (see findPlayableIndexLocked
+     * / playQueueEntryAt). A fresh sync invalidates any in-flight
+     * native advance (generation bump).
      * positionMs is NOT applied here — the web sends it so the state
      * JSON can echo the pointer; seeking is the web's play path, and
      * a mid-song sync must never yank the playhead. Must be called
@@ -386,7 +394,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject e = arr.optJSONObject(i);
                     if (e == null) continue;
-                    if (e.optString("videoId", "").isEmpty()) continue;
+                    // v1.8.14 fix: empty-videoId placeholders are KEPT
+                    // (see doc above) — never skip them here.
                     next.add(copyQueueEntry(e));
                 }
             }
@@ -425,7 +434,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject e = arr.optJSONObject(i);
                     if (e == null) continue;
-                    if (e.optString("videoId", "").isEmpty()) continue;
+                    // v1.8.14 fix: empty-videoId placeholders are KEPT
+                    // (see syncNativeQueue doc) so a restore keeps the
+                    // exact length + index the web synced.
                     restored.add(copyQueueEntry(e));
                 }
             }
@@ -483,36 +494,63 @@ public class FlutePlaybackService extends MediaSessionService {
         });
     }
 
+    /** v1.8.14 fix: first PLAYABLE index at-or-after `start`,
+     *  stepping by `step` (+1 forward, -1 backward). Caller MUST
+     *  hold sNativeQueueLock. Unresolved imported / Spotify tracks
+     *  ride the queue as empty-videoId placeholders (the web sends
+     *  them so the index never shifts); they are skipped HERE, never
+     *  removed, so the stored length and index always match the
+     *  web's. -1 when there is none — a bounded scan, so an
+     *  all-placeholder queue stops cleanly instead of looping. */
+    private static int findPlayableIndexLocked(int start, int step) {
+        if (step == 0) step = 1;
+        for (int i = start; i >= 0 && i < sNativeQueue.size(); i += step) {
+            JSONObject e = sNativeQueue.get(i);
+            if (e != null && !e.optString("videoId", "").isEmpty()) return i;
+        }
+        return -1;
+    }
+
     /**
      * v1.8.14: play queue entry `targetIndex` natively — resolve its
      * stream URL (background thread, see resolveQueueStream), then
      * replace the player playlist with that one item and play it.
-     * The pointer is stored + persisted BEFORE playback starts, so a
-     * kill mid-extraction still leaves the right index behind. The
-     * window is deliberately NOT rebuilt here: the window is a
-     * pre-warm hint the web re-sends, and rebuilding it from a
-     * half-synced state is what used to misplace tracks; the next
-     * advance resolves from the cache instead (see
-     * prewarmNextQueueEntry). A stale resolve (generation moved on)
-     * or a failed extraction plays nothing and forwards nothing —
-     * the web is never asked to rescue a native advance. Must be
-     * called on the main thread (the resolve callback is main-thread,
-     * so all player calls inside it are safe).
+     * `step` is the skip direction (+1 forward, -1 backward): when
+     * the target entry is an unplayable empty-videoId placeholder,
+     * the first PLAYABLE entry in that direction plays instead
+     * (findPlayableIndexLocked) — the placeholder stays in the
+     * stored queue and the stored pointer lands on the entry
+     * actually played, which sync-back then reports to the web.
+     * With no playable entry in that direction nothing plays and
+     * nothing is forwarded. The pointer is stored + persisted
+     * BEFORE playback starts, so a kill mid-extraction still leaves
+     * the right index behind. The window is deliberately NOT rebuilt
+     * here: the window is a pre-warm hint the web re-sends, and
+     * rebuilding it from a half-synced state is what used to
+     * misplace tracks; the next advance resolves from the cache
+     * instead (see prewarmNextQueueEntry). A stale resolve
+     * (generation moved on) or a failed extraction plays nothing
+     * and forwards nothing — the web is never asked to rescue a
+     * native advance. Must be called on the main thread (the resolve
+     * callback is main-thread, so all player calls inside it are
+     * safe).
      */
-    private void playQueueEntryAt(final int targetIndex) {
+    private void playQueueEntryAt(final int targetIndex, final int step) {
         final JSONObject entry;
+        final int playableIndex;
         final long gen;
         synchronized (sNativeQueueLock) {
-            if (targetIndex < 0 || targetIndex >= sNativeQueue.size()) {
-                DiagnosticsLog.log("NOTIF", "native advance skipped — index "
-                        + targetIndex + " out of queue (size " + sNativeQueue.size() + ")");
+            playableIndex = findPlayableIndexLocked(targetIndex, step);
+            if (playableIndex < 0) {
+                DiagnosticsLog.log("NOTIF", "native advance skipped — no playable entry from index "
+                        + targetIndex + " (queue size " + sNativeQueue.size() + ")");
                 return;
             }
-            entry = sNativeQueue.get(targetIndex);
+            entry = sNativeQueue.get(playableIndex);
             gen = sNativeAdvanceGen.incrementAndGet();
         }
         final String videoId = entry.optString("videoId", "");
-        if (videoId.isEmpty()) return;
+        if (videoId.isEmpty()) return; // unreachable — findPlayableIndexLocked guarantees non-empty
         if (player == null) {
             DiagnosticsLog.log("NOTIF", "native advance skipped — no player");
             return;
@@ -534,7 +572,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 MediaItem item = toMediaItem(result.url, entry);
                 if (item == null) return;
                 synchronized (sNativeQueueLock) {
-                    sNativeQueueIndex = targetIndex;
+                    sNativeQueueIndex = playableIndex;
                     persistNativeQueueLocked(getApplicationContext());
                 }
                 player.setMediaItems(Collections.singletonList(item),
@@ -543,9 +581,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 player.play();
                 DiagnosticsLog.log("ENGINE", "native advance PLAY \""
                         + entry.optString("title", "") + "\" (" + videoId
-                        + ") index=" + targetIndex);
+                        + ") index=" + playableIndex);
                 notifyTrackChangedIfNoController(entry);
-                prewarmNextQueueEntry(targetIndex + 1);
+                prewarmNextQueueEntry(playableIndex + 1);
             } catch (Throwable t) {
                 DiagnosticsLog.log("ENGINE", "native advance failed: " + t);
             }
@@ -555,13 +593,16 @@ public class FlutePlaybackService extends MediaSessionService {
     /** v1.8.14: fire-and-forget pre-warm of the entry AFTER the one
      *  that just started — its URL lands in StreamUrlCache, so the
      *  next native advance is a cache hit instead of a ~1s
-     *  extraction. The result is only ever cached, never played. */
+     *  extraction. The result is only ever cached, never played.
+     *  Empty-videoId placeholders are skipped forward to the next
+     *  playable entry (findPlayableIndexLocked). */
     private void prewarmNextQueueEntry(final int index) {
         try {
             final String videoId;
             synchronized (sNativeQueueLock) {
-                if (index < 0 || index >= sNativeQueue.size()) return;
-                videoId = sNativeQueue.get(index).optString("videoId", "");
+                int playable = findPlayableIndexLocked(index, +1);
+                if (playable < 0) return;
+                videoId = sNativeQueue.get(playable).optString("videoId", "");
             }
             if (videoId.isEmpty()) return;
             if (StreamUrlCache.get(videoId) != null) return;
@@ -894,13 +935,14 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (sNativeQueueSynced) {
                     int target;
                     synchronized (sNativeQueueLock) {
-                        target = sNativeQueueIndex + 1;
-                        if (target >= sNativeQueue.size()) {
+                        // v1.8.14 fix: next PLAYABLE entry — placeholders skipped.
+                        target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+                        if (target < 0) {
                             DiagnosticsLog.log("NOTIF", "session next — end of native queue, doing nothing");
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                         }
                     }
-                    playQueueEntryAt(target);
+                    playQueueEntryAt(target, +1);
                     return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                 }
                 return SessionResult.RESULT_SUCCESS;
@@ -920,13 +962,14 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     int target;
                     synchronized (sNativeQueueLock) {
-                        target = sNativeQueueIndex - 1;
+                        // v1.8.14 fix: previous PLAYABLE entry — placeholders skipped backward.
+                        target = findPlayableIndexLocked(sNativeQueueIndex - 1, -1);
                         if (target < 0) {
                             DiagnosticsLog.log("NOTIF", "session prev — start of native queue, doing nothing");
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                         }
                     }
-                    playQueueEntryAt(target);
+                    playQueueEntryAt(target, -1);
                     return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                 }
                 return SessionResult.RESULT_SUCCESS;
@@ -1105,22 +1148,29 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (sNativeQueue.isEmpty()) return;
                     idx = sNativeQueueIndex;
                 }
-                playQueueEntryAt(idx);
+                playQueueEntryAt(idx, +1);
                 return;
             }
             int target;
             synchronized (sNativeQueueLock) {
-                if (sNativeQueueIndex + 1 < sNativeQueue.size()) {
-                    target = sNativeQueueIndex + 1;
-                } else if (sRepeatAll && !sNativeQueue.isEmpty()) {
-                    target = 0;
-                    DiagnosticsLog.log("STATE", "native ENDED -> wrap to index 0 (repeat-all)");
-                } else {
+                // v1.8.14 fix: advance to the next PLAYABLE entry —
+                // empty-videoId placeholders are skipped, never
+                // removed. Repeat-all wraps to the first playable
+                // entry, not blindly to index 0 (index 0 may itself
+                // be a placeholder).
+                target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+                if (target < 0 && sRepeatAll && !sNativeQueue.isEmpty()) {
+                    target = findPlayableIndexLocked(0, +1);
+                    if (target >= 0) {
+                        DiagnosticsLog.log("STATE", "native ENDED -> wrap to index " + target + " (repeat-all)");
+                    }
+                }
+                if (target < 0) {
                     DiagnosticsLog.log("STATE", "native ENDED — end of queue, stopping (no web forward)");
                     return;
                 }
             }
-            playQueueEntryAt(target);
+            playQueueEntryAt(target, +1);
         } catch (Throwable ignored) {
         }
     }
@@ -1191,21 +1241,23 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     idx = sNativeQueueIndex;
                 }
-                playQueueEntryAt(idx);
+                playQueueEntryAt(idx, +1);
                 return;
             }
         } catch (Throwable ignored) {
         }
         int target;
         synchronized (sNativeQueueLock) {
-            if (sNativeQueueIndex + 1 >= sNativeQueue.size()) {
+            // v1.8.14 fix: next PLAYABLE entry — empty-videoId
+            // placeholders are skipped, never removed.
+            target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+            if (target < 0) {
                 DiagnosticsLog.log("NOTIF", "notification next — end of native queue, doing nothing (size "
                         + sNativeQueue.size() + ", index " + sNativeQueueIndex + ")");
                 return;
             }
-            target = sNativeQueueIndex + 1;
         }
-        playQueueEntryAt(target);
+        playQueueEntryAt(target, +1);
     }
 
     private void onNotificationPrev() {
@@ -1226,14 +1278,16 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         int target;
         synchronized (sNativeQueueLock) {
-            if (sNativeQueueIndex - 1 < 0) {
+            // v1.8.14 fix: previous PLAYABLE entry — empty-videoId
+            // placeholders are skipped backward, never removed.
+            target = findPlayableIndexLocked(sNativeQueueIndex - 1, -1);
+            if (target < 0) {
                 DiagnosticsLog.log("NOTIF", "notification prev — start of native queue, doing nothing (index "
                         + sNativeQueueIndex + ")");
                 return;
             }
-            target = sNativeQueueIndex - 1;
         }
-        playQueueEntryAt(target);
+        playQueueEntryAt(target, -1);
     }
 
     /**
