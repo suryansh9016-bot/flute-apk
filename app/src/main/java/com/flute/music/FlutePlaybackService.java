@@ -36,7 +36,10 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -260,6 +263,23 @@ public class FlutePlaybackService extends MediaSessionService {
      *  of letting the slower one win and play the wrong track. Same
      *  discipline as the bridge's nextGen / prevGen / next2Gen. */
     private static final AtomicLong sNativeAdvanceGen = new AtomicLong(0);
+    /** v1.8.14: the InnerTube client for the native radio refill
+     *  (tryNativeRadioRefill). A dedicated instance — FluteBridge
+     *  owns its own, and the service must fetch radio when the
+     *  WebView is dead, so it cannot borrow the bridge's. Cheap to
+     *  construct (a cached thread pool + a main-thread handler, no
+     *  network in the constructor). */
+    private static final InnerTubeClient sRadioClient = new InnerTubeClient();
+
+    /** v1.8.14: count of entries with a non-empty videoId
+     *  (placeholders excluded). Caller MUST hold sNativeQueueLock. */
+    private static int countPlayableLocked() {
+        int n = 0;
+        for (JSONObject e : sNativeQueue) {
+            if (e != null && !e.optString("videoId", "").isEmpty()) n++;
+        }
+        return n;
+    }
 
     /** v1.8.9: set the native repeat mode ('one' -> REPEAT_MODE_ONE,
      *  anything else -> OFF). Safe before the player exists — the mode
@@ -1129,10 +1149,14 @@ public class FlutePlaybackService extends MediaSessionService {
      * restarts the current song (defensive — REPEAT_MODE_ONE normally
      * loops inside ExoPlayer and ENDED never fires); otherwise the
      * next queue entry plays; at the end of the queue repeat-all
-     * wraps to index 0, and anything else simply stops — the web is
-     * never asked. With no synced queue there is nothing to advance
-     * to, so playback stops here too (the old forward-to-web fallback
-     * is gone by design: it is the path proven broken on 1.8.13).
+     * wraps to index 0 — except a queue with <=1 playable entry,
+     * where the wrap would loop the same song forever, so radio is
+     * built first (web v1.9.21 parity) — and anything else fetches
+     * RDAMVM radio for the song that just ended instead of stopping
+     * (tryNativeRadioRefill). The web is never asked. With no synced
+     * queue there is nothing to advance to, so playback stops here
+     * too (the old forward-to-web fallback is gone by design: it is
+     * the path proven broken on 1.8.13).
      */
     private void handleNativeEnded() {
         try {
@@ -1152,6 +1176,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             int target;
+            boolean tryRefill = false;
             synchronized (sNativeQueueLock) {
                 // v1.8.14 fix: advance to the next PLAYABLE entry —
                 // empty-videoId placeholders are skipped, never
@@ -1160,19 +1185,176 @@ public class FlutePlaybackService extends MediaSessionService {
                 // be a placeholder).
                 target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
                 if (target < 0 && sRepeatAll && !sNativeQueue.isEmpty()) {
-                    target = findPlayableIndexLocked(0, +1);
-                    if (target >= 0) {
-                        DiagnosticsLog.log("STATE", "native ENDED -> wrap to index " + target + " (repeat-all)");
+                    // v1.8.14: a queue with <=1 playable entry has
+                    // nothing to loop through — wrapping replays the
+                    // same song, so repeat-all looks exactly like
+                    // repeat-one (web v1.9.21 fixed this by building
+                    // radio here instead; the native wrap bypasses
+                    // that fix). Build the session with radio; if
+                    // the fetch cannot start, fall through to the
+                    // wrap below.
+                    if (countPlayableLocked() <= 1) {
+                        tryRefill = true;
+                    } else {
+                        target = findPlayableIndexLocked(0, +1);
+                        if (target >= 0) {
+                            DiagnosticsLog.log("STATE", "native ENDED -> wrap to index " + target + " (repeat-all)");
+                        }
                     }
                 }
-                if (target < 0) {
-                    DiagnosticsLog.log("STATE", "native ENDED — end of queue, stopping (no web forward)");
-                    return;
+                if (target < 0 && !tryRefill) {
+                    // End of queue with no wrap: try the radio
+                    // refill (outside the lock, below). If it
+                    // cannot start, playback stops here, as today.
+                    tryRefill = true;
                 }
+            }
+            if (tryRefill) {
+                if (tryNativeRadioRefill()) return;
+                // No refill started — keep today's behaviour:
+                // repeat-all wraps, anything else stops.
+                if (sRepeatAll && !sNativeQueue.isEmpty() && wrapRepeatAll()) return;
+                DiagnosticsLog.log("STATE", "native ENDED — end of queue, stopping (no web forward)");
+                return;
             }
             playQueueEntryAt(target, +1);
         } catch (Throwable ignored) {
         }
+    }
+
+    /** v1.8.14: repeat-all wrap to the first PLAYABLE entry.
+     *  Returns false when there is no playable entry at all. */
+    private boolean wrapRepeatAll() {
+        int wrap;
+        synchronized (sNativeQueueLock) {
+            wrap = findPlayableIndexLocked(0, +1);
+        }
+        if (wrap < 0) return false;
+        DiagnosticsLog.log("STATE", "native ENDED -> wrap to index " + wrap + " (repeat-all)");
+        playQueueEntryAt(wrap, +1);
+        return true;
+    }
+
+    /**
+     * v1.8.14: RDAMVM radio refill at queue exhaustion — the native
+     * half of the web's fillRecommendations(playFirst). Natural end
+     * reaches the web refill only while the WebView is alive; once
+     * it is frozen (the locked-phone case) the web never runs, so
+     * the service fetches similar songs itself instead of stopping
+     * after a 1-song search session. Seeds from the last PLAYABLE
+     * entry (the song that just ended — the pointer, scanning back
+     * past placeholders); fetchRadio already excludes the seed. On
+     * success the batch is deduped by videoId against the entries
+     * ALREADY in the queue (stacked copies are untouched — dedup
+     * only trims the NEW batch), appended with fresh
+     * queueInstanceIds, persisted, and the first new entry plays
+     * via playQueueEntryAt (which resolves, persists the pointer
+     * and fires TrackChanged, so the web learns the new track on
+     * sync-back). Returns true when a fetch was started (the play
+     * follows async); false when no fetch applies — empty queue, no
+     * playable seed, or repeat-all with a loopable queue (>1
+     * playable) — and the caller keeps today's stop / wrap
+     * behaviour. On fetch failure, an empty batch, or a batch of
+     * pure duplicates, nothing is appended: repeat-all falls back
+     * to the wrap (looping the one song beats stopping dead, same
+     * as the web v1.9.21 fallback), anything else stops, as today.
+     *
+     * Generation guard: the fetch captures sNativeAdvanceGen and
+     * the seed's (index, videoId, instanceId); the callback
+     * re-checks all three on the main thread. A fresh sync, a
+     * native advance, or an ACTION_PLAY in between moves the
+     * generation and/or the pointer, so a stale batch can never
+     * append over — or play over — a newer user action.
+     * (ACTION_PLAY aligns the pointer without bumping the
+     * generation, which is why the seed identity check exists.)
+     * Runs on the main thread; the network call itself is on
+     * InnerTubeClient's background executor with a main-thread
+     * callback, exactly like FluteBridge.innerTubeSimilar.
+     */
+    private boolean tryNativeRadioRefill() {
+        final String seedVideoId;
+        final String seedInstanceId;
+        final int seedIndex;
+        final long gen;
+        synchronized (sNativeQueueLock) {
+            if (sRepeatAll && countPlayableLocked() > 1) return false;
+            seedIndex = findPlayableIndexLocked(sNativeQueueIndex, -1);
+            if (seedIndex < 0) return false;
+            JSONObject seed = sNativeQueue.get(seedIndex);
+            seedVideoId = seed.optString("videoId", "");
+            seedInstanceId = seed.optString("instanceId", "");
+            if (seedVideoId.isEmpty()) return false;
+            gen = sNativeAdvanceGen.get();
+        }
+        DiagnosticsLog.log("STATE", "native radio refill: fetching RDAMVM for \"" + seedVideoId + "\"");
+        sRadioClient.getRadio(seedVideoId, result -> {
+            try {
+                if (gen != sNativeAdvanceGen.get()) {
+                    DiagnosticsLog.log("ENGINE", "stale radio batch discarded for \"" + seedVideoId + "\" (generation moved)");
+                    return;
+                }
+                if (result == null || result.tracks == null || result.tracks.isEmpty()) {
+                    DiagnosticsLog.log("STATE", "native radio refill: empty/failed for \"" + seedVideoId + "\""
+                            + (result != null && result.error != null && !result.error.isEmpty() ? " (" + result.error + ")" : "")
+                            + " — " + (sRepeatAll ? "wrapping (repeat-all)" : "stopping"));
+                    if (sRepeatAll) wrapRepeatAll();
+                    return;
+                }
+                final int[] out = new int[]{-1, 0}; // firstNewIndex, appended
+                synchronized (sNativeQueueLock) {
+                    // Seed check: the queue must still be the one
+                    // this fetch was seeded from — same pointer,
+                    // same entry (see the generation-guard note
+                    // above).
+                    if (sNativeQueueIndex != seedIndex) {
+                        DiagnosticsLog.log("ENGINE", "stale radio batch discarded for \"" + seedVideoId + "\" (pointer moved)");
+                        return;
+                    }
+                    JSONObject seedNow = seedIndex < sNativeQueue.size() ? sNativeQueue.get(seedIndex) : null;
+                    if (seedNow == null
+                            || !seedVideoId.equals(seedNow.optString("videoId", ""))
+                            || !seedInstanceId.equals(seedNow.optString("instanceId", ""))) {
+                        DiagnosticsLog.log("ENGINE", "stale radio batch discarded for \"" + seedVideoId + "\" (seed changed)");
+                        return;
+                    }
+                    // Dedup the NEW batch against entries already
+                    // queued. Stacked copies already in the queue
+                    // are untouched — only the incoming batch is
+                    // trimmed.
+                    Set<String> queued = new HashSet<>();
+                    for (JSONObject e : sNativeQueue) {
+                        if (e != null) queued.add(e.optString("videoId", ""));
+                    }
+                    out[0] = sNativeQueue.size();
+                    for (InnerTubeClient.Track t : result.tracks) {
+                        if (t == null || t.videoId == null || t.videoId.isEmpty()) continue;
+                        if (queued.contains(t.videoId)) continue;
+                        JSONObject e = new JSONObject();
+                        e.put("videoId", t.videoId);
+                        e.put("instanceId", UUID.randomUUID().toString());
+                        e.put("title", t.title != null ? t.title : "");
+                        e.put("artist", t.artist != null ? t.artist : "");
+                        e.put("artworkUrl", t.thumbnail != null ? t.thumbnail : "");
+                        e.put("durationMs", t.durationSec > 0 ? t.durationSec * 1000 : 0);
+                        sNativeQueue.add(e);
+                        queued.add(t.videoId);
+                        out[1]++;
+                    }
+                    if (out[1] == 0) {
+                        DiagnosticsLog.log("STATE", "native radio refill: batch all duplicates for \"" + seedVideoId + "\" — "
+                                + (sRepeatAll ? "wrapping (repeat-all)" : "stopping"));
+                        if (sRepeatAll) wrapRepeatAll();
+                        return;
+                    }
+                    persistNativeQueueLocked(getApplicationContext());
+                }
+                DiagnosticsLog.log("STATE", "native radio refill: appended " + out[1] + " tracks, playing index " + out[0]);
+                playQueueEntryAt(out[0], +1);
+            } catch (Throwable t) {
+                DiagnosticsLog.log("ENGINE", "native radio refill failed: " + t);
+            }
+        });
+        return true;
     }
 
     /** v1.8.13: bring the activity back (lockscreen command with the
