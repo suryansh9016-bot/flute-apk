@@ -3,6 +3,7 @@ package com.flute.music;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -30,9 +31,13 @@ import androidx.media3.session.SessionResult;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The real audio player. ExoPlayer inside a MediaSessionService is the
@@ -42,10 +47,20 @@ import java.util.List;
  * depends on the WebView staying awake, which is exactly why a plain
  * WebView wrapper pauses on lock and this one does not.
  *
- * The web app owns the queue and resolves stream URLs (Piped). It hands
- * this service one track at a time through FluteBridge, plus the next
- * track when it has resolved it, so ExoPlayer can auto-advance natively
- * even if the WebView is throttled in the background.
+ * v1.8.14: NATIVE QUEUE OWNERSHIP. The service now owns the full
+ * queue (see syncNativeQueue / sNativeQueue below): the web sends its
+ * queue + pointer, the service persists it, and notification /
+ * headset / natural-end advances resolve and play from it natively
+ * instead of asking the WebView. The [prev, current, next, next2]
+ * window (SET_NEXT / SET_PREV / SET_NEXT2) still works as before —
+ * the web keeps sending window hints and they pre-warm stream URLs —
+ * but no Next/Prev/auto-advance DECISION reads the window any more.
+ * Root cause fixed (verified on 1.8.13, installed on the user's
+ * phone 2026-12-07): notification Prev ALWAYS forwarded to the
+ * WebView and notification Next did so whenever no next item was
+ * queued, and the 1.8.13 keep-the-WebView-alive changes did NOT fix
+ * it — the WebView-dependent path is proven broken on his phone, so
+ * the queue must live here.
  */
 public class FlutePlaybackService extends MediaSessionService {
 
@@ -119,7 +134,8 @@ public class FlutePlaybackService extends MediaSessionService {
      *  while the activity was gone — queued here, the activity is
      *  (re)launched, and MainActivity drains it from onPageFinished
      *  once the web handlers exist. Without this the tap was silently
-     *  dropped (forwardToWeb / forwardEndedToWeb just returned). */
+     *  dropped (a forwardToWeb call just returned with nowhere to
+     *  go). */
     private static volatile String sPendingWebCommand = null;
 
     public static void queuePendingWebCommand(String action) {
@@ -201,6 +217,50 @@ public class FlutePlaybackService extends MediaSessionService {
      *  web, so the song always moved on. */
     private static volatile int sRepeatMode = Player.REPEAT_MODE_OFF;
 
+    // ---- v1.8.14: NATIVE QUEUE OWNERSHIP (see class header) ----
+    // SharedPreferences file + keys — EXACT contract names. The web
+    // side's sync payload and the state JSON use the same shapes.
+    public static final String NATIVE_QUEUE_PREFS = "flute_native_queue";
+    public static final String NATIVE_QUEUE_KEY_JSON = "queue_json";
+    public static final String NATIVE_QUEUE_KEY_INDEX = "index";
+    /** Extra key in the same prefs file (NOT part of the web
+     *  contract): the full repeat-mode name ("off" / "one" / "all").
+     *  The player only ever holds ONE vs OFF (see setRepeatMode), so
+     *  without this the repeat-all wrap rule would be lost across a
+     *  service restart — the web re-sends it via setRepeatMode on
+     *  resume, but the persisted copy covers the gap before that. */
+    public static final String NATIVE_QUEUE_KEY_REPEAT = "repeat_mode";
+
+    /** The authoritative native queue: one JSONObject per entry with
+     *  videoId / instanceId / title / artist / artworkUrl /
+     *  durationMs. Guarded by sNativeQueueLock — syncNativeQueue runs
+     *  on the main thread (posted by the bridge) but getCurrentStateJson
+     *  and the advance paths also read it, so every access holds the
+     *  lock. Static so it survives player rebuilds; persisted to
+     *  NATIVE_QUEUE_PREFS on every change so it survives a
+     *  kill-from-recents (restored in onCreate). */
+    private static final Object sNativeQueueLock = new Object();
+    private static final List<JSONObject> sNativeQueue = new ArrayList<>();
+    private static volatile int sNativeQueueIndex = 0;
+    /** True once a queue has been synced (or restored) this process.
+     *  The session-command Next/Prev intercept only reroutes when
+     *  this is true — with no synced queue the old window behaviour
+     *  is kept instead of stranding the user with nothing. */
+    private static volatile boolean sNativeQueueSynced = false;
+    /** v1.8.14: the full repeat-mode name the web asked for.
+     *  sRepeatMode above stays the native player mode (ONE vs OFF);
+     *  sRepeatAll is the web's repeat-all queue rule, which the
+     *  player must never see as a repeat mode (see setRepeatMode). */
+    private static volatile String sRepeatModeName = "off";
+    private static volatile boolean sRepeatAll = false;
+    /** v1.8.14: generation guard for native advances. Every
+     *  playQueueEntryAt captures the generation; its resolve callback
+     *  plays only when it is still the latest — a rapid second tap
+     *  (or a fresh sync) invalidates the in-flight extraction instead
+     *  of letting the slower one win and play the wrong track. Same
+     *  discipline as the bridge's nextGen / prevGen / next2Gen. */
+    private static final AtomicLong sNativeAdvanceGen = new AtomicLong(0);
+
     /** v1.8.9: set the native repeat mode ('one' -> REPEAT_MODE_ONE,
      *  anything else -> OFF). Safe before the player exists — the mode
      *  is stored and applied in buildPlayer. Must be called on the main
@@ -208,13 +268,330 @@ public class FlutePlaybackService extends MediaSessionService {
      *  posts here via runOnUiThread. */
     public static void setRepeatMode(String mode) {
         try {
-            int m = "one".equals(mode) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
-            sRepeatMode = m;
+            String m = mode == null ? "off" : mode;
+            sRepeatModeName = m;
+            sRepeatAll = "all".equals(m);
+            int nativeMode = "one".equals(m) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
+            sRepeatMode = nativeMode;
             FlutePlaybackService s = sInstance;
             if (s != null && s.player != null) {
-                s.player.setRepeatMode(m);
-                DiagnosticsLog.log("STATE", "native repeat mode: " + ("one".equals(mode) ? "ONE" : "OFF"));
+                s.player.setRepeatMode(nativeMode);
+                DiagnosticsLog.log("STATE", "native repeat mode: " + m);
             }
+            if (s != null) {
+                persistNativeQueue(s.getApplicationContext());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---- v1.8.14: native queue store / sync / persist ----
+
+    /** One queue entry, copied into the canonical shape (missing
+     *  fields default to "" / 0 so a partial web payload can never
+     *  NPE a later reader). */
+    private static JSONObject copyQueueEntry(JSONObject e) {
+        JSONObject c = new JSONObject();
+        try {
+            c.put("videoId", e.optString("videoId", ""));
+            c.put("instanceId", e.optString("instanceId", ""));
+            c.put("title", e.optString("title", ""));
+            c.put("artist", e.optString("artist", ""));
+            c.put("artworkUrl", e.optString("artworkUrl", ""));
+            c.put("durationMs", e.optLong("durationMs", 0));
+        } catch (Exception ignored) {
+        }
+        return c;
+    }
+
+    /** Caller MUST hold sNativeQueueLock. */
+    private static JSONArray nativeQueueJsonLocked() {
+        JSONArray arr = new JSONArray();
+        for (JSONObject e : sNativeQueue) {
+            arr.put(copyQueueEntry(e));
+        }
+        return arr;
+    }
+
+    private static JSONArray nativeQueueJson() {
+        synchronized (sNativeQueueLock) {
+            return nativeQueueJsonLocked();
+        }
+    }
+
+    /** Caller MUST hold sNativeQueueLock. Exact instanceId match wins
+     *  (stacked copies of one song are distinct entries); a bare
+     *  videoId match is the fallback when the caller has no instance
+     *  id (old web / old items). -1 when nothing matches. */
+    private static int indexOfQueueEntryLocked(String videoId, String instanceId) {
+        if (videoId == null || videoId.isEmpty()) return -1;
+        int videoFallback = -1;
+        for (int i = 0; i < sNativeQueue.size(); i++) {
+            JSONObject e = sNativeQueue.get(i);
+            if (e == null) continue;
+            if (!videoId.equals(e.optString("videoId", ""))) continue;
+            if (instanceId != null && !instanceId.isEmpty()) {
+                if (instanceId.equals(e.optString("instanceId", ""))) return i;
+                if (videoFallback < 0) videoFallback = i;
+            } else {
+                return i;
+            }
+        }
+        return videoFallback;
+    }
+
+    /** Caller MUST hold sNativeQueueLock. */
+    private static void persistNativeQueueLocked(Context ctx) {
+        if (ctx == null) return;
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                    NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE);
+            SharedPreferences.Editor ed = prefs.edit();
+            ed.putString(NATIVE_QUEUE_KEY_JSON, nativeQueueJsonLocked().toString());
+            ed.putInt(NATIVE_QUEUE_KEY_INDEX, sNativeQueueIndex);
+            ed.putString(NATIVE_QUEUE_KEY_REPEAT, sRepeatModeName);
+            ed.apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void persistNativeQueue(Context ctx) {
+        synchronized (sNativeQueueLock) {
+            persistNativeQueueLocked(ctx);
+        }
+    }
+
+    /**
+     * v1.8.14: THE sync entry point — FluteBridge.syncNativeQueue
+     * forwards the web's payload here. Payload shape (contract):
+     * {"queue":[{"videoId","instanceId","title","artist",
+     * "artworkUrl","durationMs"}],"index":n,"positionMs":ms}.
+     * The queue REPLACES the stored one wholesale (the web is the
+     * author; this side never merges), the index is clamped into
+     * range, and the result is persisted at once. A fresh sync
+     * invalidates any in-flight native advance (generation bump).
+     * positionMs is NOT applied here — the web sends it so the state
+     * JSON can echo the pointer; seeking is the web's play path, and
+     * a mid-song sync must never yank the playhead. Must be called
+     * on the main thread (the bridge posts here via runOnUiThread)
+     * so it orders against ACTION_PLAY index updates.
+     */
+    public static void syncNativeQueue(Context ctx, String json) {
+        try {
+            JSONObject payload = new JSONObject(json);
+            JSONArray arr = payload.optJSONArray("queue");
+            int index = payload.optInt("index", 0);
+            List<JSONObject> next = new ArrayList<>();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject e = arr.optJSONObject(i);
+                    if (e == null) continue;
+                    if (e.optString("videoId", "").isEmpty()) continue;
+                    next.add(copyQueueEntry(e));
+                }
+            }
+            synchronized (sNativeQueueLock) {
+                sNativeQueue.clear();
+                sNativeQueue.addAll(next);
+                sNativeQueueIndex = next.isEmpty() ? 0
+                        : Math.max(0, Math.min(index, next.size() - 1));
+                sNativeQueueSynced = true;
+                sNativeAdvanceGen.incrementAndGet();
+                persistNativeQueueLocked(ctx);
+            }
+            DiagnosticsLog.log("STATE", "native queue synced: " + next.size()
+                    + " entries, index " + sNativeQueueIndex);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE", "syncNativeQueue failed: " + t);
+        }
+    }
+
+    /** v1.8.14: restore the persisted queue on service start so the
+     *  queue survives a kill-from-recents (the persisted JSON + index
+     *  + repeat mode are read back; nothing auto-plays — the web
+     *  re-syncs / resumes from getCurrentStateJson on reopen). Called
+     *  from onCreate BEFORE buildPlayer so the restored repeat mode
+     *  is applied when the player is built. */
+    private void restoreNativeQueue() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                    NATIVE_QUEUE_PREFS, MODE_PRIVATE);
+            String json = prefs.getString(NATIVE_QUEUE_KEY_JSON, null);
+            int index = prefs.getInt(NATIVE_QUEUE_KEY_INDEX, 0);
+            String repeat = prefs.getString(NATIVE_QUEUE_KEY_REPEAT, "off");
+            List<JSONObject> restored = new ArrayList<>();
+            if (json != null && !json.isEmpty()) {
+                JSONArray arr = new JSONArray(json);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject e = arr.optJSONObject(i);
+                    if (e == null) continue;
+                    if (e.optString("videoId", "").isEmpty()) continue;
+                    restored.add(copyQueueEntry(e));
+                }
+            }
+            synchronized (sNativeQueueLock) {
+                sNativeQueue.clear();
+                sNativeQueue.addAll(restored);
+                sNativeQueueIndex = restored.isEmpty() ? 0
+                        : Math.max(0, Math.min(index, restored.size() - 1));
+                sNativeQueueSynced = !restored.isEmpty();
+                sRepeatModeName = repeat == null ? "off" : repeat;
+                sRepeatAll = "all".equals(sRepeatModeName);
+                sRepeatMode = "one".equals(sRepeatModeName)
+                        ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
+            }
+            if (!restored.isEmpty()) {
+                DiagnosticsLog.log("STATE", "native queue restored: "
+                        + restored.size() + " entries, index " + sNativeQueueIndex
+                        + ", repeat " + sRepeatModeName);
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE", "native queue restore failed: " + t);
+        }
+    }
+
+    /**
+     * v1.8.14: resolve one queue entry's stream URL exactly the way
+     * FluteBridge.resolveAudio does — StreamUrlCache first (15-min
+     * TTL, keyed on the bare videoId), else NewPipe extraction on its
+     * background thread (NewPipeAudio.extractAudio runs on a cached
+     * thread pool; its callback fires on the main thread). The
+     * callback ALWAYS runs on the main thread, so the caller can
+     * touch the player in it. A fresh extraction is cached for the
+     * next advance / pre-warm.
+     */
+    private void resolveQueueStream(final String videoId,
+                                    final NewPipeAudio.AudioCallback cb) {
+        StreamUrlCache.Entry cached = StreamUrlCache.get(videoId);
+        if (cached != null) {
+            DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
+            final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+            hit.url = cached.url;
+            hit.bitrate = cached.bitrate;
+            hit.mimeType = cached.mimeType;
+            hit.formatName = cached.formatName;
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .post(() -> cb.onResult(hit));
+            return;
+        }
+        NewPipeAudio.extractAudio(videoId, result -> {
+            if (result.url != null && !result.url.isEmpty()) {
+                StreamUrlCache.put(videoId, result.url, result.bitrate,
+                        result.mimeType, result.formatName);
+            }
+            cb.onResult(result);
+        });
+    }
+
+    /**
+     * v1.8.14: play queue entry `targetIndex` natively — resolve its
+     * stream URL (background thread, see resolveQueueStream), then
+     * replace the player playlist with that one item and play it.
+     * The pointer is stored + persisted BEFORE playback starts, so a
+     * kill mid-extraction still leaves the right index behind. The
+     * window is deliberately NOT rebuilt here: the window is a
+     * pre-warm hint the web re-sends, and rebuilding it from a
+     * half-synced state is what used to misplace tracks; the next
+     * advance resolves from the cache instead (see
+     * prewarmNextQueueEntry). A stale resolve (generation moved on)
+     * or a failed extraction plays nothing and forwards nothing —
+     * the web is never asked to rescue a native advance. Must be
+     * called on the main thread (the resolve callback is main-thread,
+     * so all player calls inside it are safe).
+     */
+    private void playQueueEntryAt(final int targetIndex) {
+        final JSONObject entry;
+        final long gen;
+        synchronized (sNativeQueueLock) {
+            if (targetIndex < 0 || targetIndex >= sNativeQueue.size()) {
+                DiagnosticsLog.log("NOTIF", "native advance skipped — index "
+                        + targetIndex + " out of queue (size " + sNativeQueue.size() + ")");
+                return;
+            }
+            entry = sNativeQueue.get(targetIndex);
+            gen = sNativeAdvanceGen.incrementAndGet();
+        }
+        final String videoId = entry.optString("videoId", "");
+        if (videoId.isEmpty()) return;
+        if (player == null) {
+            DiagnosticsLog.log("NOTIF", "native advance skipped — no player");
+            return;
+        }
+        resolveQueueStream(videoId, result -> {
+            try {
+                if (gen != sNativeAdvanceGen.get()) {
+                    DiagnosticsLog.log("ENGINE", "stale native advance discarded for \""
+                            + videoId + "\"");
+                    return;
+                }
+                if (result == null || result.url == null || result.url.isEmpty()) {
+                    DiagnosticsLog.log("ENGINE", "native advance FAILED for \"" + videoId
+                            + "\" (" + (result == null || result.error == null
+                            ? "extraction failed" : result.error) + ")");
+                    return;
+                }
+                if (player == null) return;
+                MediaItem item = toMediaItem(result.url, entry);
+                if (item == null) return;
+                synchronized (sNativeQueueLock) {
+                    sNativeQueueIndex = targetIndex;
+                    persistNativeQueueLocked(getApplicationContext());
+                }
+                player.setMediaItems(Collections.singletonList(item),
+                        /* resetPosition= */ true);
+                player.prepare();
+                player.play();
+                DiagnosticsLog.log("ENGINE", "native advance PLAY \""
+                        + entry.optString("title", "") + "\" (" + videoId
+                        + ") index=" + targetIndex);
+                notifyTrackChangedIfNoController(entry);
+                prewarmNextQueueEntry(targetIndex + 1);
+            } catch (Throwable t) {
+                DiagnosticsLog.log("ENGINE", "native advance failed: " + t);
+            }
+        });
+    }
+
+    /** v1.8.14: fire-and-forget pre-warm of the entry AFTER the one
+     *  that just started — its URL lands in StreamUrlCache, so the
+     *  next native advance is a cache hit instead of a ~1s
+     *  extraction. The result is only ever cached, never played. */
+    private void prewarmNextQueueEntry(final int index) {
+        try {
+            final String videoId;
+            synchronized (sNativeQueueLock) {
+                if (index < 0 || index >= sNativeQueue.size()) return;
+                videoId = sNativeQueue.get(index).optString("videoId", "");
+            }
+            if (videoId.isEmpty()) return;
+            if (StreamUrlCache.get(videoId) != null) return;
+            NewPipeAudio.extractAudio(videoId, result -> {
+                if (result.url != null && !result.url.isEmpty()) {
+                    StreamUrlCache.put(videoId, result.url, result.bitrate,
+                            result.mimeType, result.formatName);
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** v1.8.14: tell the web the native pointer moved — but ONLY when
+     *  the MediaController is disconnected. When it is connected its
+     *  onMediaMetadataChanged already reports the move, and firing
+     *  here too would double-deliver TrackChanged (and double-count
+     *  the play for the web's auto-cache counter). Same guard as the
+     *  transition backstop in playbackStateListener. */
+    private void notifyTrackChangedIfNoController(JSONObject entry) {
+        try {
+            if (MainActivity.isControllerConnected()) return;
+            MainActivity a = MainActivity.getCurrent();
+            if (a == null) return;
+            String vid = entry.optString("videoId", "");
+            String inst = entry.optString("instanceId", "");
+            DiagnosticsLog.log("STATE", "native advance TrackChanged -> web " + vid
+                    + " (no controller)");
+            a.callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
+                    + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
         } catch (Throwable ignored) {
         }
     }
@@ -277,26 +654,68 @@ public class FlutePlaybackService extends MediaSessionService {
     public static org.json.JSONObject getCurrentStateJson() {
         try {
             FlutePlaybackService s = sInstance;
-            if (s == null || s.player == null) return null;
-            MediaItem item = s.player.getCurrentMediaItem();
-            if (item == null) return null;
-            org.json.JSONObject out = new org.json.JSONObject();
-            out.put("playing", s.player.isPlaying());
-            out.put("videoId", videoIdOf(item.mediaId));
-            // v1.8.13: the current item's queue-entry instance id, so
-            // the web boot re-sync lands on the right copy of a
-            // stacked song (empty on old items / old web calls).
-            out.put("instanceId", instanceIdOf(item.mediaId));
-            out.put("title", item.mediaMetadata != null && item.mediaMetadata.title != null
-                    ? item.mediaMetadata.title.toString() : "");
-            out.put("artist", item.mediaMetadata != null && item.mediaMetadata.artist != null
-                    ? item.mediaMetadata.artist.toString() : "");
-            out.put("artworkUrl", item.mediaMetadata != null && item.mediaMetadata.artworkUri != null
-                    ? item.mediaMetadata.artworkUri.toString() : "");
-            long dur = s.player.getDuration();
-            out.put("durationMs", dur == androidx.media3.common.C.TIME_UNSET ? 0 : dur);
-            out.put("positionMs", s.player.getCurrentPosition());
-            return out;
+            if (s != null && s.player != null) {
+                MediaItem item = s.player.getCurrentMediaItem();
+                if (item != null) {
+                    org.json.JSONObject out = new org.json.JSONObject();
+                    out.put("playing", s.player.isPlaying());
+                    out.put("videoId", videoIdOf(item.mediaId));
+                    // v1.8.13: the current item's queue-entry instance id, so
+                    // the web boot re-sync lands on the right copy of a
+                    // stacked song (empty on old items / old web calls).
+                    out.put("instanceId", instanceIdOf(item.mediaId));
+                    out.put("title", item.mediaMetadata != null && item.mediaMetadata.title != null
+                            ? item.mediaMetadata.title.toString() : "");
+                    out.put("artist", item.mediaMetadata != null && item.mediaMetadata.artist != null
+                            ? item.mediaMetadata.artist.toString() : "");
+                    out.put("artworkUrl", item.mediaMetadata != null && item.mediaMetadata.artworkUri != null
+                            ? item.mediaMetadata.artworkUri.toString() : "");
+                    long dur = s.player.getDuration();
+                    out.put("durationMs", dur == androidx.media3.common.C.TIME_UNSET ? 0 : dur);
+                    out.put("positionMs", s.player.getCurrentPosition());
+                    // v1.8.14: the sync-back branch — the full native
+                    // queue + pointer, same shape as the sync payload.
+                    // The index is the queue position of the item
+                    // actually playing when it is in the queue (an
+                    // ACTION_PLAY that matched a queue entry aligns
+                    // the stored pointer, but a play that arrived
+                    // before its sync can leave the stored pointer
+                    // one step behind — the playing item wins).
+                    int stateIndex;
+                    synchronized (sNativeQueueLock) {
+                        stateIndex = indexOfQueueEntryLocked(
+                                videoIdOf(item.mediaId), instanceIdOf(item.mediaId));
+                        if (stateIndex < 0) stateIndex = sNativeQueueIndex;
+                    }
+                    out.put("queue", nativeQueueJson());
+                    out.put("index", stateIndex);
+                    return out;
+                }
+            }
+            // v1.8.14: no live player / item, but a synced or restored
+            // queue exists (service restarted, player not rebuilt yet,
+            // or playback stopped on swipe-away) — answer from the
+            // queue so the web can still adopt it instead of guessing.
+            // playing:false, position 0: nothing is actually sounding.
+            // Only when the queue itself is empty is this still null,
+            // exactly as before.
+            synchronized (sNativeQueueLock) {
+                if (sNativeQueue.isEmpty()) return null;
+                int idx = Math.max(0, Math.min(sNativeQueueIndex, sNativeQueue.size() - 1));
+                JSONObject e = sNativeQueue.get(idx);
+                org.json.JSONObject out = new org.json.JSONObject();
+                out.put("playing", false);
+                out.put("videoId", e.optString("videoId", ""));
+                out.put("instanceId", e.optString("instanceId", ""));
+                out.put("title", e.optString("title", ""));
+                out.put("artist", e.optString("artist", ""));
+                out.put("artworkUrl", e.optString("artworkUrl", ""));
+                out.put("durationMs", e.optLong("durationMs", 0));
+                out.put("positionMs", 0);
+                out.put("queue", nativeQueueJsonLocked());
+                out.put("index", idx);
+                return out;
+            }
         } catch (Throwable ignored) {
             return null;
         }
@@ -452,18 +871,65 @@ public class FlutePlaybackService extends MediaSessionService {
         public int onPlayerCommandRequest(
                 MediaSession session, MediaSession.ControllerInfo controller,
                 int playerCommand) {
-            if ((playerCommand == Player.COMMAND_SEEK_TO_NEXT
-                    || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                    && player != null
-                    && player.getRepeatMode() == Player.REPEAT_MODE_ONE
-                    && player.getCurrentMediaItem() != null) {
-                try {
-                    player.seekTo(0);
-                    player.play();
-                    DiagnosticsLog.log("NOTIF", "session next -> restart (repeat-one)");
-                } catch (Throwable ignored) {
+            if (playerCommand == Player.COMMAND_SEEK_TO_NEXT
+                    || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
+                if (player != null
+                        && player.getRepeatMode() == Player.REPEAT_MODE_ONE
+                        && player.getCurrentMediaItem() != null) {
+                    try {
+                        player.seekTo(0);
+                        player.play();
+                        DiagnosticsLog.log("NOTIF", "session next -> restart (repeat-one)");
+                    } catch (Throwable ignored) {
+                    }
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                 }
-                return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                // v1.8.14: headset / Bluetooth / external-controller
+                // Next — route through the authoritative native queue
+                // when one is synced (deny the command so ExoPlayer
+                // does NOT also move inside its [prev, current, next]
+                // window — one advance, natively). With no synced
+                // queue the command is allowed through, keeping the
+                // old window behaviour for unsynced playback.
+                if (sNativeQueueSynced) {
+                    int target;
+                    synchronized (sNativeQueueLock) {
+                        target = sNativeQueueIndex + 1;
+                        if (target >= sNativeQueue.size()) {
+                            DiagnosticsLog.log("NOTIF", "session next — end of native queue, doing nothing");
+                            return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                        }
+                    }
+                    playQueueEntryAt(target);
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
+                return SessionResult.RESULT_SUCCESS;
+            }
+            if (playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS
+                    || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
+                // v1.8.14: mirror of Next above — the 3s restart rule,
+                // then the native queue, denied so the window never
+                // moves as well. Unsynced: allow through (window).
+                if (sNativeQueueSynced) {
+                    try {
+                        if (player != null && player.getCurrentPosition() > 3000) {
+                            player.seekTo(0);
+                            return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    int target;
+                    synchronized (sNativeQueueLock) {
+                        target = sNativeQueueIndex - 1;
+                        if (target < 0) {
+                            DiagnosticsLog.log("NOTIF", "session prev — start of native queue, doing nothing");
+                            return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                        }
+                    }
+                    playQueueEntryAt(target);
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
+                return SessionResult.RESULT_SUCCESS;
             }
             return SessionResult.RESULT_SUCCESS;
         }
@@ -526,11 +992,12 @@ public class FlutePlaybackService extends MediaSessionService {
      * onStop() disconnected it, so a track ending while the phone was
      * locked fired ENDED into the void and playback sat stuck on the
      * finished song (2026-12-05 stall log: only notification Next
-     * could un-stick it). onPlaybackStateChanged(STATE_ENDED) here
-     * forwards to the web through the same proven path the
-     * notification uses (see forwardEndedToWeb), and
-     * onMediaItemTransition + BUFFERING logs make the next stall
-     * diagnosable from Settings → Diagnostics instead of guesswork.
+     * could un-stick it). v1.8.14: onPlaybackStateChanged(STATE_ENDED)
+     * now auto-advances natively from the owned queue instead
+     * (see handleNativeEnded) — the forward-to-web it replaced is
+     * proven broken on the user's phone. onMediaItemTransition +
+     * BUFFERING logs make the next stall diagnosable from
+     * Settings → Diagnostics instead of guesswork.
      * APIs verified against real media3-common 1.4.1 sources
      * (Player.java): onMediaItemTransition(@Nullable MediaItem,
      * @MediaItemTransitionReason int) :833, onPlaybackStateChanged
@@ -542,8 +1009,13 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_ENDED) {
-                DiagnosticsLog.log("STATE", "native ENDED (ExoPlayer playlist ran out)");
-                forwardEndedToWeb();
+                // v1.8.14: NATIVE auto-advance — the playlist ran out,
+                // so the service moves to the next queue entry itself
+                // (repeat-one restarts, repeat-all wraps). NO forward
+                // to the web: that path is proven broken on the user's
+                // phone (1.8.13 test result, 2026-12-07).
+                DiagnosticsLog.log("STATE", "native ENDED — native auto-advance");
+                handleNativeEnded();
             } else if (state == Player.STATE_BUFFERING) {
                 wasBuffering = true;
                 DiagnosticsLog.log("STATE", "native BUFFERING");
@@ -579,12 +1051,12 @@ public class FlutePlaybackService extends MediaSessionService {
             // v1.8.13 (BUG 1): TrackChanged backstop — the service's own
             // transition is the one event that ALWAYS fires when the
             // native playlist moves, even with the phone locked and the
-            // controller disconnected. Mirror forwardEndedToWeb: when
-            // the controller is connected it already reports the move
-            // to the web (MainActivity controllerListener), so firing
-            // here too would double-deliver; with it disconnected this
-            // is the only path, and without it a lockscreen auto-advance
-            // left the web pointer on the finished song. REPEAT and
+            // controller disconnected. When the controller is connected
+            // it already reports the move to the web (MainActivity
+            // controllerListener), so firing here too would
+            // double-deliver; with it disconnected this is the only
+            // path, and without it a lockscreen auto-advance left the
+            // web pointer on the finished song. REPEAT and
             // PLAYLIST_CHANGED are not moves to a new track (repeat-one
             // restarts the same song; a playlist rebuild is followed by
             // its own seek), so only AUTO / SEEK forward.
@@ -610,45 +1082,45 @@ public class FlutePlaybackService extends MediaSessionService {
     };
 
     /**
-     * v1.8.3: STALL FIX backstop. When the native playlist runs out,
-     * the web must advance — but the MainActivity MediaController is
-     * the only path that used to carry ENDED, and onStop() used to
-     * disconnect it, so a track ending while the phone was locked
-     * fired into the void and playback sat stuck on the finished song
-     * (2026-12-05 stall log: only notification Next could un-stick
-     * it, because that path bypasses the controller entirely).
-     * Forwarding here uses that same proven path:
-     * MainActivity.onNotificationAction("next") →
-     * window.__fluteNativeCommand('next').
-     *
-     * The forward is CONDITIONAL on the controller being disconnected:
-     * firing it unconditionally would double-advance in the foreground,
-     * where the controller's ENDED callback also calls the web's next()
-     * — and the web reads its queue from stateRef, which only updates
-     * on re-render, so two next() calls in the same JS task would
-     * advance twice from the same queue. With the controller connected
-     * the controller path is the only advance; with it disconnected
-     * (native started while stopped, controller build failed, or the
-     * phone locked before the controller bound) this backstop is the
-     * only advance. Exactly one advance either way. */
-    private void forwardEndedToWeb() {
+     * v1.8.14: natural-end auto-advance, fully native. Repeat-one
+     * restarts the current song (defensive — REPEAT_MODE_ONE normally
+     * loops inside ExoPlayer and ENDED never fires); otherwise the
+     * next queue entry plays; at the end of the queue repeat-all
+     * wraps to index 0, and anything else simply stops — the web is
+     * never asked. With no synced queue there is nothing to advance
+     * to, so playback stops here too (the old forward-to-web fallback
+     * is gone by design: it is the path proven broken on 1.8.13).
+     */
+    private void handleNativeEnded() {
         try {
-            MainActivity a = MainActivity.getCurrent();
-            if (a == null) {
-                // v1.8.13 (BUG 1): don't drop the command — queue it
-                // and relaunch the activity; MainActivity drains it
-                // from onPageFinished once the web handlers exist.
-                DiagnosticsLog.log("STATE", "native ENDED backstop: no activity — queueing next + relaunching");
-                queuePendingWebCommand("next");
-                relaunchActivity();
+            if (sRepeatMode == Player.REPEAT_MODE_ONE) {
+                if (player != null && player.getCurrentMediaItem() != null) {
+                    player.seekTo(0);
+                    player.play();
+                    DiagnosticsLog.log("STATE", "native ENDED -> restart (repeat-one)");
+                    return;
+                }
+                int idx;
+                synchronized (sNativeQueueLock) {
+                    if (sNativeQueue.isEmpty()) return;
+                    idx = sNativeQueueIndex;
+                }
+                playQueueEntryAt(idx);
                 return;
             }
-            if (MainActivity.isControllerConnected()) {
-                DiagnosticsLog.log("STATE", "native ENDED via controller path (backstop skipped)");
-                return;
+            int target;
+            synchronized (sNativeQueueLock) {
+                if (sNativeQueueIndex + 1 < sNativeQueue.size()) {
+                    target = sNativeQueueIndex + 1;
+                } else if (sRepeatAll && !sNativeQueue.isEmpty()) {
+                    target = 0;
+                    DiagnosticsLog.log("STATE", "native ENDED -> wrap to index 0 (repeat-all)");
+                } else {
+                    DiagnosticsLog.log("STATE", "native ENDED — end of queue, stopping (no web forward)");
+                    return;
+                }
             }
-            DiagnosticsLog.log("STATE", "native ENDED backstop -> web next (no controller)");
-            a.onNotificationAction("next");
+            playQueueEntryAt(target);
         } catch (Throwable ignored) {
         }
     }
@@ -684,47 +1156,67 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void onNotificationNext() {
-        // v1.9.18: repeat-one manual Next RESTARTS the current song
-        // (user 2026-12-06: "even if i click next song start again").
-        // Media3 1.4.1 Player.java:1344-1348: REPEAT_MODE_ONE repeats
-        // the current item on natural end, but "Previous" and "Next"
-        // behave as in OFF mode — the native advance does NOT stop
-        // itself, so the service must check the mode first. Exactly
-        // one restart: seekTo(0) + play() on the current item, then
-        // return WITHOUT forwarding to the web (the web's next()
-        // would restart too, and only after the advance already
-        // moved). Guarded on a current item: after a YT fallback the
-        // native player was stopped and has no current item, so the
-        // tap falls through to forwardToWeb("next") and the web
-        // restarts the YT player instead.
+        // v1.8.14: NATIVE QUEUE OWNERSHIP — this tap never reaches the
+        // WebView any more. Repeat-one still restarts the current song
+        // first (v1.9.18 rule, user 2026-12-06: "even if i click next
+        // song start again"). Media3 1.4.1 Player.java:1344-1348:
+        // REPEAT_MODE_ONE repeats the current item on natural end, but
+        // "Previous" and "Next" behave as in OFF mode — the native
+        // advance does NOT stop itself, so the service must check the
+        // mode first. Exactly one restart: seekTo(0) + play() on the
+        // current item, then return. With no live item (player stopped
+        // after a YT fallback, service freshly restarted) repeat-one
+        // restarts the queue's current entry instead. Otherwise the
+        // next entry in the authoritative native queue plays (resolved
+        // on a background thread, then played natively). At the end of
+        // the queue — or with no queue at all — the tap does NOTHING:
+        // the old forwardToWeb("next") is gone by design (it is the
+        // path proven broken on 1.8.13: most lockscreen Next taps died
+        // with a frozen WebView). The [prev, current, next, next2]
+        // window is deliberately NOT consulted: decisions use the
+        // authoritative queue, never the window.
         try {
-            if (player != null
-                    && player.getRepeatMode() == Player.REPEAT_MODE_ONE
-                    && player.getCurrentMediaItem() != null) {
-                player.seekTo(0);
-                player.play();
-                DiagnosticsLog.log("NOTIF", "notification next -> restart (repeat-one)");
+            if (sRepeatMode == Player.REPEAT_MODE_ONE) {
+                if (player != null && player.getCurrentMediaItem() != null) {
+                    player.seekTo(0);
+                    player.play();
+                    DiagnosticsLog.log("NOTIF", "notification next -> restart (repeat-one)");
+                    return;
+                }
+                int idx;
+                synchronized (sNativeQueueLock) {
+                    if (sNativeQueue.isEmpty()) {
+                        DiagnosticsLog.log("NOTIF", "notification next — repeat-one, no queue entry to restart");
+                        return;
+                    }
+                    idx = sNativeQueueIndex;
+                }
+                playQueueEntryAt(idx);
                 return;
             }
         } catch (Throwable ignored) {
         }
-        try {
-            if (player != null && player.hasNextMediaItem()) {
-                // Next track already queued natively: instant advance;
-                // __fluteNativeTrackChanged syncs the web UI.
-                player.seekToNextMediaItem();
+        int target;
+        synchronized (sNativeQueueLock) {
+            if (sNativeQueueIndex + 1 >= sNativeQueue.size()) {
+                DiagnosticsLog.log("NOTIF", "notification next — end of native queue, doing nothing (size "
+                        + sNativeQueue.size() + ", index " + sNativeQueueIndex + ")");
                 return;
             }
-        } catch (Throwable ignored) {
+            target = sNativeQueueIndex + 1;
         }
-        // No native next item (the usual case — the web owns the queue):
-        // forward to the web's next(), the same path the in-app next
-        // button uses (MainActivity.onNotificationAction ->
-        // window.__fluteNativeCommand('next')).
-        forwardToWeb("next");
+        playQueueEntryAt(target);
     }
 
     private void onNotificationPrev() {
+        // v1.8.14: NATIVE QUEUE OWNERSHIP — same as onNotificationNext:
+        // no forwardToWeb anywhere in this path. The 3s restart rule
+        // is unchanged (position > 3000ms -> seekTo(0)); otherwise the
+        // previous entry in the authoritative native queue plays. At
+        // the start of the queue — or with no queue at all — the tap
+        // does nothing. The old forwardToWeb("prev-back") is gone by
+        // design: on 1.8.13 EVERY previous-song tap went to the WebView
+        // and died there when it was frozen.
         try {
             if (player != null && player.getCurrentPosition() > 3000) {
                 player.seekTo(0); // restart, like the web's prev
@@ -732,14 +1224,16 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         } catch (Throwable ignored) {
         }
-        // v1.8.4: position is <= 3s, so this tap means "previous song",
-        // not "restart". Forward a distinct command so the web goes
-        // straight to its back-stack instead of re-checking position
-        // with its 1s-stale progress value — that re-check could read
-        // >3s and restart a second time, making Prev need three taps
-        // to go back once instead of the standard two (restart, then
-        // previous).
-        forwardToWeb("prev-back");
+        int target;
+        synchronized (sNativeQueueLock) {
+            if (sNativeQueueIndex - 1 < 0) {
+                DiagnosticsLog.log("NOTIF", "notification prev — start of native queue, doing nothing (index "
+                        + sNativeQueueIndex + ")");
+                return;
+            }
+            target = sNativeQueueIndex - 1;
+        }
+        playQueueEntryAt(target);
     }
 
     /**
@@ -764,6 +1258,13 @@ public class FlutePlaybackService extends MediaSessionService {
         return false;
     }
 
+    /** v1.8.14: NO remaining callers inside this service — Next /
+     *  Prev / auto-advance are all native now (see onNotificationNext,
+     *  onNotificationPrev, handleNativeEnded). Kept as the one
+     *  WebView-forwarding helper in case a future path genuinely needs
+     *  it; deleting it would also delete the queuePendingWebCommand +
+     *  relaunchActivity lockscreen-command machinery it shares, which
+     *  MainActivity.drainPendingNativeCommand still relies on. */
     private void forwardToWeb(String action) {
         try {
             MainActivity a = MainActivity.getCurrent();
@@ -1075,6 +1576,11 @@ public class FlutePlaybackService extends MediaSessionService {
     public void onCreate() {
         super.onCreate();
         sInstance = this;
+        // v1.8.14: restore the persisted native queue (+ repeat mode)
+        // BEFORE buildPlayer, so the restored repeat mode is applied
+        // when the player is built. Nothing auto-plays here — the web
+        // adopts the restored queue from getCurrentStateJson on resume.
+        restoreNativeQueue();
         // v1.8.1: EXACTLY three notification buttons (Prev / Play-Pause /
         // Next), always — see FluteNotificationProvider. The default
         // provider prepends its own Prev/Pause/Next and caps the expanded
@@ -1107,6 +1613,22 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        // v1.8.14: MediaButtonReceiver (manifest) restarts this service
+        // with ACTION_MEDIA_BUTTON when a headset button is pressed
+        // while the session is idle. The base MediaSessionService
+        // onStartCommand is @CallSuper — it is the code that routes
+        // that intent to the session — and this override never called
+        // super, so without this forward the intent would die in
+        // `default:` below. Only media-button intents are forwarded;
+        // every other action keeps the existing handling (and
+        // START_STICKY) below.
+        if (intent != null && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
+            try {
+                return super.onStartCommand(intent, flags, startId);
+            } catch (Throwable ignored) {
+                return START_STICKY;
+            }
+        }
         if (intent != null && intent.getAction() != null && player != null) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
@@ -1123,6 +1645,22 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     MediaItem item = toMediaItem(intent);
                     if (item != null) {
+                        // v1.8.14: align the native queue pointer with
+                        // the track that just started, when it is in
+                        // the synced queue (instanceId match first, so
+                        // a stacked copy lands on the right one). When
+                        // it is NOT in the queue the pointer is left
+                        // alone — the web re-syncs the queue + index
+                        // with the play, and clobbering the pointer
+                        // here would misplace the next native advance.
+                        synchronized (sNativeQueueLock) {
+                            int match = indexOfQueueEntryLocked(
+                                    videoIdOf(item.mediaId), instanceIdOf(item.mediaId));
+                            if (match >= 0) {
+                                sNativeQueueIndex = match;
+                                persistNativeQueueLocked(getApplicationContext());
+                            }
+                        }
                         player.setMediaItems(Collections.singletonList(item),
                                 /* resetPosition= */ true);
                         player.prepare();
@@ -1392,6 +1930,31 @@ public class FlutePlaybackService extends MediaSessionService {
                 // under, so a downloaded song plays from disk without
                 // touching the network even after its URL expired.
                 .setCustomCacheKey(intent.getStringExtra(EXTRA_VIDEO_ID))
+                .setMediaMetadata(meta.build())
+                .build();
+    }
+
+    /** v1.8.14: same item, built from a native queue entry instead of
+     *  an intent — mediaId "videoId#instanceId" (stacked copies stay
+     *  distinct, v1.8.13 invariant) and custom cache key the BARE
+     *  videoId (signed-URL-proof, shared across copies). */
+    @Nullable
+    private MediaItem toMediaItem(String url, JSONObject entry) {
+        if (url == null || url.isEmpty() || entry == null) return null;
+        String videoId = entry.optString("videoId", "");
+        if (videoId.isEmpty()) return null;
+        String instanceId = entry.optString("instanceId", "");
+        MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                .setTitle(entry.optString("title", ""))
+                .setArtist(entry.optString("artist", ""));
+        String artwork = entry.optString("artworkUrl", "");
+        if (!artwork.isEmpty()) {
+            meta.setArtworkUri(Uri.parse(artwork));
+        }
+        return new MediaItem.Builder()
+                .setMediaId(instanceId.isEmpty() ? videoId : videoId + "#" + instanceId)
+                .setUri(Uri.parse(url))
+                .setCustomCacheKey(videoId)
                 .setMediaMetadata(meta.build())
                 .build();
     }

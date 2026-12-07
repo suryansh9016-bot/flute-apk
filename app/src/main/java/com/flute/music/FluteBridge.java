@@ -875,6 +875,27 @@ public class FluteBridge {
     }
 
     /**
+     * v1.8.14: NATIVE QUEUE OWNERSHIP — the web sends its full queue
+     * + pointer here whenever the queue or the pointer changes.
+     * Exposed as window.FluteNative.syncNativeQueue (MainActivity
+     * registers this bridge under the name "FluteNative"). Payload
+     * shape (contract): {"queue":[{"videoId","instanceId","title",
+     * "artist","artworkUrl","durationMs"}],"index":n,
+     * "positionMs":ms}. Runs on the JS bridge thread, so the store
+     * is posted to the main thread — it must order against the
+     * service's ACTION_PLAY index updates, which run there. Fire and
+     * forget: the service logs the sync; the web reads the result
+     * back through getNativeState.
+     */
+    @JavascriptInterface
+    public void syncNativeQueue(final String json) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        final Context appCtx = a.getApplicationContext();
+        a.runOnUiThread(() -> FlutePlaybackService.syncNativeQueue(appCtx, json));
+    }
+
+    /**
      * v1.9.12: what the native player is doing RIGHT NOW. The web's
      * boot re-sync calls this once on load: the service may have
      * outlived the WebView reload (it owns the notification and the
@@ -895,11 +916,14 @@ public class FluteBridge {
                 out.put("requestId", requestId);
                 out.put("playing", false);
                 out.put("videoId", "");
+                out.put("instanceId", "");
                 out.put("title", "");
                 out.put("artist", "");
                 out.put("artworkUrl", "");
                 out.put("durationMs", 0);
                 out.put("positionMs", 0);
+                out.put("queue", new JSONArray());
+                out.put("index", 0);
                 callJs("window.__fluteNativeStateResult && window.__fluteNativeStateResult("
                         + jsString(out.toString()) + ")");
             } catch (Exception ignored) {}
@@ -913,19 +937,30 @@ public class FluteBridge {
                 if (state != null) {
                     out.put("playing", state.optBoolean("playing", false));
                     out.put("videoId", state.optString("videoId", ""));
+                    out.put("instanceId", state.optString("instanceId", ""));
                     out.put("title", state.optString("title", ""));
                     out.put("artist", state.optString("artist", ""));
                     out.put("artworkUrl", state.optString("artworkUrl", ""));
                     out.put("durationMs", state.optLong("durationMs", 0));
                     out.put("positionMs", state.optLong("positionMs", 0));
+                    // v1.8.14: sync-back — the full native queue +
+                    // pointer, same shape as the sync payload. The
+                    // web's sync-back branch engages on these two
+                    // fields; without them the restored queue would
+                    // never reach the web.
+                    if (state.has("queue")) out.put("queue", state.optJSONArray("queue"));
+                    out.put("index", state.optInt("index", 0));
                 } else {
                     out.put("playing", false);
                     out.put("videoId", "");
+                    out.put("instanceId", "");
                     out.put("title", "");
                     out.put("artist", "");
                     out.put("artworkUrl", "");
                     out.put("durationMs", 0);
                     out.put("positionMs", 0);
+                    out.put("queue", new JSONArray());
+                    out.put("index", 0);
                 }
                 callJs("window.__fluteNativeStateResult && window.__fluteNativeStateResult("
                         + jsString(out.toString()) + ")");

@@ -86,6 +86,27 @@
             android:foregroundServiceType="mediaPlayback"
             android:exported="false" />
 
+        <!-- v1.8.14: headset / Bluetooth media buttons while the
+             session is idle. androidx.media3.session.MediaButtonReceiver
+             (media3-session 1.4.1, already a dependency) restarts the
+             playback service as a foreground service and forwards the
+             key event as ACTION_MEDIA_BUTTON — FlutePlaybackService
+             forwards that intent to the base MediaSessionService, which
+             routes it to the session. Without this receiver the system
+             discards the button press when the session is not active.
+             Note: the Android docs ask apps adding this receiver to
+             also implement onPlaybackResumption — Flute does not yet;
+             a press while the service is dead starts the service but
+             may not resume playback on its own (follow-up, not this
+             build). -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
         <!-- Notification buttons for the keep-alive service. Not exported:
              only our own notifications can reach it. -->
         <receiver
