@@ -1,6 +1,7 @@
 package com.flute.music;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -11,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.View;
 import android.view.ViewGroup;
@@ -21,6 +23,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.ValueCallback;
 import android.widget.Toast;
 
 import androidx.media3.common.C;
@@ -111,6 +114,17 @@ public class MainActivity extends Activity {
      *  is silently hidden from the drawer — exactly the "no notification
      *  at all" symptom. Asked once on launch and again on first play. */
     private static final int REQUEST_NOTIFICATIONS = 1001;
+
+    /** v1.8.16 (item 3): request code for the WebView file chooser
+     *  (playlist "Change cover" / Spotify CSV picker). 1001 is already
+     *  taken by REQUEST_NOTIFICATIONS; no onActivityResult existed
+     *  before this, so 1002 cannot collide with anything. */
+    private static final int REQUEST_FILE_CHOOSER = 1002;
+
+    /** v1.8.16 (item 3): pending WebView file-chooser callback — set
+     *  in onShowFileChooser, delivered (or nulled on cancel) in
+     *  onActivityResult. */
+    private ValueCallback<Uri[]> pendingFileChooserCallback;
 
     /** True once the system notification-permission prompt has been
      *  shown at least once. shouldShowRequestPermissionRationale() is
@@ -381,7 +395,93 @@ public class MainActivity extends Activity {
         // content from a stream host. A WebChromeClient keeps media
         // playback from being silently dropped by the WebView.
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        webView.setWebChromeClient(new WebChromeClient());
+        // v1.8.16 (item 3): onShowFileChooser — the plain
+        // new WebChromeClient() here had NO override, so the base
+        // implementation returned false and the WebView never showed a
+        // file chooser for ANY <input type=file>. That is why tapping
+        // "Change cover" on a playlist (and the CSV picker in
+        // SpotifyImportDialog, which uses the identical hidden-input +
+        // .click() pattern) silently did nothing. The override below
+        // launches a system picker and hands the chosen Uri(s) back
+        // through the callback in onActivityResult.
+        webView.setWebChromeClient(new WebChromeClient() {
+            @SuppressWarnings("deprecation") // startActivityForResult:
+            // the Activity Result API would need a launcher registered
+            // before onCreate; the classic call still works on API 34.
+            @Override
+            public boolean onShowFileChooser(WebView webView,
+                                             ValueCallback<Uri[]> filePathCallback,
+                                             FileChooserParams fileChooserParams) {
+                // A second tap while a chooser is already open must not
+                // leak the first callback — resolve it with null first,
+                // or its page would hang forever waiting for a result
+                // that never comes.
+                if (pendingFileChooserCallback != null) {
+                    pendingFileChooserCallback.onReceiveValue(null);
+                    pendingFileChooserCallback = null;
+                }
+                pendingFileChooserCallback = filePathCallback;
+
+                // The web app's two uses: accept="image/*" (playlist
+                // cover) and accept=".csv" (Spotify CSV import). Take
+                // the first non-empty accept type; a ".csv"-style
+                // extension accept is not a MIME type, so map it to
+                // text/csv instead of passing it to the intent.
+                String type = "*/*";
+                if (fileChooserParams != null) {
+                    String[] acceptTypes = fileChooserParams.getAcceptTypes();
+                    if (acceptTypes != null) {
+                        for (String a : acceptTypes) {
+                            if (a != null && !a.isEmpty()) {
+                                type = a;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (type.startsWith(".")) {
+                    type = ".csv".equalsIgnoreCase(type) ? "text/csv" : "*/*";
+                }
+                boolean multiple = fileChooserParams != null
+                        && fileChooserParams.getMode()
+                                == FileChooserParams.MODE_OPEN_MULTIPLE;
+
+                Intent intent;
+                // Android 13+ (API 33): the standard photo picker for
+                // images — no storage permission, no file-manager
+                // detour. On API 30 (the user's Android 11 phone) the
+                // picker does not exist, so ACTION_GET_CONTENT is the
+                // path there AND for non-image types (CSV) on every
+                // version. Both return a content:// Uri the WebView can
+                // read through the grant — no READ_EXTERNAL_STORAGE /
+                // READ_MEDIA_IMAGES permission is needed on any API
+                // level, which is why the manifest is untouched.
+                if (type.startsWith("image/")
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                    intent.setType("image/*");
+                    if (multiple) {
+                        intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 10);
+                    }
+                } else {
+                    intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType(type);
+                    if (multiple) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    intent = Intent.createChooser(intent, "Choose a file");
+                }
+                try {
+                    startActivityForResult(intent, REQUEST_FILE_CHOOSER);
+                } catch (ActivityNotFoundException e) {
+                    pendingFileChooserCallback = null;
+                    filePathCallback.onReceiveValue(null);
+                    return false;
+                }
+                return true;
+            }
+        });
 
         // The bridge the web app talks to: window.FluteNative.play(...) etc.
         // Only exists inside this APK — in a browser the same site just
@@ -538,6 +638,26 @@ public class MainActivity extends Activity {
         // running arrives here, not in a fresh onCreate.
         setIntent(intent);
         handleIncomingIntent(intent);
+    }
+
+    // v1.8.16 (item 3): result of the WebView file chooser launched
+    // from onShowFileChooser. parseResult handles both the single
+    // Uri (data.getData()) and multi-select ClipData, and returns
+    // null when the user cancelled (or the result was not OK) — the
+    // callback MUST be resolved either way, or the page's input
+    // promise hangs. The callback is cleared after delivery so a
+    // stale one can never be resolved twice.
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_FILE_CHOOSER) {
+            if (pendingFileChooserCallback != null) {
+                Uri[] result = WebChromeClient.FileChooserParams
+                        .parseResult(resultCode, data);
+                pendingFileChooserCallback.onReceiveValue(result);
+                pendingFileChooserCallback = null;
+            }
+        }
     }
 
     // ------------------------------------------------------------------

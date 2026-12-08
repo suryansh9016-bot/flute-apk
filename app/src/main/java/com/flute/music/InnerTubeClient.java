@@ -547,9 +547,21 @@ public class InnerTubeClient {
     /** Parse the "Artists" shelf of an unfiltered /search response.
      *  Shelf title is a runs object ("Artists"); rows are
      *  musicResponsiveListItemRenderer items with a browseEndpoint
-     *  browseId and a thumbnail. First Artists shelf wins, 10 cap. */
+     *  browseId and a thumbnail. First Artists shelf wins, 10 cap.
+     *
+     *  v1.8.16: the live unfiltered search has NO musicShelfRenderer
+     *  at all — artists arrive as bare itemSectionRenderer rows, one
+     *  musicResponsiveListItemRenderer each, with flex column 2 reading
+     *  "Artist • N subscribers" (verified live on web 2026-12-07 by
+     *  v1.9.26: "Shubh" -> AP Dhillon / Shubh rows with real browseIds
+     *  + avatars, zero shelves). When no shelf answers, scan those
+     *  rows instead, keeping only rows whose second column starts
+     *  with "Artist" — songs, albums, videos, playlists, profiles
+     *  and episodes are skipped by that prefix, never by guessing.
+     *  Mirrors web parseArtistsShelf (useYouTube.ts). */
     static List<Artist> parseArtists(JSONObject res) {
         List<Artist> out = new ArrayList<>();
+        List<String> seen = new ArrayList<>();
         try {
             List<JSONObject> shelves = new ArrayList<>();
             collect(res, "musicShelfRenderer", shelves);
@@ -559,28 +571,70 @@ public class InnerTubeClient {
                 List<JSONObject> items = new ArrayList<>();
                 collect(shelf, "musicResponsiveListItemRenderer", items);
                 for (JSONObject it : items) {
-                    Artist a = new Artist();
-                    JSONObject nav = it.optJSONObject("navigationEndpoint");
-                    if (nav != null) {
-                        JSONObject be = nav.optJSONObject("browseEndpoint");
-                        if (be != null) a.browseId = be.optString("browseId", "");
-                    }
-                    JSONArray cols = it.optJSONArray("flexColumns");
-                    JSONObject col0TextObj = null;
-                    if (cols != null && cols.length() > 0) {
-                        col0TextObj = deep(cols.optJSONObject(0), "musicResponsiveListItemFlexColumnRenderer", "text");
-                        a.name = firstRunText(col0TextObj);
-                        if (a.browseId.isEmpty()) a.browseId = firstRunBrowseId(col0TextObj);
-                    }
-                    JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
-                    a.thumbnail = lastThumb(thumb);
-                    if (!a.name.isEmpty()) out.add(a);
+                    Artist a = artistFromListItem(it);
+                    if (a == null) continue;
+                    String key = !a.browseId.isEmpty()
+                            ? a.browseId : "name:" + a.name.toLowerCase();
+                    if (seen.contains(key)) continue;
+                    seen.add(key);
+                    out.add(a);
                     if (out.size() >= 10) break;
                 }
                 if (!out.isEmpty()) break;
             }
+            if (out.isEmpty()) {
+                // Fallback leg: bare itemSectionRenderer rows (no shelf).
+                List<JSONObject> items = new ArrayList<>();
+                collect(res, "musicResponsiveListItemRenderer", items);
+                for (JSONObject it : items) {
+                    String col1Text = "";
+                    JSONArray cols = it.optJSONArray("flexColumns");
+                    if (cols != null && cols.length() > 1) {
+                        JSONObject col1 = deep(cols.optJSONObject(1),
+                                "musicResponsiveListItemFlexColumnRenderer", "text");
+                        col1Text = runsText(col1);
+                    }
+                    if (!col1Text.toLowerCase().startsWith("artist")) continue;
+                    Artist a = artistFromListItem(it);
+                    if (a == null) continue;
+                    String key = !a.browseId.isEmpty()
+                            ? a.browseId : "name:" + a.name.toLowerCase();
+                    if (seen.contains(key)) continue;
+                    seen.add(key);
+                    out.add(a);
+                    if (out.size() >= 10) break;
+                }
+            }
         } catch (Exception ignored) {}
         return out;
+    }
+
+    /** One artist row -> Artist, or null when it has no name. Mirrors
+     *  web artistFromListItem (useYouTube.ts): browseId from
+     *  navigationEndpoint.browseEndpoint (falling back to the first
+     *  run of flex column 0), name from the first run of column 0,
+     *  thumbnail from thumbnail.musicThumbnailRenderer.thumbnail
+     *  (lastThumb = largest). Shared by both parseArtists legs so the
+     *  shelf and the bare-row fallback read identical fields. */
+    private static Artist artistFromListItem(JSONObject it) {
+        if (it == null) return null;
+        Artist a = new Artist();
+        JSONObject nav = it.optJSONObject("navigationEndpoint");
+        if (nav != null) {
+            JSONObject be = nav.optJSONObject("browseEndpoint");
+            if (be != null) a.browseId = be.optString("browseId", "");
+        }
+        JSONArray cols = it.optJSONArray("flexColumns");
+        if (cols != null && cols.length() > 0) {
+            JSONObject col0TextObj = deep(cols.optJSONObject(0),
+                    "musicResponsiveListItemFlexColumnRenderer", "text");
+            a.name = firstRunText(col0TextObj);
+            if (a.browseId.isEmpty()) a.browseId = firstRunBrowseId(col0TextObj);
+        }
+        JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
+        a.thumbnail = lastThumb(thumb);
+        if (a.name.isEmpty()) return null;
+        return a;
     }
 
     public void getStream(final String videoId, final StreamCallback cb) {

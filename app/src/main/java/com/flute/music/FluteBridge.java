@@ -1062,8 +1062,8 @@ public class FluteBridge {
     //   fetchSpotifyPlaylist(id, requestId) fetches the public embed
     //     page natively (no CORS on the native side) and reports
     //     __fluteSpotifyPlaylistResult(json {requestId, ok, name,
-    //     tracks:[{title,artist,album,duration,artworkUrl}], error}).
-    //     "liked" has no public embed page and is rejected here — it
+    //     tracks:[{title,artist,album,duration,artworkUrl}], coverImage,
+    //     error}). "liked" has no public embed page and is rejected here — it
     //     can only come in through the in-app browser scrape or a CSV.
     // ------------------------------------------------------------------
 
@@ -1099,6 +1099,12 @@ public class FluteBridge {
                         out.put("ok", true);
                         out.put("name", data.optString("name", "Spotify Playlist"));
                         out.put("tracks", data.optJSONArray("tracks"));
+                        // v1.9.27: forward the playlist's own cover when
+                        // the embed page had an og:image — the web side
+                        // carries it into the Library playlist's coverImage.
+                        if (data.has("coverImage")) {
+                            out.put("coverImage", data.optString("coverImage"));
+                        }
                         DiagnosticsLog.log("SPOTIFY", "link import OK: \"" + data.optString("name", "") + "\"");
                     }
                 }

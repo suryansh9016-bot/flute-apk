@@ -71,8 +71,9 @@ public final class SpotifyImport {
     }
 
     /** Fetch + parse the public embed page for one playlist id.
-     *  Returns {name, tracks:[{title,artist,album,duration,artworkUrl}]}
-     *  (duration in seconds), or null on any failure. */
+     *  Returns {name, tracks:[{title,artist,album,duration,artworkUrl}],
+     *  coverImage} (duration in seconds; coverImage only when the page
+     *  had an og:image), or null on any failure. */
     public static JSONObject fetchEmbedPlaylist(String playlistId) {
         if (playlistId == null || playlistId.isEmpty() || "liked".equals(playlistId)) return null;
         HttpURLConnection conn = null;
@@ -120,7 +121,8 @@ public final class SpotifyImport {
      *  __NEXT_DATA__ JSON and collect every track-shaped object — the OLD
      *  shape (name + artists[{name}] + duration_ms) and the NEW shape
      *  (title + subtitle + duration in ms, in trackList arrays) — plus
-     *  the og:title / <title> for the playlist name. */
+     *  the og:title / <title> for the playlist name and the og:image
+     *  for the playlist's own cover (v1.9.27). */
     public static JSONObject parseEmbedHtml(String html) {
         if (html == null || html.isEmpty()) return null;
         try {
@@ -136,6 +138,23 @@ public final class SpotifyImport {
                     name = t.group(1).replaceAll("\\s*\\|\\s*Spotify\\s*$", "").trim();
                 }
             }
+
+            // v1.9.27 parity with the web parseEmbedHtml: the playlist's
+            // own cover (Spotify og:image, an i.scdn.co URL). Same
+            // dual-order match as og:title — property first, then
+            // content-first.
+            String coverImage = "";
+            Matcher ogImg = Pattern.compile(
+                    "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
+                    Pattern.CASE_INSENSITIVE).matcher(html);
+            boolean imgFound = ogImg.find();
+            if (!imgFound) {
+                ogImg = Pattern.compile(
+                        "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:image[\"']",
+                        Pattern.CASE_INSENSITIVE).matcher(html);
+                imgFound = ogImg.find();
+            }
+            if (imgFound) coverImage = ogImg.group(1).trim();
 
             String jsonText = null;
             Matcher nd = Pattern.compile(
@@ -161,6 +180,7 @@ public final class SpotifyImport {
             JSONObject out = new JSONObject();
             out.put("name", name == null || name.isEmpty() ? "Spotify Playlist" : name);
             out.put("tracks", deduped);
+            if (!coverImage.isEmpty()) out.put("coverImage", coverImage);
             return out;
         } catch (Exception ignored) {
             return null;
