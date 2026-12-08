@@ -124,6 +124,15 @@ public class InnerTubeClient {
     /** Song filter params for /search (music_songs). From RiMusic/Kreate. */
     private static final String SEARCH_SONG_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 
+    /** v1.9.30 (APK 1.8.18): Artists / Albums filter params for
+     *  /search (music_artists / music_albums). Same family as
+     *  SEARCH_SONG_PARAMS. Verified live 2026-12-08: the Artists
+     *  filter returns the exact singer first ("Anuv Jain" -> Anuv
+     *  Jain #1, "Karan" -> Karan Aujla #1) where the unfiltered
+     *  search returns bigger names instead and buries the match. */
+    private static final String SEARCH_ARTIST_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D";
+    private static final String SEARCH_ALBUM_PARAMS = "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D";
+
     /** Optional proof-of-origin token. Empty unless set at runtime. */
     private String poToken = "";
     /** Optional visitorData (from a music.youtube.com page fetch). */
@@ -196,6 +205,35 @@ public class InnerTubeClient {
 
     public interface ArtistCallback {
         void onResult(List<Artist> artists, String clientUsed, String error);
+    }
+
+    /** v1.9.30 (APK 1.8.18): one album row from the Albums-filtered
+     *  /search — musicTwoRowItemRenderer items. browseId is the album
+     *  page id ("MPREb_..."), used to open the album's tracklist.
+     *  year is parsed from the subtitle ("Album • Artist • 2023");
+     *  0 when the subtitle carries no year. */
+    public static class Album {
+        public String browseId = "";
+        public String title = "";
+        public String artist = "";
+        public String year = "";
+        public String thumbnail = "";
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("browseId", browseId);
+                o.put("title", title);
+                o.put("artist", artist);
+                o.put("year", year);
+                o.put("thumbnail", thumbnail);
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+
+    public interface AlbumCallback {
+        void onResult(List<Album> albums, String clientUsed, String error);
     }
 
     public static class StreamResult {
@@ -506,6 +544,79 @@ public class InnerTubeClient {
         });
     }
 
+    /** v1.9.30 (APK 1.8.18): Artists-filtered search — same ladder as
+     *  searchArtists, but with SEARCH_ARTIST_PARAMS so YouTube Music
+     *  returns its dedicated Artists results: the exact singer first,
+     *  with a real profile thumbnail and browseId. The old unfiltered
+     *  search is untouched (still used for the All-tab shelf). Rows
+     *  are parsed by parseArtists with a 20 cap — the filter returns
+     *  up to 20 artists ("Karan" -> 20 rows) and the web side dedupes
+     *  by normalized name ("Shubh" vs "Shubh."). */
+    public void searchArtistsFiltered(final String query, final ArtistCallback cb) {
+        executor.execute(() -> {
+            long start = System.currentTimeMillis();
+            List<Artist> out = null;
+            String used = "", lastErr = "";
+            for (ClientDef c : SEARCH_CLIENTS) {
+                if (System.currentTimeMillis() - start > SEARCH_DEADLINE_MS) {
+                    lastErr = "deadline " + SEARCH_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("query", query);
+                    body.put("params", SEARCH_ARTIST_PARAMS);
+                    JSONObject res = post("search", body, c, SEARCH_DEADLINE_MS - (System.currentTimeMillis() - start));
+                    out = parseArtists(res, 20);
+                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    lastErr = c.name + ": 0 results";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "searchArtistsFiltered " + c.name + " failed", e);
+                }
+            }
+            final List<Artist> fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(
+                    fOut == null ? new ArrayList<Artist>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+        });
+    }
+
+    /** v1.9.30 (APK 1.8.18): Albums-filtered search — same ladder,
+     *  SEARCH_ALBUM_PARAMS, rows parsed by parseAlbums (two-row items
+     *  with MPREb_ browseId, title, artist, year, cover). This is what
+     *  makes the Albums tab show real YouTube Music albums instead of
+     *  only iTunes-derived ones. */
+    public void searchAlbumsFiltered(final String query, final AlbumCallback cb) {
+        executor.execute(() -> {
+            long start = System.currentTimeMillis();
+            List<Album> out = null;
+            String used = "", lastErr = "";
+            for (ClientDef c : SEARCH_CLIENTS) {
+                if (System.currentTimeMillis() - start > SEARCH_DEADLINE_MS) {
+                    lastErr = "deadline " + SEARCH_DEADLINE_MS + "ms exceeded";
+                    break;
+                }
+                try {
+                    JSONObject body = baseContext(c);
+                    body.put("query", query);
+                    body.put("params", SEARCH_ALBUM_PARAMS);
+                    JSONObject res = post("search", body, c, SEARCH_DEADLINE_MS - (System.currentTimeMillis() - start));
+                    out = parseAlbums(res);
+                    if (out != null && !out.isEmpty()) { used = c.name; break; }
+                    lastErr = c.name + ": 0 results";
+                } catch (Exception e) {
+                    lastErr = c.name + ": " + e.getMessage();
+                    Log.w(TAG, "searchAlbumsFiltered " + c.name + " failed", e);
+                }
+            }
+            final List<Album> fOut = out;
+            final String fUsed = used, fErr = lastErr;
+            mainHandler.post(() -> cb.onResult(
+                    fOut == null ? new ArrayList<Album>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+        });
+    }
+
     /** v1.8.0: generic InnerTube /browse — returns the RAW browse JSON
      *  to the caller (the web side parses it with its own
      *  collectKey/parseSearchList helpers, so no parsing is duplicated
@@ -563,8 +674,16 @@ public class InnerTubeClient {
      *  rows instead, keeping only rows whose second column starts
      *  with "Artist" — songs, albums, videos, playlists, profiles
      *  and episodes are skipped by that prefix, never by guessing.
-     *  Mirrors web parseArtistsShelf (useYouTube.ts). */
+     *  Mirrors web parseArtistsShelf (useYouTube.ts).
+     *
+     *  v1.9.30: cap is a parameter — the unfiltered search caps at 10,
+     *  the Artists-filtered search at 20 (the filter returns up to 20
+     *  rows; the web side dedupes by normalized name). */
     static List<Artist> parseArtists(JSONObject res) {
+        return parseArtists(res, 10);
+    }
+
+    static List<Artist> parseArtists(JSONObject res, int cap) {
         List<Artist> out = new ArrayList<>();
         List<String> seen = new ArrayList<>();
         try {
@@ -583,7 +702,7 @@ public class InnerTubeClient {
                     if (seen.contains(key)) continue;
                     seen.add(key);
                     out.add(a);
-                    if (out.size() >= 10) break;
+                    if (out.size() >= cap) break;
                 }
                 if (!out.isEmpty()) break;
             }
@@ -607,11 +726,117 @@ public class InnerTubeClient {
                     if (seen.contains(key)) continue;
                     seen.add(key);
                     out.add(a);
-                    if (out.size() >= 10) break;
+                    if (out.size() >= cap) break;
                 }
             }
         } catch (Exception ignored) {}
         return out;
+    }
+
+    /** v1.9.30 (APK 1.8.18): parse album rows from an Albums-filtered
+     *  /search response. Two shapes, verified live 2026-12-08:
+     *  (1) the filtered search returns musicResponsiveListItemRenderer
+     *  rows inside an "Albums" shelf — col0 title, col1 "Single •
+     *  Artist • 2020", browseId MPREb_... on the row's
+     *  navigationEndpoint; (2) carousel two-row items
+     *  (musicTwoRowItemRenderer) on artist pages. The first version
+     *  only scanned two-row items and found nothing on a filtered
+     *  search — the list leg is what actually answers. Deduped by
+     *  browseId (then title+artist), 20 cap. Mirrors the web
+     *  parseAlbumsFromSearch in useYouTube.ts. */
+    static List<Album> parseAlbums(JSONObject res) {
+        List<Album> out = new ArrayList<>();
+        List<String> seen = new ArrayList<>();
+        try {
+            // Leg 1: carousel two-row items (artist page).
+            List<JSONObject> twoRow = new ArrayList<>();
+            collect(res, "musicTwoRowItemRenderer", twoRow);
+            for (JSONObject it : twoRow) {
+                Album a = albumFromTwoRow(it);
+                if (a == null) continue;
+                String key = !a.browseId.isEmpty()
+                        ? a.browseId : "title:" + (a.title + "|" + a.artist).toLowerCase();
+                if (seen.contains(key)) continue;
+                seen.add(key);
+                out.add(a);
+                if (out.size() >= 20) break;
+            }
+            // Leg 2: list rows inside an "Albums" shelf (filtered
+            // search). Restricted to that shelf so other shelves'
+            // rows are never mistaken for albums.
+            if (out.size() < 20) {
+                List<JSONObject> shelves = new ArrayList<>();
+                collect(res, "musicShelfRenderer", shelves);
+                for (JSONObject shelf : shelves) {
+                    String title = runsText(shelf.optJSONObject("title")).toLowerCase();
+                    if (!title.contains("album")) continue;
+                    List<JSONObject> items = new ArrayList<>();
+                    collect(shelf, "musicResponsiveListItemRenderer", items);
+                    for (JSONObject it : items) {
+                        Album a = albumFromListItem(it);
+                        if (a == null) continue;
+                        String key = !a.browseId.isEmpty()
+                                ? a.browseId : "title:" + (a.title + "|" + a.artist).toLowerCase();
+                        if (seen.contains(key)) continue;
+                        seen.add(key);
+                        out.add(a);
+                        if (out.size() >= 20) break;
+                    }
+                    if (!out.isEmpty()) break;
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static Album albumFromTwoRow(JSONObject it) {
+        Album a = new Album();
+        a.title = runsText(it.optJSONObject("title"));
+        String subText = runsText(it.optJSONObject("subtitle"));
+        String[] parts = subText.split(" • ");
+        if (parts.length >= 2) a.artist = parts[1].trim();
+        for (String p : parts) {
+            String t = p.trim();
+            if (t.matches("\\d{4}")) { a.year = t; break; }
+        }
+        JSONObject nav = it.optJSONObject("navigationEndpoint");
+        if (nav != null) {
+            JSONObject be = nav.optJSONObject("browseEndpoint");
+            if (be != null) a.browseId = be.optString("browseId", "");
+        }
+        JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
+        a.thumbnail = lastThumb(thumb);
+        if (a.title.isEmpty()) return null;
+        return a;
+    }
+
+    private static Album albumFromListItem(JSONObject it) {
+        Album a = new Album();
+        JSONArray cols = it.optJSONArray("flexColumns");
+        if (cols == null || cols.length() == 0) return null;
+        JSONObject col0TextObj = deep(cols.optJSONObject(0),
+                "musicResponsiveListItemFlexColumnRenderer", "text");
+        a.title = firstRunText(col0TextObj);
+        if (a.title.isEmpty()) return null;
+        if (cols.length() > 1) {
+            JSONObject col1TextObj = deep(cols.optJSONObject(1),
+                    "musicResponsiveListItemFlexColumnRenderer", "text");
+            String subText = runsText(col1TextObj);
+            String[] parts = subText.split(" • ");
+            if (parts.length >= 2) a.artist = parts[1].trim();
+            for (String p : parts) {
+                String t = p.trim();
+                if (t.matches("\\d{4}")) { a.year = t; break; }
+            }
+        }
+        JSONObject nav = it.optJSONObject("navigationEndpoint");
+        if (nav != null) {
+            JSONObject be = nav.optJSONObject("browseEndpoint");
+            if (be != null) a.browseId = be.optString("browseId", "");
+        }
+        JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
+        a.thumbnail = lastThumb(thumb);
+        return a;
     }
 
     /** v1.9.28: "41.2M monthly listeners" / "254M monthly audience" /
@@ -1259,7 +1484,21 @@ public class InnerTubeClient {
         if (thumbObj == null) return "";
         JSONArray thumbs = thumbObj.optJSONArray("thumbnails");
         if (thumbs == null || thumbs.length() == 0) return "";
-        return thumbs.optJSONObject(thumbs.length() - 1).optString("url", "");
+        // v1.9.30: pick by WIDTH, not position. YT arrays are ascending
+        // today, so "last" and "largest" agree now — but the order is a
+        // server detail, and a 60px thumb in last place used to be a
+        // blurry cover. Name kept: callers read it as "the best thumb".
+        String best = "";
+        int bestW = -1;
+        for (int i = 0; i < thumbs.length(); i++) {
+            JSONObject t = thumbs.optJSONObject(i);
+            if (t == null) continue;
+            String url = t.optString("url", "");
+            if (url.isEmpty()) continue;
+            int w = t.optInt("width", 0);
+            if (w >= bestW) { bestW = w; best = url; }
+        }
+        return best;
     }
 
     static long parseDuration(String s) {

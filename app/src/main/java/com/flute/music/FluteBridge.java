@@ -285,6 +285,48 @@ public class FluteBridge {
         });
     }
 
+    /** v1.9.30 (APK 1.8.18): Artists-filtered search — same callback
+     *  shape as innerTubeSearchArtists, different window:
+     *  __fluteInnerTubeSearchArtistsFilteredResult(json {requestId,
+     *  clientUsed, error, artists}). */
+    @JavascriptInterface
+    public void innerTubeSearchArtistsFiltered(final String query, final String requestId) {
+        innerTube.searchArtistsFiltered(query, (artists, clientUsed, error) -> {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("clientUsed", clientUsed);
+                out.put("error", error == null ? "" : error);
+                JSONArray arr = new JSONArray();
+                for (InnerTubeClient.Artist a : artists) arr.put(a.toJson());
+                out.put("artists", arr);
+                callJs("window.__fluteInnerTubeSearchArtistsFilteredResult && window.__fluteInnerTubeSearchArtistsFilteredResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /** v1.9.30 (APK 1.8.18): Albums-filtered search. Callback:
+     *  __fluteInnerTubeSearchAlbumsFilteredResult(json {requestId,
+     *  clientUsed, error, albums: [{browseId, title, artist, year,
+     *  thumbnail}]}). */
+    @JavascriptInterface
+    public void innerTubeSearchAlbumsFiltered(final String query, final String requestId) {
+        innerTube.searchAlbumsFiltered(query, (albums, clientUsed, error) -> {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("clientUsed", clientUsed);
+                out.put("error", error == null ? "" : error);
+                JSONArray arr = new JSONArray();
+                for (InnerTubeClient.Album a : albums) arr.put(a.toJson());
+                out.put("albums", arr);
+                callJs("window.__fluteInnerTubeSearchAlbumsFilteredResult && window.__fluteInnerTubeSearchAlbumsFilteredResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
     /** v1.9.28 (APK 1.8.17): artist photo via Deezer, fetched natively.
      *  The web Deezer fetch is CORS-blocked in the WebView (no
      *  Access-Control-Allow-Origin, verified live 2026-12-07), so the
