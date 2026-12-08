@@ -23,8 +23,13 @@ import androidx.media3.datasource.cache.CacheWriter;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -275,6 +280,76 @@ public class FluteBridge {
                 for (InnerTubeClient.Artist a : artists) arr.put(a.toJson());
                 out.put("artists", arr);
                 callJs("window.__fluteInnerTubeSearchArtistsResult && window.__fluteInnerTubeSearchArtistsResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /** v1.9.28 (APK 1.8.17): artist photo via Deezer, fetched natively.
+     *  The web Deezer fetch is CORS-blocked in the WebView (no
+     *  Access-Control-Allow-Origin, verified live 2026-12-07), so the
+     *  phone only gets artist photos through this bridge — iTunes
+     *  musicArtist results carry no artwork at all. Exact-name match
+     *  only (same rule as the web fallback in lib/deezer.ts): a
+     *  near-miss would be a wrong photo. Callback:
+     *  __fluteNativeArtistImageResult(json {requestId, imageUrl,
+     *  error}). Runs on its own single thread, never the JS thread,
+     *  and never touches playback, notification, queue or cache. */
+    private static final ExecutorService sArtistImageExecutor =
+            Executors.newSingleThreadExecutor();
+
+    private static String normArtistName(String s) {
+        if (s == null) return "";
+        return s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim();
+    }
+
+    @JavascriptInterface
+    public void searchArtistImage(final String name, final String requestId) {
+        sArtistImageExecutor.execute(() -> {
+            String imageUrl = "";
+            String error = "";
+            HttpURLConnection conn = null;
+            try {
+                String url = "https://api.deezer.com/search/artist?q="
+                        + URLEncoder.encode(name, "UTF-8") + "&limit=5";
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("Accept", "application/json");
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    error = "deezer http " + code;
+                } else {
+                    BufferedReader r = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                    r.close();
+                    JSONArray data = new JSONObject(sb.toString()).optJSONArray("data");
+                    String target = normArtistName(name);
+                    if (data != null) {
+                        for (int i = 0; i < data.length(); i++) {
+                            JSONObject a = data.optJSONObject(i);
+                            if (a == null) continue;
+                            if (!normArtistName(a.optString("name", "")).equals(target)) continue;
+                            imageUrl = a.optString("picture_big", "");
+                            if (imageUrl.isEmpty()) imageUrl = a.optString("picture_medium", "");
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage() == null ? "deezer fetch failed" : e.getMessage();
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            try {
+                JSONObject out = new JSONObject();
+                out.put("requestId", requestId);
+                out.put("imageUrl", imageUrl);
+                out.put("error", error);
+                callJs("window.__fluteNativeArtistImageResult && window.__fluteNativeArtistImageResult("
                         + jsString(out.toString()) + ")");
             } catch (Exception ignored) {}
         });

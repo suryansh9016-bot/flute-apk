@@ -177,6 +177,10 @@ public class InnerTubeClient {
         public String browseId = "";
         public String name = "";
         public String thumbnail = "";
+        /** v1.9.28: monthly listeners / subscribers, parsed from the
+         *  row's second column ("Artist • 41.2M monthly listeners").
+         *  0 when the row carried no number. */
+        public long audience = 0;
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -184,6 +188,7 @@ public class InnerTubeClient {
                 o.put("browseId", browseId);
                 o.put("name", name);
                 o.put("thumbnail", thumbnail);
+                o.put("audience", audience);
             } catch (Exception ignored) {}
             return o;
         }
@@ -609,6 +614,32 @@ public class InnerTubeClient {
         return out;
     }
 
+    /** v1.9.28: "41.2M monthly listeners" / "254M monthly audience" /
+     *  "1.2M subscribers" / "12.5K subscribers" -> 41200000 /
+     *  254000000 / 1200000 / 12500. Plain "1,234 subscribers" works
+     *  too. 0 when no number is present. Mirrors web parseAudience
+     *  (useYouTube.ts). */
+    static long parseAudience(String text) {
+        if (text == null) return 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "([\\d,.]+)\\s*([KMB])?\\b",
+                java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text);
+        if (!m.find()) return 0;
+        try {
+            double num = Double.parseDouble(m.group(1).replace(",", ""));
+            String suf = m.group(2);
+            double mult = 1;
+            if (suf != null) {
+                if (suf.equalsIgnoreCase("K")) mult = 1e3;
+                else if (suf.equalsIgnoreCase("M")) mult = 1e6;
+                else if (suf.equalsIgnoreCase("B")) mult = 1e9;
+            }
+            return Math.round(num * mult);
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
     /** One artist row -> Artist, or null when it has no name. Mirrors
      *  web artistFromListItem (useYouTube.ts): browseId from
      *  navigationEndpoint.browseEndpoint (falling back to the first
@@ -630,6 +661,15 @@ public class InnerTubeClient {
                     "musicResponsiveListItemFlexColumnRenderer", "text");
             a.name = firstRunText(col0TextObj);
             if (a.browseId.isEmpty()) a.browseId = firstRunBrowseId(col0TextObj);
+        }
+        // v1.9.28: the row's second column carries the popularity
+        // signal ("Artist • 41.2M monthly listeners") — capture it so
+        // the web side can rank the exact singer above the bigger
+        // names YT Music returns instead.
+        if (cols != null && cols.length() > 1) {
+            JSONObject col1TextObj = deep(cols.optJSONObject(1),
+                    "musicResponsiveListItemFlexColumnRenderer", "text");
+            a.audience = parseAudience(runsText(col1TextObj));
         }
         JSONObject thumb = deep(it, "thumbnail", "musicThumbnailRenderer", "thumbnail");
         a.thumbnail = lastThumb(thumb);
