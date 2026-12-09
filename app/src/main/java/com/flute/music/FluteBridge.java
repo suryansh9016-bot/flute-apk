@@ -1493,12 +1493,67 @@ public class FluteBridge {
             return;
         }
         a.runOnUiThread(() -> {
-            if (!fireInstallIntent(a)) {
+            // v1.9.32: say WHY it failed — "the update is gone" was
+            // wrong when the file was right there and the installer
+            // just didn't open, which left the user with no next step.
+            File apk = downloadedApkFile(a);
+            if (apk == null || !apk.exists()) {
                 sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
+            } else if (!fireInstallIntent(a)) {
+                sendUpdateResult("failed", "The installer didn't open. Tap Install again.");
             } else {
                 sendUpdateResult("installing", null);
             }
         });
+    }
+
+    /** v1.9.32 — live download progress for the web's progress bar.
+     *  DownloadManager reports bytes downloaded so far + total size;
+     *  the web polls this every 500ms while downloading so the user
+     *  sees a real moving line instead of a stuck "Downloading…".
+     *  JSON: {"status":"downloading|downloaded|failed|none",
+     *  "downloadedBytes":N,"totalBytes":M}. "none" = no download was
+     *  ever started (or its record is gone) and no file is on disk —
+     *  the web treats a persistent "none" while downloading as a
+     *  died-without-a-callback download and offers a retry instead
+     *  of hanging. Never throws. */
+    @JavascriptInterface
+    public String getUpdateDownloadProgress() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a == null) return "{\"status\":\"none\"}";
+            if (getDownloadedApkVersionCode() > 0) {
+                File f = downloadedApkFile(a);
+                long total = f != null && f.exists() ? f.length() : 0;
+                return "{\"status\":\"downloaded\",\"downloadedBytes\":" + total
+                        + ",\"totalBytes\":" + total + "}";
+            }
+            SharedPreferences prefs = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
+            long id = prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1);
+            if (id < 0) return "{\"status\":\"none\"}";
+            DownloadManager dm = (DownloadManager) a.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) return "{\"status\":\"failed\"}";
+            Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id));
+            if (cursor == null) return "{\"status\":\"failed\"}";
+            try {
+                if (!cursor.moveToFirst()) return "{\"status\":\"failed\"}";
+                int status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                if (status == DownloadManager.STATUS_FAILED) return "{\"status\":\"failed\"}";
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    return "{\"status\":\"downloaded\",\"downloadedBytes\":0,\"totalBytes\":0}";
+                }
+                long downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(
+                        DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                long total = cursor.getLong(cursor.getColumnIndexOrThrow(
+                        DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                return "{\"status\":\"downloading\",\"downloadedBytes\":" + downloaded
+                        + ",\"totalBytes\":" + total + "}";
+            } finally {
+                cursor.close();
+            }
+        } catch (Exception ignored) {
+            return "{\"status\":\"none\"}";
+        }
     }
 
     /** ACTION_VIEW + FileProvider URI: the system installer opens
