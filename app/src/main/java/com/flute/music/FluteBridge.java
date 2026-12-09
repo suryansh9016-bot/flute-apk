@@ -1297,16 +1297,27 @@ public class FluteBridge {
     /** versionCode of an already-downloaded update APK, or 0 when
      *  none is downloaded (or the file is gone). The web offers
      *  "Install" instead of "Download & install" when this matches
-     *  the latest versionCode. */
+     *  the latest versionCode. v1.9.33: a downloaded file whose
+     *  saved version is not newer than the running build is STALE
+     *  (the user installed the update from the file manager and
+     *  reopened the app, or the file is older than the app) — it is
+     *  deleted here and the record cleared, so the update card can
+     *  never offer Install for an update that is already done. */
     @JavascriptInterface
     public int getDownloadedApkVersionCode() {
         try {
             MainActivity a = activityRef.get();
             if (a == null) return 0;
-            int code = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
-                    .getInt(KEY_DOWNLOADED_VERSION, 0);
+            SharedPreferences prefs = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
+            int code = prefs.getInt(KEY_DOWNLOADED_VERSION, 0);
             File f = downloadedApkFile(a);
-            return (code > 0 && f != null && f.exists()) ? code : 0;
+            if (code <= 0 || f == null || !f.exists()) return 0;
+            if (code <= BuildConfig.VERSION_CODE) {
+                f.delete();
+                prefs.edit().remove(KEY_DOWNLOADED_VERSION).apply();
+                return 0;
+            }
+            return code;
         } catch (Exception ignored) {
             return 0;
         }
