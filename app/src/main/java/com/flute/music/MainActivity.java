@@ -891,7 +891,16 @@ public class MainActivity extends Activity {
             mediaController = null;
         }
         if (controllerFuture != null) {
-            MediaController.releaseFuture(controllerFuture);
+            // v1.8.22: releasing a controller whose service connection
+            // never bound (or was already unbound) throws
+            // IllegalArgumentException ("Service not registered") from
+            // inside MediaController's release and crashes the app on
+            // exit — seen 2026-12-10 21:56:42. A release must never
+            // kill the app, so the throw is swallowed here.
+            try {
+                MediaController.releaseFuture(controllerFuture);
+            } catch (Throwable ignored) {
+            }
             controllerFuture = null;
         }
     }
