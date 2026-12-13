@@ -1433,6 +1433,17 @@ public class FlutePlaybackService extends MediaSessionService {
             // v1.8.14 fix: next PLAYABLE entry — empty-videoId
             // placeholders are skipped, never removed.
             target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+            if (target < 0 && sRepeatAll) {
+                // v1.8.23: repeat-all wraps on natural end but the
+                // notification Next tap at the last track did
+                // nothing (log 2026-12-13 09:40, six dead taps) —
+                // wrap to the first playable entry, like the
+                // in-app Next.
+                target = findPlayableIndexLocked(0, +1);
+                if (target >= 0) {
+                    DiagnosticsLog.log("NOTIF", "notification next — repeat-all wrap to index " + target);
+                }
+            }
             if (target < 0) {
                 DiagnosticsLog.log("NOTIF", "notification next — end of native queue, doing nothing (size "
                         + sNativeQueue.size() + ", index " + sNativeQueueIndex + ")");
@@ -1454,6 +1465,9 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             if (player != null && player.getCurrentPosition() > 3000) {
                 player.seekTo(0); // restart, like the web's prev
+                // v1.8.23: a restart must actually play — double-back
+                // with no previous song left 0:00 stuck paused.
+                player.play();
                 return;
             }
         } catch (Throwable ignored) {
@@ -1463,6 +1477,14 @@ public class FlutePlaybackService extends MediaSessionService {
             // v1.8.14 fix: previous PLAYABLE entry — empty-videoId
             // placeholders are skipped backward, never removed.
             target = findPlayableIndexLocked(sNativeQueueIndex - 1, -1);
+            if (target < 0 && sRepeatAll) {
+                // v1.8.23: same wrap as notification Next — Prev at
+                // the first track under repeat-all goes to the last.
+                target = findPlayableIndexLocked(sNativeQueue.size() - 1, -1);
+                if (target >= 0) {
+                    DiagnosticsLog.log("NOTIF", "notification prev — repeat-all wrap to index " + target);
+                }
+            }
             if (target < 0) {
                 DiagnosticsLog.log("NOTIF", "notification prev — start of native queue, doing nothing (index "
                         + sNativeQueueIndex + ")");
