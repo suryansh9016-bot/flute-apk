@@ -80,6 +80,10 @@ public class StreamUrlCache {
                 System.currentTimeMillis()));
     }
 
+    public static synchronized void invalidate(String videoId) {
+        if (videoId != null) CACHE.remove(videoId);
+    }
+
     public static synchronized void clear() {
         CACHE.clear();
     }

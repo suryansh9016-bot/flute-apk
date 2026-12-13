@@ -15,6 +15,7 @@ public class FluteActionReceiver extends BroadcastReceiver {
     public static final String ACTION_TOGGLE = "com.flute.music.ACTION_TOGGLE";
     public static final String ACTION_NEXT = "com.flute.music.ACTION_NEXT";
     public static final String ACTION_PREV = "com.flute.music.ACTION_PREV";
+    public static final String ACTION_ADD = "com.flute.music.ACTION_ADD";
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -30,6 +31,9 @@ public class FluteActionReceiver extends BroadcastReceiver {
                 break;
             case ACTION_PREV:
                 activity.onNotificationAction("prev");
+                break;
+            case ACTION_ADD:
+                activity.onNotificationAction("add");
                 break;
             default:
                 break;

@@ -219,6 +219,8 @@ public class FlutePlaybackService extends MediaSessionService {
      *  pre-queued next item happens inside ExoPlayer and never asks the
      *  web, so the song always moved on. */
     private static volatile int sRepeatMode = Player.REPEAT_MODE_OFF;
+    private static final java.util.Map<String, Long> sErrorRetryAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     // ---- v1.8.14: NATIVE QUEUE OWNERSHIP (see class header) ----
     // SharedPreferences file + keys — EXACT contract names. The web
@@ -847,6 +849,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final String CUSTOM_ACTION_PREV = "com.flute.music.ACTION_PREV";
     private static final String CUSTOM_ACTION_TOGGLE = "com.flute.music.ACTION_TOGGLE";
     private static final String CUSTOM_ACTION_NEXT = "com.flute.music.ACTION_NEXT";
+    private static final String CUSTOM_ACTION_ADD = "com.flute.music.ACTION_ADD";
 
     // v1.7.9 — LAUNCH-CRASH FIX (2026-12-05): these MUST pass a real
     // Bundle, never null. Media3 1.4.1 SessionCommand(String, Bundle)
@@ -865,6 +868,8 @@ public class FlutePlaybackService extends MediaSessionService {
             new SessionCommand(CUSTOM_ACTION_TOGGLE, new Bundle());
     private static final SessionCommand CMD_NEXT =
             new SessionCommand(CUSTOM_ACTION_NEXT, new Bundle());
+    private static final SessionCommand CMD_ADD =
+            new SessionCommand(CUSTOM_ACTION_ADD, new Bundle());
 
     private final MediaSession.Callback sessionCallback = new MediaSession.Callback() {
         @Override
@@ -881,6 +886,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     .add(CMD_PREV)
                     .add(CMD_TOGGLE)
                     .add(CMD_NEXT)
+                    .add(CMD_ADD)
                     .build();
             return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(commands)
@@ -899,6 +905,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 onNotificationPrev();
             } else if (CUSTOM_ACTION_TOGGLE.equals(action)) {
                 onNotificationToggle();
+            } else if (CUSTOM_ACTION_ADD.equals(action)) {
+                onNotificationAdd();
             } else {
                 return Futures.immediateFuture(
                         new SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED));
@@ -1005,7 +1013,14 @@ public class FlutePlaybackService extends MediaSessionService {
      *  legacy PlaybackStateCompat path; the provider sets compact 0/1/2
      *  itself. */
     List<CommandButton> buildCustomLayout(boolean isPlaying) {
-        List<CommandButton> layout = new ArrayList<>(3);
+        List<CommandButton> layout = new ArrayList<>(4);
+        // v1.8.24: Spotify-style + on the left — saves the playing
+        // song to Liked Songs (web toggles + toasts).
+        layout.add(new CommandButton.Builder()
+                .setIconResId(R.drawable.ic_add)
+                .setSessionCommand(CMD_ADD)
+                .setDisplayName("Add to Liked Songs")
+                .build());
         Bundle prevExtras = new Bundle();
         prevExtras.putInt(DefaultMediaNotificationProvider.COMMAND_KEY_COMPACT_VIEW_INDEX, 0);
         layout.add(new CommandButton.Builder(CommandButton.ICON_PREVIOUS)
@@ -1502,6 +1517,16 @@ public class FlutePlaybackService extends MediaSessionService {
      * is not in the notification controller's available set. Returns
      * true if the action was one of ours.
      */
+    /** v1.8.24: notification + — web toggles Liked for the current
+     *  song and toasts. Playback untouched. */
+    void onNotificationAdd() {
+        DiagnosticsLog.log("NOTIF", "notification + tapped — toggling Liked");
+        MainActivity a = MainActivity.getCurrent();
+        if (a != null) {
+            a.callJs("window.__fluteNativeCommand && window.__fluteNativeCommand('add')");
+        }
+    }
+
     boolean handleNotificationAction(String action) {
         if (CUSTOM_ACTION_NEXT.equals(action)) {
             onNotificationNext();
@@ -1511,6 +1536,9 @@ public class FlutePlaybackService extends MediaSessionService {
             return true;
         } else if (CUSTOM_ACTION_TOGGLE.equals(action)) {
             onNotificationToggle();
+            return true;
+        } else if (CUSTOM_ACTION_ADD.equals(action)) {
+            onNotificationAdd();
             return true;
         }
         return false;
@@ -1657,6 +1685,27 @@ public class FlutePlaybackService extends MediaSessionService {
             String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
                     .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
             DiagnosticsLog.log("ERROR", "ExoPlayer error: " + msg + " (code " + error.errorCode + ")");
+            // v1.8.24: a 2004 source error is usually a stale/403
+            // stream URL (pre-resolved neighbour played minutes
+            // later). Invalidate the cached URL and tell the web
+            // to retry natively with a fresh extraction FIRST —
+            // the old path fell straight to the YT iframe, which
+            // played an ad and then a different video (Dacoit,
+            // 2026-12-14). One retry per video per 2 minutes.
+            if (error.errorCode == 2004 && player != null
+                    && player.getCurrentMediaItem() != null) {
+                String vid = videoIdOf(player.getCurrentMediaItem().mediaId);
+                if (vid != null && !vid.isEmpty()) {
+                    StreamUrlCache.invalidate(vid);
+                    long now = System.currentTimeMillis();
+                    Long last = sErrorRetryAt.get(vid);
+                    if (last == null || now - last > 120_000) {
+                        sErrorRetryAt.put(vid, now);
+                        detail = "retry-fresh:" + detail;
+                        DiagnosticsLog.log("ERROR", "stream URL invalidated for " + vid + " — web will retry fresh");
+                    }
+                }
+            }
             MainActivity a = MainActivity.getCurrent();
             if (a != null) {
                 a.callJs("window.__fluteNativeError && window.__fluteNativeError('"

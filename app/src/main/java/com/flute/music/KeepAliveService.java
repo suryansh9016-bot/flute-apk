@@ -734,7 +734,10 @@ public class KeepAliveService extends Service {
         if (currentArtwork != null) {
             b.setLargeIcon(currentArtwork);
         }
-        // Icon actions (not text): previous / play-or-pause / next.
+        // Icon actions: add-to-liked / previous / play-or-pause / next.
+        b.addAction(new NotificationCompat.Action.Builder(
+                R.drawable.ic_add, "Add to Liked Songs",
+                actionIntent(FluteActionReceiver.ACTION_ADD)).build());
         b.addAction(new NotificationCompat.Action.Builder(
                 R.drawable.ic_skip_previous, "Previous",
                 actionIntent(FluteActionReceiver.ACTION_PREV)).build());
@@ -748,7 +751,7 @@ public class KeepAliveService extends Service {
         if (mediaSession != null) {
             b.setStyle(new androidx.media.app.NotificationCompat.MediaStyle()
                     .setMediaSession(mediaSession.getSessionToken())
-                    .setShowActionsInCompactView(0, 1, 2));
+                    .setShowActionsInCompactView(1, 2, 3));
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // Show the notification at once instead of after the system's

@@ -136,7 +136,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     actionFactory.createCustomActionFromCustomCommandButton(
                             mediaSession, button));
         }
-        mediaStyle.setShowActionsInCompactView(0, 1, 2);
+        mediaStyle.setShowActionsInCompactView(1, 2, 3);
 
         // Metadata (title / artist / album art), same as the default
         // provider. Artwork loads async; the callback re-posts the
