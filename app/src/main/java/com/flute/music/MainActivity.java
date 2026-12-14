@@ -313,6 +313,30 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** v1.8.25: when connectivity returns while the offline
+     *  screen is up, reload the site automatically. */
+    private android.net.ConnectivityManager.NetworkCallback netCallback;
+
+    private void watchConnectivity() {
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null || netCallback != null) return;
+            netCallback = new android.net.ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(android.net.Network network) {
+                    if (offlineShown) {
+                        runOnUiThread(() -> {
+                            if (offlineShown) loadSite();
+                        });
+                    }
+                }
+            };
+            cm.registerDefaultNetworkCallback(netCallback);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void showOfflineView() {
         offlineShown = true;
         try {
@@ -377,6 +401,7 @@ public class MainActivity extends Activity {
 
         // v1.7.5: offline screen overlay (Retry / Use offline copy).
         setupOfflineView();
+        watchConnectivity();
 
         // v1.7.1: clear the WebView HTTP cache once when the app was
         // updated, before the site loads (see clearCacheOnUpdate).
@@ -526,6 +551,10 @@ public class MainActivity extends Activity {
                 // loaded from here any more — only the user can choose
                 // it, from that screen (see useBundledCopy).
                 if (!request.isForMainFrame() || triedFallback || offlineShown) return;
+                // v1.8.25: show the Flute offline screen IMMEDIATELY —
+                // the raw Android "Web page not available" error page
+                // must never be visible while retries run behind it.
+                showOfflineView();
                 if (siteLoadAttempts < MAX_SITE_RETRIES) {
                     siteLoadAttempts++;
                     if (siteLoadAttempts == 1) {
@@ -537,7 +566,7 @@ public class MainActivity extends Activity {
                     retryHandler.postDelayed(() -> {
                         // Superseded by a newer load (Retry button,
                         // successful load) — don't reload over it.
-                        if (siteLoadAttempts != attempt || offlineShown || triedFallback) return;
+                        if (siteLoadAttempts != attempt || triedFallback) return;
                         try {
                             if (webView != null) webView.loadUrl(SITE_URL);
                         } catch (Exception ignored) {

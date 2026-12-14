@@ -16,7 +16,7 @@
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="Flute couldn't reach the site"
+        android:text="You're offline"
         android:textColor="#FFFFFF"
         android:textSize="20sp"
         android:textStyle="bold"
@@ -26,7 +26,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
-        android:text="Your connection dropped, or the site didn't answer. Your library, liked songs and playlists are safe on the site — they just need it to load."
+        android:text="No internet connection. Flute will reconnect automatically when you are back online — or tap Retry."
         android:textColor="#9CA3AF"
         android:textSize="14sp"
         android:gravity="center" />
