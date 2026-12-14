@@ -570,6 +570,12 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             entry = sNativeQueue.get(playableIndex);
             gen = sNativeAdvanceGen.incrementAndGet();
+            // v1.8.26: move the pointer NOW, not in the resolve
+            // callback — rapid Next/Prev taps each computed their
+            // target from the same stale index, so only one step
+            // ever happened and the rest looked dead.
+            sNativeQueueIndex = playableIndex;
+            persistNativeQueueLocked(getApplicationContext());
         }
         final String videoId = entry.optString("videoId", "");
         if (videoId.isEmpty()) return; // unreachable — findPlayableIndexLocked guarantees non-empty
@@ -965,6 +971,17 @@ public class FlutePlaybackService extends MediaSessionService {
                     synchronized (sNativeQueueLock) {
                         // v1.8.14 fix: next PLAYABLE entry — placeholders skipped.
                         target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+                        if (target < 0 && sRepeatAll) {
+                            // v1.8.26: session Next (system media card /
+                            // headset) never wrapped under repeat-all —
+                            // only the custom notification buttons did
+                            // (v1.8.23). At the last track Next went dead
+                            // after 1-2 playlist cycles (log 2026-12-14).
+                            target = findPlayableIndexLocked(0, +1);
+                            if (target >= 0) {
+                                DiagnosticsLog.log("NOTIF", "session next — repeat-all wrap to index " + target);
+                            }
+                        }
                         if (target < 0) {
                             DiagnosticsLog.log("NOTIF", "session next — end of native queue, doing nothing");
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
@@ -992,6 +1009,13 @@ public class FlutePlaybackService extends MediaSessionService {
                     synchronized (sNativeQueueLock) {
                         // v1.8.14 fix: previous PLAYABLE entry — placeholders skipped backward.
                         target = findPlayableIndexLocked(sNativeQueueIndex - 1, -1);
+                        if (target < 0 && sRepeatAll) {
+                            // v1.8.26: mirror of session Next wrap above.
+                            target = findPlayableIndexLocked(sNativeQueue.size() - 1, -1);
+                            if (target >= 0) {
+                                DiagnosticsLog.log("NOTIF", "session prev — repeat-all wrap to index " + target);
+                            }
+                        }
                         if (target < 0) {
                             DiagnosticsLog.log("NOTIF", "session prev — start of native queue, doing nothing");
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
@@ -1017,7 +1041,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // v1.8.24: Spotify-style + on the left — saves the playing
         // song to Liked Songs (web toggles + toasts).
         layout.add(new CommandButton.Builder()
-                .setIconResId(R.drawable.ic_add)
+                .setIconResId(R.drawable.ic_heart)
                 .setSessionCommand(CMD_ADD)
                 .setDisplayName("Add to Liked Songs")
                 .build());

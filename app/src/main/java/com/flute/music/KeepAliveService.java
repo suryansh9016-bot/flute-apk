@@ -736,7 +736,7 @@ public class KeepAliveService extends Service {
         }
         // Icon actions: add-to-liked / previous / play-or-pause / next.
         b.addAction(new NotificationCompat.Action.Builder(
-                R.drawable.ic_add, "Add to Liked Songs",
+                R.drawable.ic_heart, "Add to Liked Songs",
                 actionIntent(FluteActionReceiver.ACTION_ADD)).build());
         b.addAction(new NotificationCompat.Action.Builder(
                 R.drawable.ic_skip_previous, "Previous",

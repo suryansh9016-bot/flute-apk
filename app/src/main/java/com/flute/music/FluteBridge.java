@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -1281,6 +1282,12 @@ public class FluteBridge {
     private long updateDownloadId = -1;
     private int pendingUpdateVersionCode = 0;
     private BroadcastReceiver updateDownloadReceiver = null;
+    /** v1.8.26: stale-APK guard. The URL of the user-initiated update
+     *  download + whether the one automatic fresh re-download has
+     *  already been used, so a server file that is not actually
+     *  newer can never loop download -> install -> fail. */
+    private String updateDownloadUrl = null;
+    private boolean updateRetryUsed = false;
 
     /** Installed APK version, from BuildConfig (buildConfig = true
      *  in build.gradle). The web compares it with version.json. */
@@ -1309,17 +1316,66 @@ public class FluteBridge {
             MainActivity a = activityRef.get();
             if (a == null) return 0;
             SharedPreferences prefs = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
-            int code = prefs.getInt(KEY_DOWNLOADED_VERSION, 0);
             File f = downloadedApkFile(a);
-            if (code <= 0 || f == null || !f.exists()) return 0;
-            if (code <= BuildConfig.VERSION_CODE) {
+            if (f == null || !f.exists()) return 0;
+            // v1.8.26: trust the FILE, not the saved record. The old
+            // code stored the versionCode version.json advertised,
+            // so a stale flute-latest.apk downloaded before the
+            // server file was swapped was recorded as the new
+            // version and offered for install again and again
+            // (2026-12-14: update kept "installing" the old APK).
+            // Read the archive's real versionCode; anything not
+            // newer than the running build is deleted on sight.
+            int actual = apkArchiveVersionCode(a, f);
+            if (actual <= BuildConfig.VERSION_CODE) {
                 f.delete();
                 prefs.edit().remove(KEY_DOWNLOADED_VERSION).apply();
                 return 0;
             }
-            return code;
+            if (prefs.getInt(KEY_DOWNLOADED_VERSION, 0) != actual) {
+                prefs.edit().putInt(KEY_DOWNLOADED_VERSION, actual).apply();
+            }
+            return actual;
         } catch (Exception ignored) {
             return 0;
+        }
+    }
+
+    /** Real versionCode inside an APK file, or 0 when the file is
+     *  unreadable / not an APK / a different package. */
+    @SuppressWarnings("deprecation")
+    private int apkArchiveVersionCode(Context ctx, File apk) {
+        try {
+            if (apk == null || !apk.exists()) return 0;
+            PackageInfo info = ctx.getPackageManager()
+                    .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+            if (info == null || !ctx.getPackageName().equals(info.packageName)) return 0;
+            long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getLongVersionCode() : info.versionCode;
+            return code > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) code;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    /** Delete the downloaded update file (and any DownloadManager
+     *  numbered variants like flute-latest-1.apk left by an enqueue
+     *  onto an existing destination) + its saved version record. */
+    private void deleteDownloadedApk(Context ctx) {
+        try {
+            File f = downloadedApkFile(ctx);
+            if (f != null) {
+                f.delete();
+                File dir = f.getParentFile();
+                File[] siblings = dir == null ? null : dir.listFiles(
+                        (d, name) -> name.startsWith("flute-latest") && name.endsWith(".apk"));
+                if (siblings != null) {
+                    for (File s : siblings) s.delete();
+                }
+            }
+            ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                    .remove(KEY_DOWNLOADED_VERSION).apply();
+        } catch (Exception ignored) {
         }
     }
 
@@ -1345,6 +1401,8 @@ public class FluteBridge {
             return;
         }
         pendingUpdateVersionCode = versionCode;
+        updateDownloadUrl = url;
+        updateRetryUsed = false;
         a.runOnUiThread(() -> startApkDownload(a, url));
     }
 
@@ -1372,7 +1430,17 @@ public class FluteBridge {
                 sendUpdateResult("failed", "Downloads are unavailable on this device.");
                 return;
             }
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            // v1.8.26: never download onto a stale file. An existing
+            // flute-latest.apk (downloaded before the server swap)
+            // made DownloadManager write a numbered variant while
+            // the installer kept opening the OLD file at the
+            // expected path. Delete first, and cache-bust the URL
+            // with the target version + timestamp so no HTTP/CDN
+            // cache can serve the previous APK either.
+            deleteDownloadedApk(a);
+            String bust = (url.contains("?") ? "&" : "?")
+                    + "v=" + pendingUpdateVersionCode + "&t=" + System.currentTimeMillis();
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url + bust));
             req.setTitle("Flute update");
             req.setDescription("Downloading the latest Flute");
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -1459,17 +1527,38 @@ public class FluteBridge {
                 sendUpdateResult("failed", "The download did not finish. Check your connection and try again.");
                 return;
             }
-            // Remember which version this file is, so a later boot can
-            // offer "Install" without re-downloading. Via ctx (not the
-            // activity): the activity may be gone by the time a
+            // v1.8.26: verify the downloaded FILE is actually newer
+            // than the running build before recording or installing
+            // anything. The advertised versionCode is not proof —
+            // the server file may not have been swapped yet when
+            // version.json went live (2026-12-14 stale install).
+            int actual = apkArchiveVersionCode(ctx, downloadedApkFile(ctx));
+            if (actual <= BuildConfig.VERSION_CODE) {
+                deleteDownloadedApk(ctx);
+                ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_PENDING_DOWNLOAD_ID)
+                        .remove(KEY_PENDING_VERSION).apply();
+                MainActivity a = activityRef.get();
+                if (!updateRetryUsed && updateDownloadUrl != null && a != null) {
+                    // One automatic fresh re-download (new cache-bust
+                    // timestamp) in case a cache served the old file.
+                    updateRetryUsed = true;
+                    a.runOnUiThread(() -> startApkDownload(a, updateDownloadUrl));
+                    return;
+                }
+                sendUpdateResult("failed",
+                        "The update is not ready on the server yet. Try again in a little while.");
+                return;
+            }
+            // Remember the file's REAL version, so a later boot can
+            // offer "Install" without re-downloading. Via ctx (not
+            // the activity): the activity may be gone by the time a
             // backgrounded download completes, and the prefs file is
             // the same either way. Clear the pending record too — this
             // download is done.
             SharedPreferences prefs = ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
             SharedPreferences.Editor ed = prefs.edit();
-            if (pendingUpdateVersionCode > 0) {
-                ed.putInt(KEY_DOWNLOADED_VERSION, pendingUpdateVersionCode);
-            }
+            ed.putInt(KEY_DOWNLOADED_VERSION, actual);
             ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
             // Fire the installer only when the app is in the
             // foreground. From the background Android 10+ SILENTLY
@@ -1510,6 +1599,12 @@ public class FluteBridge {
             File apk = downloadedApkFile(a);
             if (apk == null || !apk.exists()) {
                 sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
+            } else if (apkArchiveVersionCode(a, apk) <= BuildConfig.VERSION_CODE) {
+                // v1.8.26: never open the installer for a file that
+                // is not newer than the running build.
+                deleteDownloadedApk(a);
+                sendUpdateResult("failed",
+                        "That downloaded file was not a newer version, so it was deleted. Tap Download & install to get the update fresh.");
             } else if (!fireInstallIntent(a)) {
                 sendUpdateResult("failed", "The installer didn't open. Tap Install again.");
             } else {
@@ -1648,7 +1743,15 @@ public class FluteBridge {
             }
             SharedPreferences.Editor ed = prefs.edit();
             if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                if (version > 0) ed.putInt(KEY_DOWNLOADED_VERSION, version);
+                // v1.8.26: record the file's real version, and only
+                // when it is actually newer — a stale file recovered
+                // after process death is deleted, never offered.
+                int actual = apkArchiveVersionCode(a, downloadedApkFile(a));
+                if (actual > BuildConfig.VERSION_CODE) {
+                    ed.putInt(KEY_DOWNLOADED_VERSION, actual);
+                } else {
+                    deleteDownloadedApk(a);
+                }
                 ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
             } else if (status == DownloadManager.STATUS_FAILED) {
                 ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
