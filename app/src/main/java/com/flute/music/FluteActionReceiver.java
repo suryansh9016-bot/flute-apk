@@ -20,26 +20,27 @@ public class FluteActionReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) return;
-        MainActivity activity = MainActivity.getCurrent();
-        if (activity == null) return;
+        String command;
         switch (intent.getAction()) {
-            case ACTION_TOGGLE:
-                activity.onNotificationAction("toggle");
-                break;
-            case ACTION_NEXT:
-                activity.onNotificationAction("next");
-                break;
-            case ACTION_PREV:
-                activity.onNotificationAction("prev");
-                break;
-            case ACTION_ADD:
-                // v1.8.29: optimistic heart flip, instant feedback;
-                // web sync recomputes truthful state behind it.
-                FlutePlaybackService.optimisticHeartFlip(context);
-                activity.onNotificationAction("add");
-                break;
-            default:
-                break;
+            case ACTION_TOGGLE: command = "toggle"; break;
+            case ACTION_NEXT: command = "next"; break;
+            case ACTION_PREV: command = "prev"; break;
+            case ACTION_ADD: command = "add"; break;
+            default: return;
+        }
+        if ("add".equals(command)) {
+            // v1.8.29: optimistic heart flip, instant feedback;
+            // web sync recomputes truthful state behind it.
+            FlutePlaybackService.optimisticHeartFlip(context);
+        }
+        MainActivity activity = MainActivity.getCurrent();
+        if (activity != null) {
+            activity.onNotificationAction(command);
+        } else {
+            // Audit fix (item 20): activity dead — the buttons
+            // used to do nothing. Queue the command and relaunch;
+            // MainActivity drains it once the page is ready.
+            FlutePlaybackService.queueWebCommandAndRelaunch(context, command);
         }
     }
 }

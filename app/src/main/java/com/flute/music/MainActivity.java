@@ -914,31 +914,63 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** v1.8.30: wired from onDestroy (it was dead code — nothing
+     *  called it, so the controller was never released in order and
+     *  Media3's internal unbind threw IllegalArgumentException
+     *  "Service not registered" on teardown: 2026-12-13, 12-14,
+     *  and again on 1.8.29 2026-12-15 18:45). Order: drop our
+     *  listener, release ONLY a connected controller (releasing one
+     *  whose connection never registered — or already unregistered
+     *  — is exactly what throws, and releaseFuture can throw it
+     *  asynchronously where try/catch cannot reach), null both
+     *  refs. Playback service is NOT stopped: background audio and
+     *  its notification outlive the activity, as before. */
     private void disconnectController() {
-        if (mediaController != null) {
-            mediaController.removeListener(controllerListener);
-            mediaController = null;
-        }
-        if (controllerFuture != null) {
-            // v1.8.22: releasing a controller whose service connection
-            // never bound (or was already unbound) throws
-            // IllegalArgumentException ("Service not registered") from
-            // inside MediaController's release and crashes the app on
-            // exit — seen 2026-12-10 21:56:42. A release must never
-            // kill the app, so the throw is swallowed here.
+        MediaController controller = mediaController;
+        mediaController = null;
+        ListenableFuture<MediaController> future = controllerFuture;
+        controllerFuture = null;
+        if (controller != null) {
             try {
-                MediaController.releaseFuture(controllerFuture);
+                controller.removeListener(controllerListener);
             } catch (Throwable ignored) {
             }
-            controllerFuture = null;
         }
+        if (future != null && controller != null) {
+            boolean connected = false;
+            try {
+                connected = controller.isConnected();
+            } catch (Throwable ignored) {
+            }
+            if (connected) {
+                try {
+                    MediaController.releaseFuture(future);
+                } catch (Throwable ignored) {
+                }
+            }
+            // Not connected: the connection was never registered (or
+            // is already gone) — releasing would throw "Service not
+            // registered". Dropping the refs lets the service side
+            // clean up its end; nothing here can crash.
+        }
+        // future != null but controller == null: bind never
+        // completed, nothing registered to release — refs dropped.
     }
 
     private final Player.Listener controllerListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_ENDED) {
-                // Playlist ran out (no next track was queued).
+                // Audit fix (item 7): when a queue is synced the
+                // service owns ENDED (native advance / radio
+                // refill) — forwarding here too double-advanced /
+                // double-refilled from the web. Only forward when
+                // native has no queue to advance from.
+                if (FlutePlaybackService.nativeOwnsEnded()) {
+                    DiagnosticsLog.log("STATE",
+                            "controller ENDED suppressed — service owns auto-advance");
+                    return;
+                }
                 callJs("window.__fluteNativeEnded && window.__fluteNativeEnded()");
             }
         }
@@ -953,6 +985,8 @@ public class MainActivity extends Activity {
                 // lands on the right copy of a stacked song.
                 String vid = FlutePlaybackService.videoIdOf(item.mediaId);
                 String inst = FlutePlaybackService.instanceIdOf(item.mediaId);
+                // Item 7: single delivery vs service backstop race.
+                if (!FlutePlaybackService.claimTrackChangedDelivery(item.mediaId)) return;
                 callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
                         + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
             }
@@ -967,13 +1001,14 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
-            // v1.2: pass the real error through instead of the literal
-            // 'stream' — the web player logs it and walks the candidates.
-            String msg = error.getMessage() != null ? error.getMessage() : "playback error";
-            String detail = (msg + " (code " + error.errorCode + ")")
-                    .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
-            callJs("window.__fluteNativeError && window.__fluteNativeError('"
-                    + detail + "')");
+            // Audit fix (item 7): do NOT forward here. The service
+            // listener is the sole __fluteNativeError deliverer —
+            // this plain copy raced it and defeated its 2004
+            // "retry-fresh:" prefix (web fell to the YT iframe
+            // instead of retrying natively), and double-delivered
+            // every other error.
+            DiagnosticsLog.log("ERROR", "controller error observed (service delivers): code "
+                    + error.errorCode);
         }
     };
 
@@ -1224,6 +1259,24 @@ public class MainActivity extends Activity {
         if (!nativePlaying) {
             progressHandler.removeCallbacks(progressRunnable);
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        // v1.8.30: release the MediaController FIRST, while the
+        // activity (and its service connection registration) is
+        // still intact — releasing after teardown is the "Service
+        // not registered" crash. disconnectController is fully
+        // guarded; it must never block or break destruction.
+        try {
+            disconnectController();
+        } catch (Throwable ignored) {
+        }
+        try {
+            progressHandler.removeCallbacks(progressRunnable);
+        } catch (Throwable ignored) {
+        }
+        super.onDestroy();
     }
 
     @Override

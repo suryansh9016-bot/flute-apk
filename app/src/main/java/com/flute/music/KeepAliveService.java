@@ -115,6 +115,11 @@ public class KeepAliveService extends Service {
 
     /** v1.4: the media session behind the system media card. */
     private MediaSessionCompat mediaSession;
+    /** Audit fix (item 19): true only after an ACTION_START posted
+     *  a real media card. Placeholder-only starts (refresh/state/
+     *  system restart with no track) must clean up instead of
+     *  leaving a zombie "Flute" notification in the foreground. */
+    private boolean hasActiveCard = false;
     private boolean isPlaying = false;
     private String currentTitle = "Flute";
     private String currentArtist = "Playing";
@@ -249,9 +254,19 @@ public class KeepAliveService extends Service {
             // action below so the service at least stops itself.
         }
         if (intent == null) {
-            // v1.8.13: a null intent means the system restarted us after
-            // a kill — that is exactly when the service must SURVIVE,
-            // not stop itself. Only ACTION_STOP stops it.
+            // Audit fix (item 19): a null intent is a system
+            // restart after a kill. This fresh instance has no
+            // track/session/card (hasActiveCard false) — the old
+            // START_STICKY left the placeholder notification up
+            // forever with nothing playing. Clean up and do not
+            // stick; a real play re-starts us via ACTION_START.
+            if (!hasActiveCard) {
+                try { stopForeground(true); } catch (Throwable ignored) {}
+                cancelNotification();
+                sRunning = false;
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             return START_STICKY;
         }
         try {
@@ -260,13 +275,23 @@ public class KeepAliveService extends Service {
                 return START_STICKY;
             }
             if (ACTION_REFRESH_HEART.equals(intent.getAction())) {
-                if (mediaSession != null) refreshNotification();
+                if (hasActiveCard && mediaSession != null) {
+                    refreshNotification();
+                } else if (!hasActiveCard) {
+                    // Item 19: refresh with no card — the
+                    // placeholder posted above must not linger.
+                    stopEverything();
+                    return START_NOT_STICKY;
+                }
                 return START_STICKY;
             }
             if (ACTION_STATE.equals(intent.getAction())) {
-                // Pause/resume: only meaningful while a session exists.
-                if (mediaSession != null) {
+                // Pause/resume: only meaningful while a card exists.
+                if (hasActiveCard && mediaSession != null) {
                     setPlaying(intent.getBooleanExtra(EXTRA_PLAYING, false));
+                } else if (!hasActiveCard) {
+                    stopEverything(); // item 19 zombie cleanup
+                    return START_NOT_STICKY;
                 }
                 return START_STICKY;
             }
@@ -292,6 +317,8 @@ public class KeepAliveService extends Service {
                     artGeneration++;
 
                     ensureSession();
+                    hasActiveCard = true;
+                    sRunning = true;
                     isPlaying = true;
                     setSessionMetadata();
                     setSessionPlaybackState();
@@ -351,8 +378,19 @@ public class KeepAliveService extends Service {
         }
     }
 
+    private void cancelNotification() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(NOTIFICATION_ID);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Release everything: session, focus, wake lock, foreground state. */
     private void stopEverything() {
+        // Item 19: no zombie card / stale running flag after stop.
+        hasActiveCard = false;
+        sRunning = false;
         try {
             releaseWakeLock();
         } catch (Throwable ignored) {
@@ -374,6 +412,7 @@ public class KeepAliveService extends Service {
             stopForeground(true);
         } catch (Throwable ignored) {
         }
+        cancelNotification();
         try {
             stopSelf();
         } catch (Throwable ignored) {
@@ -504,7 +543,14 @@ public class KeepAliveService extends Service {
     private void sendSessionCommand(String command) {
         try {
             MainActivity activity = MainActivity.getCurrent();
-            if (activity != null) activity.onNotificationAction(command);
+            if (activity != null) {
+                activity.onNotificationAction(command);
+            } else {
+                // Audit fix (item 20): activity dead — queue the
+                // command and relaunch instead of dropping the tap.
+                FlutePlaybackService.queueWebCommandAndRelaunch(
+                        getApplicationContext(), command);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -562,6 +608,7 @@ public class KeepAliveService extends Service {
     }
 
     private void refreshNotification() {
+        if (!hasActiveCard) return; // item 19: never post a zombie card
         try {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification());

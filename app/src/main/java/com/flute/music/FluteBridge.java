@@ -515,6 +515,28 @@ public class FluteBridge {
      *  always runs on the main thread, exactly like
      *  NewPipeAudio.extractAudio's own contract. */
     private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb) {
+        // Audit fix (item 12): a fully-downloaded track resolves
+        // from disk (stored URL + videoId cache key) with no
+        // extraction — neighbour pre-resolve / play work offline.
+        try {
+            MainActivity a = activityRef.get();
+            if (a != null && videoId != null && !videoId.isEmpty()) {
+                Context appCtx = a.getApplicationContext();
+                FluteAudioCache.DownloadEntry dl =
+                        FluteAudioCache.getDownload(appCtx, videoId);
+                if (dl != null && dl.url != null && !dl.url.isEmpty()
+                        && FluteAudioCache.isFullyCached(appCtx, videoId, dl.bytes)) {
+                    DiagnosticsLog.log("ENGINE", "download cache hit for \"" + videoId
+                            + "\" — no extraction");
+                    final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+                    hit.url = dl.url;
+                    new android.os.Handler(android.os.Looper.getMainLooper())
+                            .post(() -> cb.onResult(hit));
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         StreamUrlCache.Entry cached = StreamUrlCache.get(videoId);
         if (cached != null) {
             DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
@@ -540,6 +562,10 @@ public class FluteBridge {
                                 final String artworkUrl, final long durationMs,
                                 final String requestId) {
         currentNativeRequestId = requestId;
+        // Audit fix (item 2): cancel a pending native advance
+        // NOW, before extraction — not only when ACTION_PLAY
+        // lands ~1s later and the advance may already have won.
+        FlutePlaybackService.noteExplicitPlayRequest();
         DiagnosticsLog.log("ENGINE", "native requested: \"" + title + "\" (" + videoId + ")");
         resolveAudio(videoId, result -> {
             try {
@@ -887,6 +913,7 @@ public class FluteBridge {
             return;
         }
         currentNativeRequestId = requestId;
+        FlutePlaybackService.noteExplicitPlayRequest(); // item 2, as playNativeTrack
         DiagnosticsLog.log("CACHE", "playing from cache \"" + title + "\" (" + videoId
                 + ") — no extraction, stored URL may be expired, CacheDataSource serves disk");
         sendCachedPlayResult(requestId, true, null);
@@ -1856,6 +1883,11 @@ public class FluteBridge {
 
     @JavascriptInterface
     public void pause() {
+        // Audit fix (item 9): pause (incl. web sleep timer)
+        // cancels a pending extraction — its callback must not
+        // start playback after the pause. Service ACTION_PAUSE
+        // cancels the native-advance side.
+        currentNativeRequestId = null;
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(a::pauseNative);
@@ -1898,6 +1930,7 @@ public class FluteBridge {
 
     @JavascriptInterface
     public void stop() {
+        currentNativeRequestId = null; // item 9, as pause()
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(a::stopNative);
@@ -1929,6 +1962,9 @@ public class FluteBridge {
      *  so the media card stays up while paused. */
     @JavascriptInterface
     public void keepAliveState(boolean playing) {
+        // Item 9: a keep-alive pause is still a pause — cancel a
+        // pending native extraction (sleep timer on YT engine).
+        if (!playing) currentNativeRequestId = null;
         DiagnosticsLog.log("NOTIFY", "keepAliveState " + (playing ? "PLAYING" : "paused"));
         MainActivity a = activityRef.get();
         if (a == null) return;
