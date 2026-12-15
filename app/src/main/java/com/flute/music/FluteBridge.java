@@ -1241,6 +1241,45 @@ public class FluteBridge {
         a.runOnUiThread(() -> a.setNativeVolume(volume));
     }
 
+    /** v1.8.29: Android system media volume (STREAM_MUSIC), like
+     *  the hardware buttons — cover drag controls this now, not
+     *  ExoPlayer gain. Percent 0..100. No FLAG_SHOW_UI: the web
+     *  already flashes its own % pill, system UI would double it. */
+    @JavascriptInterface
+    public void setSystemVolume(final int percent) {
+        try {
+            MainActivity a = activityRef.get();
+            android.content.Context ctx = a;
+            if (ctx == null) return;
+            android.media.AudioManager am = (android.media.AudioManager)
+                    ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+            int target = Math.round(Math.max(0, Math.min(100, percent)) / 100f * max);
+            am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Current system media volume as percent 0..100 (-1 unknown). */
+    @JavascriptInterface
+    public int getSystemVolumePercent() {
+        try {
+            MainActivity a = activityRef.get();
+            android.content.Context ctx = a;
+            if (ctx == null) return -1;
+            android.media.AudioManager am = (android.media.AudioManager)
+                    ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am == null) return -1;
+            int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+            if (max <= 0) return -1;
+            int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+            return Math.round(cur * 100f / max);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
     /** v1.8.9: repeat mode for native playback ('one' / 'off' / 'all'
      *  — only 'one' changes the native player; 'all' is a web queue
      *  rule, the service never sees it as a repeat mode). Mirrors

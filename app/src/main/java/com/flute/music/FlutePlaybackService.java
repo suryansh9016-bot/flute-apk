@@ -356,6 +356,21 @@ public class FlutePlaybackService extends MediaSessionService {
      *  of letting the slower one win and play the wrong track. Same
      *  discipline as the bridge's nextGen / prevGen / next2Gen. */
     private static final AtomicLong sNativeAdvanceGen = new AtomicLong(0);
+    /** v1.8.29: pending native advance target + completion time.
+     *  Rapid notification Next taps each moved the pointer
+     *  synchronously (v1.8.26), but the web's debounced queue sync
+     *  (150ms) could land mid-resolve carrying the PRE-tap index:
+     *  syncNativeQueue overwrote the pointer back and bumped the
+     *  generation, discarding the in-flight advance — so the next
+     *  tap computed the same wrap again ("repeat-all wrap to
+     *  index 0" over and over, songs flip-flopping, 2026-12-15
+     *  log). While an advance is pending (and for a short grace
+     *  after it lands), a sync of the SAME queue carrying a
+     *  different index is stale: entries update, pointer and
+     *  generation do not. */
+    private static volatile int sPendingAdvanceIndex = -1;
+    private static volatile long sLastAdvanceAtMs = 0;
+    private static volatile int sLastAdvanceIndex = -1;
     /** v1.8.14: the InnerTube client for the native radio refill
      *  (tryNativeRadioRefill). A dedicated instance — FluteBridge
      *  owns its own, and the service must fetch radio when the
@@ -513,12 +528,41 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
             }
             synchronized (sNativeQueueLock) {
+                // v1.8.29: stale-sync guard (see sPendingAdvanceIndex).
+                boolean sameQueue = next.size() == sNativeQueue.size();
+                if (sameQueue) {
+                    for (int i = 0; i < next.size(); i++) {
+                        if (!next.get(i).optString("videoId", "")
+                                .equals(sNativeQueue.get(i).optString("videoId", ""))) {
+                            sameQueue = false;
+                            break;
+                        }
+                    }
+                }
+                int clamped = next.isEmpty() ? 0
+                        : Math.max(0, Math.min(index, next.size() - 1));
+                boolean advanceInFlight = sPendingAdvanceIndex >= 0
+                        || (System.currentTimeMillis() - sLastAdvanceAtMs < 2000
+                            && sLastAdvanceIndex >= 0);
+                int intended = sPendingAdvanceIndex >= 0
+                        ? sPendingAdvanceIndex : sLastAdvanceIndex;
+                boolean staleSync = sameQueue && advanceInFlight
+                        && clamped != intended;
                 sNativeQueue.clear();
                 sNativeQueue.addAll(next);
-                sNativeQueueIndex = next.isEmpty() ? 0
-                        : Math.max(0, Math.min(index, next.size() - 1));
+                if (staleSync) {
+                    // Keep the intended pointer; do NOT bump the
+                    // generation (that discarded the pending advance).
+                    sNativeQueueIndex = Math.max(0,
+                            Math.min(intended, next.size() - 1));
+                    DiagnosticsLog.log("STATE", "stale queue sync ignored — "
+                            + "keeping advance index " + sNativeQueueIndex
+                            + " (sync carried " + clamped + ")");
+                } else {
+                    sNativeQueueIndex = clamped;
+                    sNativeAdvanceGen.incrementAndGet();
+                }
                 sNativeQueueSynced = true;
-                sNativeAdvanceGen.incrementAndGet();
                 persistNativeQueueLocked(ctx);
             }
             DiagnosticsLog.log("STATE", "native queue synced: " + next.size()
@@ -666,6 +710,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // target from the same stale index, so only one step
             // ever happened and the rest looked dead.
             sNativeQueueIndex = playableIndex;
+            sPendingAdvanceIndex = playableIndex;
             persistNativeQueueLocked(getApplicationContext());
         }
         final String videoId = entry.optString("videoId", "");
@@ -681,6 +726,9 @@ public class FlutePlaybackService extends MediaSessionService {
                             + videoId + "\"");
                     return;
                 }
+                sPendingAdvanceIndex = -1;
+                sLastAdvanceIndex = playableIndex;
+                sLastAdvanceAtMs = System.currentTimeMillis();
                 if (result == null || result.url == null || result.url.isEmpty()) {
                     DiagnosticsLog.log("ENGINE", "native advance FAILED for \"" + videoId
                             + "\" (" + (result == null || result.error == null
@@ -1655,10 +1703,32 @@ public class FlutePlaybackService extends MediaSessionService {
      * is not in the notification controller's available set. Returns
      * true if the action was one of ours.
      */
+    /** v1.8.29: optimistic heart — flip filled/outline the instant
+     *  the heart is tapped (the web round-trip took ~2s, so the
+     *  tap felt dead). The web add/toggle still runs behind it;
+     *  its setNotificationHeartedIds sync recomputes the truthful
+     *  state, so a no-op/failure ends correct. */
+    public static void optimisticHeartFlip(Context ctx) {
+        try {
+            String vid = sCurrentVideoId;
+            if (vid != null && !vid.isEmpty() && sHeartedIdsSynced) {
+                synchronized (sHeartedIds) {
+                    if (sHeartedIds.contains(vid)) sHeartedIds.remove(vid);
+                    else sHeartedIds.add(vid);
+                }
+            } else {
+                sNotificationHeartRed = !sNotificationHeartRed;
+            }
+            refreshHeartNotifications(ctx);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** v1.8.24: notification + — web toggles Liked for the current
      *  song and toasts. Playback untouched. */
     void onNotificationAdd() {
         DiagnosticsLog.log("NOTIF", "notification + tapped — toggling Liked");
+        optimisticHeartFlip(getApplicationContext());
         MainActivity a = MainActivity.getCurrent();
         if (a != null) {
             a.callJs("window.__fluteNativeCommand && window.__fluteNativeCommand('add')");

@@ -33,6 +33,9 @@ public class FluteActionReceiver extends BroadcastReceiver {
                 activity.onNotificationAction("prev");
                 break;
             case ACTION_ADD:
+                // v1.8.29: optimistic heart flip, instant feedback;
+                // web sync recomputes truthful state behind it.
+                FlutePlaybackService.optimisticHeartFlip(context);
                 activity.onNotificationAction("add");
                 break;
             default:
