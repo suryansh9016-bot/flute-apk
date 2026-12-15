@@ -1839,6 +1839,17 @@ public class FluteBridge {
         a.runOnUiThread(() -> FlutePlaybackService.setNotificationHeartRed(appCtx, liked));
     }
 
+    /** v1.9.47: web syncs the full hearted videoId set (Liked ∪
+     *  source playlist) so native can show filled/outline for the
+     *  current song even with the WebView dead / after restart. */
+    @JavascriptInterface
+    public void setNotificationHeartedIds(final String json) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        final Context appCtx = a.getApplicationContext();
+        a.runOnUiThread(() -> FlutePlaybackService.setNotificationHeartedIds(appCtx, json));
+    }
+
     @JavascriptInterface
     public void seekTo(long positionMs) {
         MainActivity a = activityRef.get();

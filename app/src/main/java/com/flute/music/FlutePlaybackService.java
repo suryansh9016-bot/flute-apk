@@ -261,25 +261,93 @@ public class FlutePlaybackService extends MediaSessionService {
     /** v1.9.46: notification heart colour — web syncs whether the
      *  current song is liked / in its source playlist; red heart
      *  when true, white otherwise. Read by buildCustomLayout and
-     *  KeepAliveService's media notification. */
+     *  KeepAliveService's media notification.
+     *  v1.9.47: a lone boolean went stale whenever the WebView was
+     *  dead (notification Next / auto-advance / service restart kept
+     *  the PREVIOUS song's heart). Web now also syncs the full set
+     *  of hearted videoIds (Liked ∪ source playlist), persisted in
+     *  prefs; native recomputes filled/outline from the CURRENT
+     *  media item on every transition, no web needed. The boolean
+     *  remains as fallback until the first set sync. */
     private static volatile boolean sNotificationHeartRed = false;
+    private static final java.util.Set<String> sHeartedIds =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private static volatile boolean sHeartedIdsSynced = false;
+    private static volatile String sCurrentVideoId = "";
+    public static final String NATIVE_QUEUE_KEY_HEARTED = "hearted_ids";
 
     public static boolean isNotificationHeartRed() {
+        if (sHeartedIdsSynced) {
+            String vid = sCurrentVideoId;
+            return vid != null && !vid.isEmpty() && sHeartedIds.contains(vid);
+        }
         return sNotificationHeartRed;
+    }
+
+    /** Web -> native hearted-id set sync (bridge
+     *  setNotificationHeartedIds). Main thread. Persists + refreshes
+     *  both notification paths if the visible state changed. */
+    public static void setNotificationHeartedIds(Context ctx, String json) {
+        boolean before = isNotificationHeartRed();
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(json == null ? "[]" : json);
+            synchronized (sHeartedIds) {
+                sHeartedIds.clear();
+                for (int i = 0; i < arr.length(); i++) {
+                    String id = arr.optString(i, "");
+                    if (!id.isEmpty()) sHeartedIds.add(id);
+                }
+            }
+            sHeartedIdsSynced = true;
+            if (ctx != null) {
+                ctx.getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                        .edit().putString(NATIVE_QUEUE_KEY_HEARTED, arr.toString()).apply();
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (isNotificationHeartRed() != before) refreshHeartNotifications(ctx);
+    }
+
+    /** Restore persisted hearted ids (service onCreate, before any
+     *  notification is built) so a restart shows filled on an
+     *  already-hearted song even before the web syncs. */
+    private void restoreHeartedIds() {
+        try {
+            String json = getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                    .getString(NATIVE_QUEUE_KEY_HEARTED, null);
+            if (json == null) return;
+            org.json.JSONArray arr = new org.json.JSONArray(json);
+            synchronized (sHeartedIds) {
+                sHeartedIds.clear();
+                for (int i = 0; i < arr.length(); i++) {
+                    String id = arr.optString(i, "");
+                    if (!id.isEmpty()) sHeartedIds.add(id);
+                }
+            }
+            sHeartedIdsSynced = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void refreshHeartNotifications(Context ctx) {
+        FlutePlaybackService s = sInstance;
+        if (s != null) {
+            try { s.updateCustomLayout(s.player != null && s.player.isPlaying()); }
+            catch (Throwable ignored) {}
+        }
+        if (ctx != null) {
+            try { KeepAliveService.refreshHeart(ctx); } catch (Throwable ignored) {}
+        }
     }
 
     /** Web -> native heart sync (bridge setNotificationLiked).
      *  Main thread. Refreshes both notification paths in place;
      *  design/buttons/position unchanged. */
     public static void setNotificationHeartRed(Context ctx, boolean red) {
-        if (sNotificationHeartRed == red) return;
+        boolean before = isNotificationHeartRed();
         sNotificationHeartRed = red;
-        FlutePlaybackService s = sInstance;
-        if (s != null) {
-            try { s.updateCustomLayout(s.player != null && s.player.isPlaying()); }
-            catch (Throwable ignored) {}
-        }
-        try { KeepAliveService.refreshHeart(ctx); } catch (Throwable ignored) {}
+        if (isNotificationHeartRed() != before) refreshHeartNotifications(ctx);
     }
     /** v1.8.14: generation guard for native advances. Every
      *  playQueueEntryAt captures the generation; its resolve callback
@@ -1072,7 +1140,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // v1.8.24: Spotify-style + on the left — saves the playing
         // song to Liked Songs (web toggles + toasts).
         layout.add(new CommandButton.Builder()
-                .setIconResId(sNotificationHeartRed ? R.drawable.ic_heart_red : R.drawable.ic_heart)
+                .setIconResId(isNotificationHeartRed() ? R.drawable.ic_heart : R.drawable.ic_heart_outline)
                 .setSessionCommand(CMD_ADD)
                 .setDisplayName("Add to Liked Songs")
                 .build());
@@ -1181,6 +1249,15 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
             }
             DiagnosticsLog.log("STATE", "native transition to " + id + " reason=" + reasonName);
+            // v1.9.47: heart follows the CURRENT song even with the
+            // WebView dead (notification Next / auto-advance).
+            {
+                boolean heartBefore = isNotificationHeartRed();
+                sCurrentVideoId = mediaItem != null ? videoIdOf(mediaItem.mediaId) : "";
+                if (isNotificationHeartRed() != heartBefore) {
+                    refreshHeartNotifications(getApplicationContext());
+                }
+            }
             // v1.8.13 (BUG 1): TrackChanged backstop — the service's own
             // transition is the one event that ALWAYS fires when the
             // native playlist moves, even with the phone locked and the
@@ -1949,6 +2026,14 @@ public class FlutePlaybackService extends MediaSessionService {
         // when the player is built. Nothing auto-plays here — the web
         // adopts the restored queue from getCurrentStateJson on resume.
         restoreNativeQueue();
+        restoreHeartedIds();
+        synchronized (sNativeQueueLock) {
+            if (!sNativeQueue.isEmpty()) {
+                JSONObject cur = sNativeQueue.get(
+                        Math.max(0, Math.min(sNativeQueueIndex, sNativeQueue.size() - 1)));
+                if (cur != null) sCurrentVideoId = cur.optString("videoId", "");
+            }
+        }
         // v1.8.1: EXACTLY three notification buttons (Prev / Play-Pause /
         // Next), always — see FluteNotificationProvider. The default
         // provider prepends its own Prev/Pause/Next and caps the expanded
