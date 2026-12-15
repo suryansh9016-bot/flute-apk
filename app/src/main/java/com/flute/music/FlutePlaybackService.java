@@ -258,6 +258,29 @@ public class FlutePlaybackService extends MediaSessionService {
      *  player must never see as a repeat mode (see setRepeatMode). */
     private static volatile String sRepeatModeName = "off";
     private static volatile boolean sRepeatAll = false;
+    /** v1.9.46: notification heart colour — web syncs whether the
+     *  current song is liked / in its source playlist; red heart
+     *  when true, white otherwise. Read by buildCustomLayout and
+     *  KeepAliveService's media notification. */
+    private static volatile boolean sNotificationHeartRed = false;
+
+    public static boolean isNotificationHeartRed() {
+        return sNotificationHeartRed;
+    }
+
+    /** Web -> native heart sync (bridge setNotificationLiked).
+     *  Main thread. Refreshes both notification paths in place;
+     *  design/buttons/position unchanged. */
+    public static void setNotificationHeartRed(Context ctx, boolean red) {
+        if (sNotificationHeartRed == red) return;
+        sNotificationHeartRed = red;
+        FlutePlaybackService s = sInstance;
+        if (s != null) {
+            try { s.updateCustomLayout(s.player != null && s.player.isPlaying()); }
+            catch (Throwable ignored) {}
+        }
+        try { KeepAliveService.refreshHeart(ctx); } catch (Throwable ignored) {}
+    }
     /** v1.8.14: generation guard for native advances. Every
      *  playQueueEntryAt captures the generation; its resolve callback
      *  plays only when it is still the latest — a rapid second tap
@@ -728,6 +751,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (item != null) {
                     org.json.JSONObject out = new org.json.JSONObject();
                     out.put("playing", s.player.isPlaying());
+                    // v1.9.46: truthful loaded flag — an ENDED/IDLE
+                    // player holding a stale item cannot resume().
+                    int pbState = s.player.getPlaybackState();
+                    out.put("loaded", pbState != Player.STATE_ENDED
+                            && pbState != Player.STATE_IDLE);
                     out.put("videoId", videoIdOf(item.mediaId));
                     // v1.8.13: the current item's queue-entry instance id, so
                     // the web boot re-sync lands on the right copy of a
@@ -774,6 +802,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 JSONObject e = sNativeQueue.get(idx);
                 org.json.JSONObject out = new org.json.JSONObject();
                 out.put("playing", false);
+                // v1.9.46: queue-only state — nothing is loaded in
+                // the player; web Play must load, not resume.
+                out.put("loaded", false);
                 out.put("videoId", e.optString("videoId", ""));
                 out.put("instanceId", e.optString("instanceId", ""));
                 out.put("title", e.optString("title", ""));
@@ -1041,7 +1072,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // v1.8.24: Spotify-style + on the left — saves the playing
         // song to Liked Songs (web toggles + toasts).
         layout.add(new CommandButton.Builder()
-                .setIconResId(R.drawable.ic_heart)
+                .setIconResId(sNotificationHeartRed ? R.drawable.ic_heart_red : R.drawable.ic_heart)
                 .setSessionCommand(CMD_ADD)
                 .setDisplayName("Add to Liked Songs")
                 .build());
@@ -1341,6 +1372,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 final int[] out = new int[]{-1, 0}; // firstNewIndex, appended
                 synchronized (sNativeQueueLock) {
+                    // v1.9.46: repeat-all switched on while fetching —
+                    // never append radio into a loopable queue.
+                    if (sRepeatAll && countPlayableLocked() > 1) {
+                        DiagnosticsLog.log("ENGINE", "radio batch discarded — repeat-all now on");
+                        return;
+                    }
                     // Seed check: the queue must still be the one
                     // this fetch was seeded from — same pointer,
                     // same entry (see the generation-guard note
@@ -2239,7 +2276,21 @@ public class FlutePlaybackService extends MediaSessionService {
                     player.pause();
                     break;
                 case ACTION_RESUME:
-                    player.play();
+                    // v1.9.46: resume on an empty/ENDED player did
+                    // nothing (mini-player Play dead after reopen).
+                    // Reload the queue pointer entry instead.
+                    if (player.getMediaItemCount() == 0
+                            || player.getCurrentMediaItem() == null) {
+                        int idx;
+                        synchronized (sNativeQueueLock) { idx = sNativeQueueIndex; }
+                        DiagnosticsLog.log("STATE", "resume with nothing loaded — loading queue index " + idx);
+                        playQueueEntryAt(idx, +1);
+                    } else if (player.getPlaybackState() == Player.STATE_ENDED) {
+                        player.seekTo(0);
+                        player.play();
+                    } else {
+                        player.play();
+                    }
                     break;
                 case ACTION_SEEK:
                     player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0));

@@ -1060,6 +1060,7 @@ public class FluteBridge {
                 out.put("requestId", requestId);
                 if (state != null) {
                     out.put("playing", state.optBoolean("playing", false));
+                    out.put("loaded", state.optBoolean("loaded", true));
                     out.put("videoId", state.optString("videoId", ""));
                     out.put("instanceId", state.optString("instanceId", ""));
                     out.put("title", state.optString("title", ""));
@@ -1826,6 +1827,16 @@ public class FluteBridge {
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(a::resumeNative);
+    }
+
+    /** v1.9.46: web syncs notification heart colour (red when the
+     *  current song is liked / in its source playlist). */
+    @JavascriptInterface
+    public void setNotificationLiked(final boolean liked) {
+        MainActivity a = activityRef.get();
+        if (a == null) return;
+        final Context appCtx = a.getApplicationContext();
+        a.runOnUiThread(() -> FlutePlaybackService.setNotificationHeartRed(appCtx, liked));
     }
 
     @JavascriptInterface

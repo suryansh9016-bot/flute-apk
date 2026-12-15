@@ -77,6 +77,17 @@ public class KeepAliveService extends Service {
     /** v1.4: pause/resume without killing the service (the media card
      *  stays up while paused, like Brain.fm). */
     public static final String ACTION_STATE = "com.flute.music.KEEP_ALIVE_STATE";
+    public static final String ACTION_REFRESH_HEART = "com.flute.music.KEEP_ALIVE_REFRESH_HEART";
+    /** v1.9.46: only refresh the heart when actually running —
+     *  starting the service just to recolour would post a stray
+     *  placeholder notification. */
+    private static volatile boolean sRunning = false;
+
+    public static void refreshHeart(Context ctx) {
+        if (!sRunning) return;
+        startAsForeground(ctx,
+                new Intent(ctx, KeepAliveService.class).setAction(ACTION_REFRESH_HEART));
+    }
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_ARTIST = "artist";
     public static final String EXTRA_ARTWORK = "artwork";
@@ -172,6 +183,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        sRunning = true;
         // Crash audit (2026-12-04): a throw in onCreate kills the whole
         // app process. newWakeLock only throws for bad arguments, but a
         // missing wake lock must degrade to "no lock" — never to a crash.
@@ -247,6 +259,10 @@ public class KeepAliveService extends Service {
                 stopEverything();
                 return START_STICKY;
             }
+            if (ACTION_REFRESH_HEART.equals(intent.getAction())) {
+                if (mediaSession != null) refreshNotification();
+                return START_STICKY;
+            }
             if (ACTION_STATE.equals(intent.getAction())) {
                 // Pause/resume: only meaningful while a session exists.
                 if (mediaSession != null) {
@@ -302,6 +318,7 @@ public class KeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        sRunning = false;
         stopEverything();
         try {
             artExecutor.shutdownNow();
@@ -736,7 +753,9 @@ public class KeepAliveService extends Service {
         }
         // Icon actions: add-to-liked / previous / play-or-pause / next.
         b.addAction(new NotificationCompat.Action.Builder(
-                R.drawable.ic_heart, "Add to Liked Songs",
+                FlutePlaybackService.isNotificationHeartRed()
+                        ? R.drawable.ic_heart_red : R.drawable.ic_heart,
+                "Add to Liked Songs",
                 actionIntent(FluteActionReceiver.ACTION_ADD)).build());
         b.addAction(new NotificationCompat.Action.Builder(
                 R.drawable.ic_skip_previous, "Previous",

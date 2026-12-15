@@ -1243,10 +1243,27 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
+        // v1.9.46: Spotify-style back — the web decides (overlay
+        // close / Home / previous screen) via __fluteBackButton;
+        // false (or no web handler, e.g. offline screen) exits.
+        // The old WebView-history walk landed on stale screens.
+        if (webView != null) {
+            try {
+                webView.evaluateJavascript(
+                        "(window.__fluteBackButton && window.__fluteBackButton()) ? '1' : '0'",
+                        value -> {
+                            if (!"\"1\"".equals(value)) {
+                                // Not consumed — exit like Spotify
+                                // on Home. finish() not
+                                // super.onBackPressed(): we are
+                                // already past the dispatch.
+                                finish();
+                            }
+                        });
+                return;
+            } catch (Throwable ignored) {
+            }
         }
+        super.onBackPressed();
     }
 }
