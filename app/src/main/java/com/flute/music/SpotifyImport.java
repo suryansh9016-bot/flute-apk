@@ -216,8 +216,18 @@ public final class SpotifyImport {
                     album = albumRec.optString("name", "").trim();
                     JSONArray images = albumRec.optJSONArray("images");
                     if (images != null && images.length() > 0) {
-                        JSONObject last = images.optJSONObject(images.length() - 1);
-                        if (last != null) artwork = last.optString("url", "");
+                        // Widest image wins (Spotify API order is
+                        // largest-first — position alone took the
+                        // 64px thumb); no widths keeps last-entry.
+                        JSONObject best = null;
+                        int bestW = -1;
+                        for (int i = 0; i < images.length(); i++) {
+                            JSONObject im = images.optJSONObject(i);
+                            if (im == null) continue;
+                            int w = im.optInt("width", 0);
+                            if (w >= bestW) { bestW = w; best = im; }
+                        }
+                        if (best != null) artwork = best.optString("url", "");
                     }
                 }
                 try {

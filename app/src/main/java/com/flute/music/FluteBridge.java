@@ -62,11 +62,20 @@ import java.util.zip.ZipFile;
 public class FluteBridge {
 
     private final WeakReference<MainActivity> activityRef;
+    /** Audit: application context captured at construction.
+     *  Heart/volume/queue-sync/neighbour/clear/pause commands used
+     *  to be dropped when the activity was GC'd (background,
+     *  WebView still alive) even though none of them need an
+     *  activity — they only needed a Context / main thread. */
+    private final Context appContext;
+    private final android.os.Handler mainHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
     /** v2: direct InnerTube client (RiMusic style). One instance per bridge. */
     private final InnerTubeClient innerTube = new InnerTubeClient();
 
     FluteBridge(MainActivity activity) {
         this.activityRef = new WeakReference<>(activity);
+        this.appContext = activity.getApplicationContext();
         // v1.8.15 (BUG 3): a download that outlived the process left
         // no receiver behind — recover it (see
         // recoverPendingUpdateDownload).
@@ -85,7 +94,9 @@ public class FluteBridge {
 
     private static String jsString(String s) {
         if (s == null) return "''";
-        return "'" + s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ") + "'";
+        return "'" + s.replace("\\", "\\\\").replace("'", "\\'")
+                .replace("\n", " ").replace("\r", " ")
+                .replace("\u2028", " ").replace("\u2029", " ") + "'";
     }
 
     private void callJs(String script) {
@@ -200,7 +211,26 @@ public class FluteBridge {
     @JavascriptInterface
     public void innerTubePlay(final String videoId, final String title, final String artist,
                               final String artworkUrl, final long durationMs, final String requestId) {
+        // Audit: same stale-play discipline as playNativeTrack.
+        // This path had NO guard — a slow InnerTube resolve started
+        // playing over a newer tap, and never cancelled a pending
+        // native advance.
+        currentNativeRequestId = requestId;
+        FlutePlaybackService.noteExplicitPlayRequest();
+        final long playStartedAtMs = System.currentTimeMillis();
         innerTube.getStream(videoId, result -> {
+            if (requestId == null || !requestId.equals(currentNativeRequestId)) {
+                DiagnosticsLog.log("ENGINE", "stale InnerTube extraction discarded for \"" + title + "\"");
+                return;
+            }
+            if (FlutePlaybackService.explicitPlaySupersededSince(playStartedAtMs)) {
+                // Notification/headphone pause or Next landed while
+                // extracting — that newer action wins; do not start
+                // playback over it (and do not report failure: the
+                // web would YT-fallback and play anyway).
+                DiagnosticsLog.log("ENGINE", "InnerTube play superseded by pause/next for \"" + title + "\"");
+                return;
+            }
             MainActivity a = activityRef.get();
             if (a == null) return;
             if (result.url != null && !result.url.isEmpty()) {
@@ -255,12 +285,26 @@ public class FluteBridge {
     @JavascriptInterface
     public void innerTubeSetNext(final String videoId, final String title, final String artist,
                                  final String artworkUrl, final long durationMs) {
+        // Re-check (2026-12-16): same slot generation as
+        // setNativeNextTrack (they compete for one slot), and a
+        // failed/dead resolve CLEARS the slot — the old code left
+        // the previous queue's next queued to auto-advance into.
+        final long gen = nextGen.incrementAndGet();
         innerTube.getStream(videoId, result -> {
+            if (gen != nextGen.get()) {
+                DiagnosticsLog.log("ENGINE", "stale InnerTube SET_NEXT discarded for \"" + videoId + "\"");
+                return;
+            }
             MainActivity a = activityRef.get();
-            if (a != null && result.url != null && !result.url.isEmpty()) {
+            boolean deadFormat = result.url != null && !result.url.isEmpty()
+                    && NewPipeAudio.isFormatDead(videoId,
+                            NewPipeAudio.formatClassOfUrl(result.url));
+            if (a != null && result.url != null && !result.url.isEmpty() && !deadFormat) {
                 a.setNativeNext(result.url, title, artist, artworkUrl, durationMs, videoId,
                         result.userAgent);
             } else {
+                if (a != null) a.clearNativeNext();
+                else FlutePlaybackService.startClearNext(appContext);
                 // v1.8.3: this was silent — a failed pre-resolve just
                 // meant "native ends the track and the web radio takes
                 // over", with nothing in Diagnostics to tell a failed
@@ -387,6 +431,10 @@ public class FluteBridge {
                             if (!normArtistName(a.optString("name", "")).equals(target)) continue;
                             imageUrl = a.optString("picture_big", "");
                             if (imageUrl.isEmpty()) imageUrl = a.optString("picture_medium", "");
+                            // Deezer's no-photo placeholder (empty hash
+                            // segment) is not a real face — report no
+                            // photo so fallbacks/monogram win.
+                            if (imageUrl.contains("/artist//")) imageUrl = "";
                             break;
                         }
                     }
@@ -533,13 +581,17 @@ public class FluteBridge {
 
     private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
                               boolean urgent) {
+        resolveAudio(videoId, cb, urgent, 0);
+    }
+
+    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
+                              boolean urgent, int deferrals) {
         // Audit fix (item 12): a fully-downloaded track resolves
         // from disk (stored URL + videoId cache key) with no
         // extraction — neighbour pre-resolve / play work offline.
         try {
-            MainActivity a = activityRef.get();
-            if (a != null && videoId != null && !videoId.isEmpty()) {
-                Context appCtx = a.getApplicationContext();
+            if (videoId != null && !videoId.isEmpty()) {
+                Context appCtx = appContext;
                 FluteAudioCache.DownloadEntry dl =
                         FluteAudioCache.getDownload(appCtx, videoId);
                 if (dl != null && dl.url != null && !dl.url.isEmpty()
@@ -548,8 +600,7 @@ public class FluteBridge {
                             + "\" — no extraction");
                     final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
                     hit.url = dl.url;
-                    new android.os.Handler(android.os.Looper.getMainLooper())
-                            .post(() -> cb.onResult(hit));
+                    mainHandler.post(() -> cb.onResult(hit));
                     return;
                 }
             }
@@ -563,9 +614,33 @@ public class FluteBridge {
             hit.bitrate = cached.bitrate;
             hit.mimeType = cached.mimeType;
             hit.formatName = cached.formatName;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> cb.onResult(hit));
+            mainHandler.post(() -> cb.onResult(hit));
             return;
         }
+        // Load-path fix (2026-12-16): background neighbour
+        // extraction must not compete with the tapped song still
+        // buffering (log 20:28:16-18). Cache/download hits above
+        // already returned; a real extraction waits 2s, by which
+        // time the current load has READY or a head start. The
+        // callers' generation guards discard it if the pointer
+        // moved meanwhile. Urgent (tap/advance/retry) never waits.
+        if (!urgent && deferrals < 3 && FlutePlaybackService.isBufferingCurrent()) {
+            DiagnosticsLog.log("ENGINE", "background resolve deferred 2s for \""
+                    + videoId + "\" — current still buffering");
+            // Re-enter resolveAudio (not extractAndCache directly):
+            // after 2s the URL may be cached by another resolve, the
+            // track may be downloaded, or the current song may STILL
+            // be buffering (defer again, bounded at 3 x 2s).
+            mainHandler.postDelayed(
+                    () -> resolveAudio(videoId, cb, false, deferrals + 1), 2000);
+            return;
+        }
+        extractAndCache(videoId, cb, urgent);
+    }
+
+    private void extractAndCache(final String videoId,
+                                 final NewPipeAudio.AudioCallback cb,
+                                 boolean urgent) {
         NewPipeAudio.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
                 StreamUrlCache.put(videoId, result.url, result.bitrate,
@@ -584,6 +659,7 @@ public class FluteBridge {
         // NOW, before extraction — not only when ACTION_PLAY
         // lands ~1s later and the advance may already have won.
         FlutePlaybackService.noteExplicitPlayRequest();
+        final long playStartedAtMs = System.currentTimeMillis();
         DiagnosticsLog.log("ENGINE", "native requested: \"" + title + "\" (" + videoId + ")");
         resolveAudio(videoId, result -> {
             try {
@@ -592,8 +668,18 @@ public class FluteBridge {
                 // guard, so a stale extraction still reached the web
                 // (the web ignored it by requestId, but the log made
                 // every rapid tap look like a double-load).
-                if (!requestId.equals(currentNativeRequestId)) {
+                if (requestId == null || !requestId.equals(currentNativeRequestId)) {
                     DiagnosticsLog.log("ENGINE", "stale extraction discarded for \"" + title + "\" (" + videoId + ")");
+                    return;
+                }
+                if (FlutePlaybackService.explicitPlaySupersededSince(playStartedAtMs)) {
+                    // Re-check (2026-12-16): notification/headphone
+                    // pause (or Next/Prev) during the ~1s extraction
+                    // used to be overridden when this landed and
+                    // ACTION_PLAY started the tapped song anyway.
+                    // The newer action wins. No failure report —
+                    // ok:false would make the web YT-fallback-play.
+                    DiagnosticsLog.log("ENGINE", "native play superseded by pause/next for \"" + title + "\" (" + videoId + ")");
                     return;
                 }
                 JSONObject out = new JSONObject();
@@ -662,6 +748,18 @@ public class FluteBridge {
      *  extraction) and is answered with the same result. */
     private static final Object sCacheLock = new Object();
     private static final Map<String, List<String>> sCacheWaiters = new HashMap<>();
+    /** Audit: removeCachedTrack during an in-flight download was
+     *  undone when the download finished and re-recorded the song.
+     *  Marked here (synchronously, on the JS thread); the download
+     *  checks before recording. */
+    private static final java.util.Set<String> sCacheCancelled = new HashSet<>();
+    /** Cache list/remove/is-cached do disk + SimpleCache work;
+     *  they ran on the JS bridge thread, stalling every other
+     *  bridge call behind cache-lock contention with playback.
+     *  Own thread (not sCacheExecutor: a list request must not
+     *  queue behind a multi-MB download). */
+    private static final ExecutorService sCacheQueryExecutor =
+            Executors.newSingleThreadExecutor();
 
     private void sendCacheResult(String requestId, String videoId, String action,
                                  boolean ok, long bytes, String error) {
@@ -703,12 +801,7 @@ public class FluteBridge {
     public void cacheTrack(final String videoId, final String title, final String artist,
                            final String artworkUrl, final long durationMs,
                            final String requestId) {
-        MainActivity a0 = activityRef.get();
-        if (a0 == null) {
-            sendCacheResult(requestId, videoId, "cache", false, 0, "Flute is not running.");
-            return;
-        }
-        final Context appCtx = a0.getApplicationContext();
+        final Context appCtx = appContext;
         if (videoId == null || videoId.isEmpty()) {
             sendCacheResult(requestId, videoId, "cache", false, 0, "No video id.");
             return;
@@ -721,6 +814,7 @@ public class FluteBridge {
             return;
         }
         synchronized (sCacheLock) {
+            sCacheCancelled.remove(videoId);
             List<String> waiters = sCacheWaiters.get(videoId);
             if (waiters != null) {
                 waiters.add(requestId);
@@ -739,6 +833,12 @@ public class FluteBridge {
                 DiagnosticsLog.log("CACHE", "download extract FAILED for " + videoId + " (" + err + ")");
                 finishCacheDownload(videoId, false, 0, err);
                 return;
+            }
+            synchronized (sCacheLock) {
+                if (sCacheCancelled.contains(videoId)) {
+                    finishCacheDownload(videoId, false, 0, "removed");
+                    return;
+                }
             }
             final String url = result.url;
             sCacheExecutor.execute(() -> downloadToCache(
@@ -783,6 +883,14 @@ public class FluteBridge {
                 finishCacheDownload(videoId, false, bytes, "incomplete download");
                 return;
             }
+            synchronized (sCacheLock) {
+                if (sCacheCancelled.contains(videoId)) {
+                    FluteAudioCache.removeDownload(appCtx, videoId);
+                    DiagnosticsLog.log("CACHE", "download discarded — removed while downloading " + videoId);
+                    finishCacheDownload(videoId, false, 0, "removed");
+                    return;
+                }
+            }
             FluteAudioCache.recordDownload(appCtx, videoId, url, title, artist,
                     artworkUrl, durationMs, bytes);
             DiagnosticsLog.log("CACHE", "downloaded \"" + title + "\" (" + videoId
@@ -807,6 +915,7 @@ public class FluteBridge {
         List<String> waiters;
         synchronized (sCacheLock) {
             waiters = sCacheWaiters.remove(videoId);
+            sCacheCancelled.remove(videoId);
         }
         if (waiters == null) return;
         for (String reqId : waiters) {
@@ -821,18 +930,11 @@ public class FluteBridge {
      *  actually play offline. */
     @JavascriptInterface
     public void getCachedTracks(final String requestId) {
-        MainActivity a = activityRef.get();
-        if (a == null) {
-            try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("tracks", new JSONArray());
-                callJs("window.__fluteNativeCacheListResult && window.__fluteNativeCacheListResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-            return;
-        }
-        final Context appCtx = a.getApplicationContext();
+        sCacheQueryExecutor.execute(() -> getCachedTracksImpl(requestId));
+    }
+
+    private void getCachedTracksImpl(final String requestId) {
+        final Context appCtx = appContext;
         try {
             JSONArray arr = new JSONArray();
             for (FluteAudioCache.DownloadEntry e : FluteAudioCache.getDownloads(appCtx)) {
@@ -856,12 +958,22 @@ public class FluteBridge {
      *  FluteAudioCache.removeDownload). Answers action "removed". */
     @JavascriptInterface
     public void removeCachedTrack(final String videoId, final String requestId) {
-        MainActivity a = activityRef.get();
-        if (a != null && videoId != null && !videoId.isEmpty()) {
-            FluteAudioCache.removeDownload(a.getApplicationContext(), videoId);
-            DiagnosticsLog.log("CACHE", "removed download " + videoId);
+        // Mark cancellation synchronously so an in-flight download
+        // cannot re-record the song after this returns.
+        if (videoId != null && !videoId.isEmpty()) {
+            synchronized (sCacheLock) {
+                if (sCacheWaiters.containsKey(videoId)) {
+                    sCacheCancelled.add(videoId);
+                }
+            }
         }
-        sendCacheResult(requestId, videoId, "removed", true, 0, null);
+        sCacheQueryExecutor.execute(() -> {
+            if (videoId != null && !videoId.isEmpty()) {
+                FluteAudioCache.removeDownload(appContext, videoId);
+                DiagnosticsLog.log("CACHE", "removed download " + videoId);
+            }
+            sendCacheResult(requestId, videoId, "removed", true, 0, null);
+        });
     }
 
     /** Is this song in Downloads AND fully on disk? "Cached" here
@@ -873,11 +985,14 @@ public class FluteBridge {
      *  URL. Answers action "is-cached" with cached + bytes. */
     @JavascriptInterface
     public void isTrackCached(final String videoId, final String requestId) {
-        MainActivity a = activityRef.get();
+        sCacheQueryExecutor.execute(() -> isTrackCachedImpl(videoId, requestId));
+    }
+
+    private void isTrackCachedImpl(final String videoId, final String requestId) {
         boolean cached = false;
         long bytes = 0;
-        if (a != null && videoId != null && !videoId.isEmpty()) {
-            Context appCtx = a.getApplicationContext();
+        if (videoId != null && !videoId.isEmpty()) {
+            Context appCtx = appContext;
             FluteAudioCache.DownloadEntry e = FluteAudioCache.getDownload(appCtx, videoId);
             bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
             cached = e != null && FluteAudioCache.isFullyCached(appCtx, videoId, e.bytes);
@@ -936,8 +1051,13 @@ public class FluteBridge {
                 + ") — no extraction, stored URL may be expired, CacheDataSource serves disk");
         sendCachedPlayResult(requestId, true, null);
         final String storedUrl = entry.url;
-        a.runOnUiThread(() -> a.playNative(storedUrl, title, artist, artworkUrl,
-                durationMs, videoId));
+        a.runOnUiThread(() -> {
+            // A newer explicit play superseded this one while the
+            // runnable was queued — do not blip the old song.
+            if (requestId == null || !requestId.equals(currentNativeRequestId)) return;
+            a.playNative(storedUrl, title, artist, artworkUrl,
+                    durationMs, videoId);
+        });
     }
 
     private void sendCachedPlayResult(String requestId, boolean ok, String error) {
@@ -972,9 +1092,22 @@ public class FluteBridge {
                 return;
             }
             MainActivity a = activityRef.get();
-            if (a != null && result.url != null && !result.url.isEmpty()) {
-                a.setNativeNext(result.url, title, artist, artworkUrl,
-                        durationMs, videoId, null, instanceId);
+            if (result.url != null && !result.url.isEmpty()) {
+                // Audit: apply via appContext when the activity is
+                // gone — background auto-advance needs the slot even
+                // if the WebView/activity died during extraction.
+                if (a != null) {
+                    a.setNativeNext(result.url, title, artist, artworkUrl,
+                            durationMs, videoId, null, instanceId);
+                } else {
+                    FlutePlaybackService.startSetNext(appContext, result.url, title,
+                            artist, artworkUrl, videoId, null, instanceId);
+                }
+            } else {
+                // Audit: resolve failed — clear the slot, or the
+                // previous queue's next auto-advances at song end.
+                if (a != null) a.clearNativeNext();
+                else FlutePlaybackService.startClearNext(appContext);
             }
         });
     }
@@ -994,9 +1127,20 @@ public class FluteBridge {
                 return;
             }
             MainActivity a = activityRef.get();
-            if (a != null && result.url != null && !result.url.isEmpty()) {
-                a.setNativePrev(result.url, title, artist, artworkUrl,
-                        durationMs, videoId, null, instanceId);
+            if (result.url != null && !result.url.isEmpty()) {
+                // Audit: apply via appContext when the activity is
+                // gone — background auto-advance needs the slot even
+                // if the WebView/activity died during extraction.
+                if (a != null) {
+                    a.setNativePrev(result.url, title, artist, artworkUrl,
+                            durationMs, videoId, null, instanceId);
+                } else {
+                    FlutePlaybackService.startSetPrev(appContext, result.url, title,
+                            artist, artworkUrl, videoId, null, instanceId);
+                }
+            } else {
+                if (a != null) a.clearNativePrev();
+                else FlutePlaybackService.startClearPrev(appContext);
             }
         });
     }
@@ -1015,9 +1159,20 @@ public class FluteBridge {
                 return;
             }
             MainActivity a = activityRef.get();
-            if (a != null && result.url != null && !result.url.isEmpty()) {
-                a.setNativeNext2(result.url, title, artist, artworkUrl,
-                        durationMs, videoId, null, instanceId);
+            if (result.url != null && !result.url.isEmpty()) {
+                // Audit: apply via appContext when the activity is
+                // gone — background auto-advance needs the slot even
+                // if the WebView/activity died during extraction.
+                if (a != null) {
+                    a.setNativeNext2(result.url, title, artist, artworkUrl,
+                            durationMs, videoId, null, instanceId);
+                } else {
+                    FlutePlaybackService.startSetNext2(appContext, result.url, title,
+                            artist, artworkUrl, videoId, null, instanceId);
+                }
+            } else {
+                if (a != null) a.clearNativeNext2();
+                else FlutePlaybackService.startClearNext2(appContext);
             }
         });
     }
@@ -1026,21 +1181,36 @@ public class FluteBridge {
      *  was removed or reordered away on the web side). */
     @JavascriptInterface
     public void clearNativeNextTrack() {
+        // Audit (2026-12-16): bump the generation — a neighbour
+        // extraction still in flight used to land AFTER the clear
+        // and re-add the removed track to the window.
+        nextGen.incrementAndGet();
         MainActivity a = activityRef.get();
         if (a != null) a.clearNativeNext();
+        else FlutePlaybackService.startClearNext(appContext);
     }
 
     @JavascriptInterface
     public void clearNativePrevTrack() {
+        // Audit (2026-12-16): bump the generation — a neighbour
+        // extraction still in flight used to land AFTER the clear
+        // and re-add the removed track to the window.
+        prevGen.incrementAndGet();
         MainActivity a = activityRef.get();
         if (a != null) a.clearNativePrev();
+        else FlutePlaybackService.startClearPrev(appContext);
     }
 
     /** v1.8.7: drop the queued second-next item. */
     @JavascriptInterface
     public void clearNativeNext2Track() {
+        // Audit (2026-12-16): bump the generation — a neighbour
+        // extraction still in flight used to land AFTER the clear
+        // and re-add the removed track to the window.
+        next2Gen.incrementAndGet();
         MainActivity a = activityRef.get();
         if (a != null) a.clearNativeNext2();
+        else FlutePlaybackService.startClearNext2(appContext);
     }
 
     /**
@@ -1058,10 +1228,9 @@ public class FluteBridge {
      */
     @JavascriptInterface
     public void syncNativeQueue(final String json) {
-        MainActivity a = activityRef.get();
-        if (a == null) return;
-        final Context appCtx = a.getApplicationContext();
-        a.runOnUiThread(() -> FlutePlaybackService.syncNativeQueue(appCtx, json));
+        // Audit: queue sync must land even if the activity was
+        // GC'd — background advance/refill reads this queue.
+        mainHandler.post(() -> FlutePlaybackService.syncNativeQueue(appContext, json));
     }
 
     /**
@@ -1293,11 +1462,8 @@ public class FluteBridge {
     @JavascriptInterface
     public void setSystemVolume(final int percent) {
         try {
-            MainActivity a = activityRef.get();
-            android.content.Context ctx = a;
-            if (ctx == null) return;
             android.media.AudioManager am = (android.media.AudioManager)
-                    ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+                    appContext.getSystemService(android.content.Context.AUDIO_SERVICE);
             if (am == null) return;
             int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
             int target = Math.round(Math.max(0, Math.min(100, percent)) / 100f * max);
@@ -1310,11 +1476,8 @@ public class FluteBridge {
     @JavascriptInterface
     public int getSystemVolumePercent() {
         try {
-            MainActivity a = activityRef.get();
-            android.content.Context ctx = a;
-            if (ctx == null) return -1;
             android.media.AudioManager am = (android.media.AudioManager)
-                    ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+                    appContext.getSystemService(android.content.Context.AUDIO_SERVICE);
             if (am == null) return -1;
             int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
             if (max <= 0) return -1;
@@ -1333,9 +1496,7 @@ public class FluteBridge {
      *  service applies it there. No-op when the activity is gone. */
     @JavascriptInterface
     public void setRepeatMode(final String mode) {
-        MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(() -> FlutePlaybackService.setRepeatMode(mode));
+        mainHandler.post(() -> FlutePlaybackService.setRepeatMode(mode));
     }
 
     // ------------------------------------------------------------------
@@ -1375,6 +1536,23 @@ public class FluteBridge {
      *  newer can never loop download -> install -> fail. */
     private String updateDownloadUrl = null;
     private boolean updateRetryUsed = false;
+    /** Audit: full validation (zip CRC over the whole APK) ran on
+     *  the UI thread in installDownloadedApk and in the download
+     *  receiver — seconds of jank/ANR risk on a multi-MB file.
+     *  All validation now runs here; results post back. */
+    private static final ExecutorService sUpdateExecutor =
+            Executors.newSingleThreadExecutor();
+    /** One update download at a time, across bridge instances
+     *  (activity recreation made a fresh bridge that happily
+     *  enqueued a second download onto the same file). */
+    private static volatile boolean sUpdateDownloadInFlight = false;
+    /** Download id already terminally handled (receiver + progress
+     *  poll can both report completion; handle exactly once). */
+    private static volatile long sHandledDownloadId = -1;
+    /** Fingerprint of the file currently being validated in the
+     *  background, so 500ms progress polls don't queue duplicates. */
+    private static volatile String sValidationInFlight = null;
+    private static final String KEY_VALIDATED_FINGERPRINT = "validated_fingerprint";
 
     /** Installed APK version, from BuildConfig (buildConfig = true
      *  in build.gradle). The web compares it with version.json. */
@@ -1400,10 +1578,15 @@ public class FluteBridge {
     @JavascriptInterface
     public int getDownloadedApkVersionCode() {
         try {
-            MainActivity a = activityRef.get();
-            if (a == null) return 0;
-            SharedPreferences prefs = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
-            File f = downloadedApkFile(a);
+            SharedPreferences prefs = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
+            // Audit: while a download is pending the destination
+            // file is PARTIAL. The old code archive-parsed it on
+            // every 500ms progress poll and DELETED it when the
+            // partial manifest didn't parse as newer — deleting the
+            // file out from under DownloadManager mid-download.
+            // Never touch the file until the download is terminal.
+            if (prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1) >= 0) return 0;
+            File f = downloadedApkFile(appContext);
             if (f == null || !f.exists()) return 0;
             // v1.8.26: trust the FILE, not the saved record. The old
             // code stored the versionCode version.json advertised,
@@ -1413,10 +1596,21 @@ public class FluteBridge {
             // (2026-12-14: update kept "installing" the old APK).
             // Read the archive's real versionCode; anything not
             // newer than the running build is deleted on sight.
-            int actual = apkArchiveVersionCode(a, f);
+            int actual = apkArchiveVersionCode(appContext, f);
             if (actual <= BuildConfig.VERSION_CODE) {
-                f.delete();
-                prefs.edit().remove(KEY_DOWNLOADED_VERSION).apply();
+                deleteDownloadedApk(appContext);
+                return 0;
+            }
+            // Audit: version alone is not validity — a truncated
+            // file can parse its manifest. Only offer Install for a
+            // file whose full validation (package/version/cert/zip
+            // CRC) passed for THIS exact file (fingerprint). An
+            // unvalidated file (recovered after process death, or
+            // from an older APK) validates in the background and
+            // reports "downloaded" when it passes; a corrupt one is
+            // deleted silently so the card offers a fresh download.
+            if (!isFingerprintValidated(prefs, f, actual)) {
+                validateDownloadedFileAsync(f, actual);
                 return 0;
             }
             if (prefs.getInt(KEY_DOWNLOADED_VERSION, 0) != actual) {
@@ -1426,6 +1620,46 @@ public class FluteBridge {
         } catch (Exception ignored) {
             return 0;
         }
+    }
+
+    private static String apkFingerprint(File f, int versionCode) {
+        return versionCode + ":" + f.length() + ":" + f.lastModified();
+    }
+
+    private boolean isFingerprintValidated(SharedPreferences prefs, File f, int actual) {
+        return apkFingerprint(f, actual).equals(
+                prefs.getString(KEY_VALIDATED_FINGERPRINT, null));
+    }
+
+    private void markValidated(Context ctx, File f, int actual) {
+        try {
+            ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_VALIDATED_FINGERPRINT, apkFingerprint(f, actual))
+                    .putInt(KEY_DOWNLOADED_VERSION, actual).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Background full-validation of an already-downloaded file.
+     *  Success: record + tell the web Install is ready. Failure:
+     *  delete (only if the file is still the one we validated). */
+    private void validateDownloadedFileAsync(final File f, final int actual) {
+        final String fp = apkFingerprint(f, actual);
+        if (fp.equals(sValidationInFlight)) return;
+        sValidationInFlight = fp;
+        sUpdateExecutor.execute(() -> {
+            try {
+                if (isValidUpdateApk(appContext, f)) {
+                    markValidated(appContext, f, actual);
+                    sendUpdateResult("downloaded", null);
+                } else if (f.exists() && fp.equals(apkFingerprint(f, actual))) {
+                    DiagnosticsLog.log("UPDATE", "downloaded APK failed full validation — deleted");
+                    deleteDownloadedApk(appContext);
+                }
+            } finally {
+                if (fp.equals(sValidationInFlight)) sValidationInFlight = null;
+            }
+        });
     }
 
     /** Real versionCode inside an APK file, or 0 when the file is
@@ -1496,15 +1730,25 @@ public class FluteBridge {
     private Set<String> certDigests(PackageInfo info) {
         Set<String> out = new HashSet<>();
         try {
-            Signature[] sigs = null;
+            java.util.List<Signature> all = new ArrayList<>();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                     && info.signingInfo != null) {
-                sigs = info.signingInfo.getApkContentsSigners();
+                // Audit: contents-signers only rejected a valid
+                // update after a signing-cert rotation (archive =
+                // new cert, installed = old cert). The history
+                // carries the lineage; the installer still enforces
+                // the real rules.
+                Signature[] history = info.signingInfo.getSigningCertificateHistory();
+                if (history != null) java.util.Collections.addAll(all, history);
+                Signature[] contents = info.signingInfo.getApkContentsSigners();
+                if (contents != null) java.util.Collections.addAll(all, contents);
             }
-            if (sigs == null) sigs = info.signatures;
-            if (sigs == null) return out;
+            if (all.isEmpty() && info.signatures != null) {
+                java.util.Collections.addAll(all, info.signatures);
+            }
+            if (all.isEmpty()) return out;
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            for (Signature s : sigs) {
+            for (Signature s : all) {
                 byte[] digest = md.digest(s.toByteArray());
                 StringBuilder hex = new StringBuilder();
                 for (byte b : digest) hex.append(String.format(Locale.US, "%02x", b));
@@ -1531,7 +1775,8 @@ public class FluteBridge {
                 }
             }
             ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
-                    .remove(KEY_DOWNLOADED_VERSION).apply();
+                    .remove(KEY_DOWNLOADED_VERSION)
+                    .remove(KEY_VALIDATED_FINGERPRINT).apply();
         } catch (Exception ignored) {
         }
     }
@@ -1552,6 +1797,33 @@ public class FluteBridge {
             sendUpdateResult("failed", "Only HTTPS downloads are allowed.");
             return;
         }
+        if (versionCode > 0 && versionCode <= BuildConfig.VERSION_CODE) {
+            sendUpdateResult("failed", "That update is not newer than the installed app.");
+            return;
+        }
+        if (sUpdateDownloadInFlight) {
+            // Double-tap / recreated bridge: a second enqueue
+            // deleted the file under the first download and the
+            // receiver id was overwritten, losing completion.
+            // If the recorded download is actually terminal (lost
+            // receiver), handle it now instead of wedging forever.
+            long pendingId = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                    .getLong(KEY_PENDING_DOWNLOAD_ID, -1);
+            int st = pendingId >= 0 ? downloadStatus(pendingId) : -1;
+            if (st == DownloadManager.STATUS_SUCCESSFUL
+                    || st == DownloadManager.STATUS_FAILED) {
+                handleDownloadComplete(appContext, pendingId);
+            } else if (pendingId < 0) {
+                sUpdateDownloadInFlight = false;
+            } else {
+                sendUpdateResult("downloading", null);
+                return;
+            }
+            if (sUpdateDownloadInFlight) {
+                sendUpdateResult("downloading", null);
+                return;
+            }
+        }
         MainActivity a = activityRef.get();
         if (a == null) {
             sendUpdateResult("failed", "Flute is not running.");
@@ -1565,22 +1837,48 @@ public class FluteBridge {
         a.runOnUiThread(() -> startApkDownload(a, url));
     }
 
-    private void startApkDownload(MainActivity a, String url) {
+    private int downloadStatus(long id) {
+        try {
+            DownloadManager dm = (DownloadManager) appContext.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) return -1;
+            Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id));
+            if (cursor == null) return -1;
+            try {
+                if (!cursor.moveToFirst()) return -1;
+                return cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            } finally {
+                cursor.close();
+            }
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
+    private boolean canInstallPackages(Context ctx) {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                || ctx.getPackageManager().canRequestPackageInstalls();
+    }
+
+    private void openInstallPermissionSettings(Context ctx) {
+        try {
+            Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + ctx.getPackageName()));
+            settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(settings);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startApkDownload(Context a, String url) {
         // Android 8+ (API 26): the per-source "Install unknown apps"
         // toggle gates every install. canRequestPackageInstalls() is
         // API 26+ so the SDK check is required (minSdk is 24).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && !a.getPackageManager().canRequestPackageInstalls()) {
+        if (!canInstallPackages(a)) {
+            sUpdateDownloadInFlight = false;
             sendUpdateResult("needs-permission", null);
-            try {
-                Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + a.getPackageName()));
-                settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                a.startActivity(settings);
-            } catch (Exception ignored) {
-                // Settings screen failed to open — the web already
-                // shows the one-line explanation; the user can retry.
-            }
+            // Settings screen may fail to open — the web already
+            // shows the one-line explanation; the user can retry.
+            openInstallPermissionSettings(a);
             return;
         }
         try {
@@ -1606,6 +1904,7 @@ public class FluteBridge {
             req.setDestinationInExternalFilesDir(a, Environment.DIRECTORY_DOWNLOADS, APK_FILE_NAME);
             req.setMimeType("application/vnd.android.package-archive");
             updateDownloadId = dm.enqueue(req);
+            sUpdateDownloadInFlight = true;
             // v1.8.15 (BUG 3): persist the id + version BEFORE the
             // download can outlive us. The dynamic receiver below dies
             // with the process (swipe-away, low-memory kill); only
@@ -1617,6 +1916,7 @@ public class FluteBridge {
             registerUpdateReceiver(a.getApplicationContext());
             sendUpdateResult("downloading", null);
         } catch (Exception e) {
+            sUpdateDownloadInFlight = false;
             sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
         }
     }
@@ -1658,9 +1958,16 @@ public class FluteBridge {
     }
 
     private void handleDownloadComplete(Context ctx, long id) {
+        // Exactly once per download id: the receiver, the progress
+        // poll and a re-tap can all report the same completion.
+        synchronized (FluteBridge.class) {
+            if (id == sHandledDownloadId) return;
+            sHandledDownloadId = id;
+        }
         try {
             DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
             if (dm == null) {
+                sUpdateDownloadInFlight = false;
                 sendUpdateResult("failed", "Downloads are unavailable on this device.");
                 return;
             }
@@ -1683,17 +1990,31 @@ public class FluteBridge {
                 // Terminal state (failed / cancelled) — drop the
                 // pending record so a later launch does not try to
                 // recover a download that will never finish.
+                sUpdateDownloadInFlight = false;
                 ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                         .remove(KEY_PENDING_DOWNLOAD_ID)
                         .remove(KEY_PENDING_VERSION).apply();
                 sendUpdateResult("failed", "The download did not finish. Check your connection and try again.");
                 return;
             }
-            // v1.8.26: verify the downloaded FILE is actually newer
-            // than the running build before recording or installing
-            // anything. The advertised versionCode is not proof —
-            // the server file may not have been swapped yet when
-            // version.json went live (2026-12-14 stale install).
+            // Full validation off the main thread (zip CRC over the
+            // whole APK used to run in the receiver's onReceive).
+            final long total = totalBytes;
+            sUpdateExecutor.execute(() -> finishDownloadValidation(ctx, total));
+        } catch (Exception e) {
+            sUpdateDownloadInFlight = false;
+            sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
+        }
+    }
+
+    /** Worker-thread half of handleDownloadComplete: verify the
+     *  downloaded FILE (length vs DownloadManager total, package,
+     *  newer version, cert, every zip entry CRC) before recording
+     *  or installing anything. The advertised versionCode is not
+     *  proof — the server file may not have been swapped yet when
+     *  version.json went live (2026-12-14 stale install). */
+    private void finishDownloadValidation(Context ctx, long totalBytes) {
+        try {
             int actual = apkArchiveVersionCode(ctx, downloadedApkFile(ctx));
             File downloaded = downloadedApkFile(ctx);
             boolean sizeOk = totalBytes <= 0
@@ -1703,38 +2024,46 @@ public class FluteBridge {
                 ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                         .remove(KEY_PENDING_DOWNLOAD_ID)
                         .remove(KEY_PENDING_VERSION).apply();
-                MainActivity a = activityRef.get();
-                if (!updateRetryUsed && updateDownloadUrl != null && a != null) {
+                sUpdateDownloadInFlight = false;
+                String url = updateDownloadUrl != null ? updateDownloadUrl
+                        : ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                                .getString(KEY_UPDATE_URL, null);
+                if (!updateRetryUsed && url != null) {
                     // One automatic fresh re-download (new cache-bust
                     // timestamp) in case a cache served the old file.
+                    // Audit: via appContext — the old code required a
+                    // live activity, so a corrupt download completing
+                    // in the background (or after process-death
+                    // recovery, where the URL was never restored)
+                    // never retried.
                     updateRetryUsed = true;
-                    a.runOnUiThread(() -> startApkDownload(a, updateDownloadUrl));
+                    updateDownloadUrl = url;
+                    mainHandler.post(() -> startApkDownload(appContext, url));
                     return;
                 }
                 sendUpdateResult("failed",
                         "The downloaded update was incomplete, so it was deleted. Tap Download & install to try again.");
                 return;
             }
-            // Remember the file's REAL version, so a later boot can
-            // offer "Install" without re-downloading. Via ctx (not
-            // the activity): the activity may be gone by the time a
-            // backgrounded download completes, and the prefs file is
-            // the same either way. Clear the pending record too — this
-            // download is done.
-            SharedPreferences prefs = ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
-            SharedPreferences.Editor ed = prefs.edit();
-            ed.putInt(KEY_DOWNLOADED_VERSION, actual);
-            ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
+            // Remember the file's REAL version + validation
+            // fingerprint, so a later boot can offer "Install"
+            // without re-downloading or re-validating. Clear the
+            // pending record too — this download is done.
+            sUpdateDownloadInFlight = false;
+            ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                    .remove(KEY_PENDING_DOWNLOAD_ID)
+                    .remove(KEY_PENDING_VERSION).apply();
+            markValidated(ctx, downloaded, actual);
             // Fire the installer only when the app is in the
-            // foreground. From the background Android 10+ SILENTLY
-            // drops startActivity() — no exception — so the old code
-            // reported "installing" while nothing opened, and the web
-            // sat on "Opening installer…" with the button disabled
-            // and no way back (the "downloads but never installs"
-            // report). Report "downloaded" instead: the card then
-            // offers Install, which is a foreground gesture and
-            // always works.
-            if (!isAppInForeground(ctx)) {
+            // foreground and the unknown-sources toggle is still on.
+            // From the background Android 10+ SILENTLY drops
+            // startActivity() — no exception — so reporting
+            // "installing" there left the web on "Opening
+            // installer…" with no way back. Report "downloaded"
+            // instead: the card then offers Install, a foreground
+            // gesture that always works (and prompts for the toggle
+            // if it was revoked mid-download).
+            if (!isAppInForeground(ctx) || !canInstallPackages(ctx)) {
                 sendUpdateResult("downloaded", null);
                 return;
             }
@@ -1744,6 +2073,7 @@ public class FluteBridge {
                 sendUpdateResult("installing", null);
             }
         } catch (Exception e) {
+            sUpdateDownloadInFlight = false;
             sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
         }
     }
@@ -1752,39 +2082,47 @@ public class FluteBridge {
      *  (the "Install" button — a foreground user gesture). */
     @JavascriptInterface
     public void installDownloadedApk() {
-        MainActivity a = activityRef.get();
-        if (a == null) {
-            sendUpdateResult("failed", "Flute is not running.");
-            return;
-        }
-        a.runOnUiThread(() -> {
-            // v1.9.32: say WHY it failed — "the update is gone" was
-            // wrong when the file was right there and the installer
-            // just didn't open, which left the user with no next step.
-            File apk = downloadedApkFile(a);
+        // Full validation on the worker thread — it used to run
+        // the whole zip CRC on the UI thread (jank/ANR risk).
+        sUpdateExecutor.execute(() -> {
+            File apk = downloadedApkFile(appContext);
             if (apk == null || !apk.exists()) {
                 sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
-            } else if (!isValidUpdateApk(a, apk)) {
+                return;
+            }
+            if (!isValidUpdateApk(appContext, apk)) {
                 // Corrupt/truncated/wrong-signed file: never hand it
                 // to the installer ("App not installed." dead end).
                 // Delete and re-download fresh once from the stored
                 // URL; only if that is impossible, say so clearly.
-                int wanted = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                int wanted = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
                         .getInt(KEY_DOWNLOADED_VERSION, 0);
-                String url = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                String url = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
                         .getString(KEY_UPDATE_URL, null);
-                deleteDownloadedApk(a);
-                if (url != null && wanted > BuildConfig.VERSION_CODE) {
+                deleteDownloadedApk(appContext);
+                if (url != null && wanted > BuildConfig.VERSION_CODE
+                        && !sUpdateDownloadInFlight) {
                     pendingUpdateVersionCode = wanted;
                     updateDownloadUrl = url;
                     updateRetryUsed = true;
                     sendUpdateResult("downloading", null);
-                    startApkDownload(a, url);
+                    mainHandler.post(() -> startApkDownload(appContext, url));
                 } else {
                     sendUpdateResult("failed",
                             "That downloaded file was incomplete, so it was deleted. Tap Download & install to get the update fresh.");
                 }
-            } else if (!fireInstallIntent(a)) {
+                return;
+            }
+            markValidated(appContext, apk, apkArchiveVersionCode(appContext, apk));
+            // Audit: the unknown-sources toggle can be revoked
+            // after download; firing anyway got a silent system
+            // block. Prompt for it like the download path does.
+            if (!canInstallPackages(appContext)) {
+                sendUpdateResult("needs-permission", null);
+                openInstallPermissionSettings(appContext);
+                return;
+            }
+            if (!fireInstallIntent(appContext)) {
                 sendUpdateResult("failed", "The installer didn't open. Tap Install again.");
             } else {
                 sendUpdateResult("installing", null);
@@ -1823,8 +2161,16 @@ public class FluteBridge {
             try {
                 if (!cursor.moveToFirst()) return "{\"status\":\"failed\"}";
                 int status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
-                if (status == DownloadManager.STATUS_FAILED) return "{\"status\":\"failed\"}";
+                if (status == DownloadManager.STATUS_FAILED) {
+                    // Audit: if the completion receiver was lost,
+                    // nothing cleared the pending record and every
+                    // later tap wedged on "downloading". Handle the
+                    // terminal state here too (deduped by id).
+                    handleDownloadComplete(appContext, id);
+                    return "{\"status\":\"failed\"}";
+                }
                 if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    handleDownloadComplete(appContext, id);
                     return "{\"status\":\"downloaded\",\"downloadedBytes\":0,\"totalBytes\":0}";
                 }
                 long downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(
@@ -1920,18 +2266,28 @@ public class FluteBridge {
                     cursor.close();
                 }
             }
+            // Audit: restore the URL too — without it a corrupt
+            // recovered download could not auto-retry.
+            updateDownloadUrl = prefs.getString(KEY_UPDATE_URL, null);
             SharedPreferences.Editor ed = prefs.edit();
             if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                // v1.8.26: record the file's real version, and only
-                // when it is actually newer — a stale file recovered
-                // after process death is deleted, never offered.
+                ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
+                // Audit: recovery used to record the version on
+                // manifest-parse alone, offering Install for a
+                // truncated file. Full-validate in the background;
+                // getDownloadedApkVersionCode also gates on the
+                // validation fingerprint.
                 int actual = apkArchiveVersionCode(a, downloadedApkFile(a));
-                if (actual > BuildConfig.VERSION_CODE) {
-                    ed.putInt(KEY_DOWNLOADED_VERSION, actual);
+                File f = downloadedApkFile(a);
+                if (actual > BuildConfig.VERSION_CODE && f != null && f.exists()) {
+                    if (isFingerprintValidated(prefs, f, actual)) {
+                        ed.putInt(KEY_DOWNLOADED_VERSION, actual).apply();
+                    } else {
+                        validateDownloadedFileAsync(f, actual);
+                    }
                 } else {
                     deleteDownloadedApk(a);
                 }
-                ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
             } else if (status == DownloadManager.STATUS_FAILED) {
                 ed.remove(KEY_PENDING_DOWNLOAD_ID).remove(KEY_PENDING_VERSION).apply();
             } else {
@@ -1940,6 +2296,7 @@ public class FluteBridge {
                 // process) so completion still fires the installer.
                 updateDownloadId = id;
                 pendingUpdateVersionCode = version;
+                sUpdateDownloadInFlight = true;
                 registerUpdateReceiver(a.getApplicationContext());
             }
         } catch (Exception ignored) {
@@ -2001,25 +2358,24 @@ public class FluteBridge {
         // cancels the native-advance side.
         currentNativeRequestId = null;
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(a::pauseNative);
+        if (a != null) a.runOnUiThread(a::pauseNative);
+        else FlutePlaybackService.startPause(appContext);
     }
 
     @JavascriptInterface
     public void resume() {
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(a::resumeNative);
+        if (a != null) a.runOnUiThread(a::resumeNative);
+        else FlutePlaybackService.startResume(appContext);
     }
 
     /** v1.9.46: web syncs notification heart colour (red when the
      *  current song is liked / in its source playlist). */
     @JavascriptInterface
     public void setNotificationLiked(final boolean liked) {
-        MainActivity a = activityRef.get();
-        if (a == null) return;
-        final Context appCtx = a.getApplicationContext();
-        a.runOnUiThread(() -> FlutePlaybackService.setNotificationHeartRed(appCtx, liked));
+        // Audit: heart sync dropped when activity GC'd left the
+        // notification heart stale for the next song.
+        mainHandler.post(() -> FlutePlaybackService.setNotificationHeartRed(appContext, liked));
     }
 
     /** v1.9.47: web syncs the full hearted videoId set (Liked ∪
@@ -2027,25 +2383,22 @@ public class FluteBridge {
      *  current song even with the WebView dead / after restart. */
     @JavascriptInterface
     public void setNotificationHeartedIds(final String json) {
-        MainActivity a = activityRef.get();
-        if (a == null) return;
-        final Context appCtx = a.getApplicationContext();
-        a.runOnUiThread(() -> FlutePlaybackService.setNotificationHeartedIds(appCtx, json));
+        mainHandler.post(() -> FlutePlaybackService.setNotificationHeartedIds(appContext, json));
     }
 
     @JavascriptInterface
     public void seekTo(long positionMs) {
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(() -> a.seekNative(positionMs));
+        if (a != null) a.runOnUiThread(() -> a.seekNative(positionMs));
+        else FlutePlaybackService.startSeek(appContext, positionMs);
     }
 
     @JavascriptInterface
     public void stop() {
         currentNativeRequestId = null; // item 9, as pause()
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(a::stopNative);
+        if (a != null) a.runOnUiThread(a::stopNative);
+        else FlutePlaybackService.startStop(appContext);
     }
 
     /**
@@ -2079,15 +2432,15 @@ public class FluteBridge {
         if (!playing) currentNativeRequestId = null;
         DiagnosticsLog.log("NOTIFY", "keepAliveState " + (playing ? "PLAYING" : "paused"));
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(() -> a.keepAliveState(playing));
+        if (a != null) a.runOnUiThread(() -> a.keepAliveState(playing));
+        else KeepAliveService.updateState(appContext, playing);
     }
 
     @JavascriptInterface
     public void keepAliveStop() {
         DiagnosticsLog.log("NOTIFY", "keepAliveStop");
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(a::keepAliveStop);
+        if (a != null) a.runOnUiThread(a::keepAliveStop);
+        else KeepAliveService.stop(appContext);
     }
 }

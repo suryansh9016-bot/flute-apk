@@ -105,6 +105,11 @@ public class MainActivity extends Activity {
      *  __fluteImport* handlers don't exist yet, so the payload waits
      *  here and is flushed from onPageFinished. */
     private boolean pageReady = false;
+    /** Set by a main-frame onReceivedError, cleared on the next
+     *  onPageStarted: the error page's onPageFinished must not
+     *  mark the page ready (queued commands/imports would be
+     *  delivered into the error page and lost). */
+    private boolean mainFrameLoadFailed = false;
     private String pendingSpotifyUrl = null;
     private String pendingSpotifyTracksJson = null;
 
@@ -131,6 +136,7 @@ public class MainActivity extends Activity {
      *  false BOTH before the first ask and after a permanent denial, so
      *  this flag is what tells the two apart. */
     private boolean notificationPermissionAsked = false;
+    private boolean notificationOffToastShown = false;
 
     private void ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
@@ -143,6 +149,10 @@ public class MainActivity extends Activity {
         if (notificationPermissionAsked
                 && !shouldShowRequestPermissionRationale(
                         Manifest.permission.POST_NOTIFICATIONS)) {
+            // Audit: once per activity — this ran on every
+            // keepAliveStart, toasting over every downloaded song.
+            if (notificationOffToastShown) return;
+            notificationOffToastShown = true;
             Toast.makeText(this,
                     "Notifications are off — enable them in Settings > Apps > Flute > Notifications",
                     Toast.LENGTH_LONG).show();
@@ -176,7 +186,13 @@ public class MainActivity extends Activity {
     private static WeakReference<MainActivity> currentInstance = new WeakReference<>(null);
 
     static MainActivity getCurrent() {
-        return currentInstance.get();
+        MainActivity a = currentInstance.get();
+        // Audit (2026-12-16): a destroyed/finishing activity was
+        // still returned, so notification/heart commands were
+        // "delivered" into a dead WebView instead of taking the
+        // queue-and-relaunch path. Treat it as gone.
+        if (a == null || a.isDestroyed() || a.isFinishing()) return null;
+        return a;
     }
 
     /** v1.7.1: version-gated WebView cache bust (see clearCacheOnUpdate). */
@@ -287,6 +303,17 @@ public class MainActivity extends Activity {
      */
     private void loadSite() {
         siteLoadAttempts = 0;
+        // Audit: triedFallback was never reset — after choosing
+        // the bundled copy once, every later site load (Retry /
+        // reconnect) had its main-frame errors swallowed by the
+        // triedFallback guard and showed the raw Android error
+        // page with no offline screen. A site load is a site load.
+        triedFallback = false;
+        // A pending auto-retry from the previous load must not
+        // reload over this one (its attempt number can collide
+        // with the new load's first retry).
+        retryHandler.removeCallbacksAndMessages(null);
+        pageReady = false;
         hideOfflineView();
         try {
             if (webView != null) webView.loadUrl(SITE_URL);
@@ -325,9 +352,12 @@ public class MainActivity extends Activity {
             netCallback = new android.net.ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(android.net.Network network) {
-                    if (offlineShown) {
+                    if (offlineShown || triedFallback) {
                         runOnUiThread(() -> {
-                            if (offlineShown) loadSite();
+                            // Also leave the bundled copy behind
+                            // when connectivity returns — otherwise
+                            // the ancient app sticks until restart.
+                            if (offlineShown || triedFallback) loadSite();
                         });
                     }
                 }
@@ -516,7 +546,25 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url,
+                                      android.graphics.Bitmap favicon) {
+                mainFrameLoadFailed = false;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                // Audit: only the app root (or the bundled copy)
+                // counts as ready. A 404.html SPA-redirect page and
+                // the raw error page also fire onPageFinished under
+                // the site URL — marking ready there drained queued
+                // lockscreen commands / Spotify imports into a page
+                // with no handlers, losing them.
+                boolean appPage = url != null && (url.equals(SITE_URL)
+                        || url.startsWith(SITE_URL + "?")
+                        || url.startsWith(SITE_URL + "#")
+                        || url.startsWith(SITE_URL + "index.html")
+                        || url.equals(FALLBACK_URL));
+                if (!appPage || mainFrameLoadFailed) return;
                 // v1.7: a share / CSV intent that arrived while the app
                 // was cold is queued until the page — and its
                 // __fluteImport* handlers — actually exists.
@@ -550,7 +598,13 @@ public class MainActivity extends Activity {
                 // the native offline screen. The bundled copy is never
                 // loaded from here any more — only the user can choose
                 // it, from that screen (see useBundledCopy).
-                if (!request.isForMainFrame() || triedFallback || offlineShown) return;
+                if (!request.isForMainFrame() || triedFallback) return;
+                // Audit: offlineShown used to be in the guard above,
+                // so the FIRST error showed the offline screen and
+                // every auto-retry's error was swallowed — only one
+                // of the three retries ever ran.
+                mainFrameLoadFailed = true;
+                pageReady = false;
                 // v1.8.25: show the Flute offline screen IMMEDIATELY —
                 // the raw Android "Web page not available" error page
                 // must never be visible while retries run behind it.
@@ -639,6 +693,7 @@ public class MainActivity extends Activity {
                 // lose the session.
                 DiagnosticsLog.log("WEB", "WebView renderer gone (crashed="
                         + detail.didCrash() + ") — reloading site");
+                pageReady = false;
                 loadSite();
                 return true;
             }
@@ -648,7 +703,11 @@ public class MainActivity extends Activity {
             // Crash audit (2026-12-04): a stale/corrupt saved state must
             // fall back to a fresh load, never kill the launch.
             try {
-                webView.restoreState(savedInstanceState);
+                // restoreState returns null when there is no usable
+                // history — that left a permanently blank WebView.
+                if (webView.restoreState(savedInstanceState) == null) {
+                    loadSite();
+                }
             } catch (Exception ignored) {
                 loadSite();
             }
@@ -806,7 +865,9 @@ public class MainActivity extends Activity {
     void setNativeVolume(float volume) {
         try {
             if (mediaController != null) {
-                mediaController.setVolume(Math.max(0f, Math.min(1f, volume)));
+                float v = Float.isNaN(volume) ? 1f
+                        : Math.max(0f, Math.min(1f, volume));
+                mediaController.setVolume(v);
             }
         } catch (Exception ignored) {
         }
@@ -841,11 +902,21 @@ public class MainActivity extends Activity {
         try {
             // Engine switch: KeepAlive posts its own card, so the
             // native session hard-stops (web stop() stays soft).
+            // Audit: release the MediaController bind FIRST — a
+            // bound MediaSessionService does not destroy on
+            // stopSelf(), so the cleared native session/card could
+            // linger beside KeepAlive's (duplicate cards, headset
+            // buttons split between two sessions). The next
+            // playNative reconnects a fresh controller.
+            try { disconnectController(); } catch (Throwable ignored) {}
             try {
                 FlutePlaybackService.startHardStop(this);
             } catch (Exception ignored) {
             }
-            ensureNotificationPermission();
+            // No ensureNotificationPermission here: this runs on
+            // auto-advance with the phone locked, where a permission
+            // request/toast is wrong; onCreate already asked in the
+            // foreground.
             if (webView != null) webView.setKeepVisible(true);
             KeepAliveService.start(this, title, artist, artworkUrl, durationMs);
         } catch (Exception ignored) {
@@ -883,23 +954,55 @@ public class MainActivity extends Activity {
     // back into the web UI through the bridge's JS callbacks.
     // ------------------------------------------------------------------
 
+    /** Audit (2026-12-16): generation for controller binds. A bind
+     *  that completes after disconnect/destroy (or after a newer
+     *  bind replaced it) must release itself instead of attaching
+     *  a listener to a dead activity and leaking the connection —
+     *  the leaked unbind is the "Service not registered" crash. */
+    private int controllerGeneration = 0;
+
     private void connectController() {
-        if (controllerFuture != null) return;
+        // Audit: a completed-but-disconnected controller (service
+        // hard-stopped for an engine switch, then restarted) used
+        // to block reconnect forever (controllerFuture != null),
+        // so progress/TrackChanged/volume silently died for the
+        // rest of the activity's life. Release it and rebind. A
+        // bind still in flight is kept.
+        if (controllerFuture != null) {
+            boolean stale = mediaController != null
+                    && !mediaController.isConnected();
+            boolean failed = controllerFuture.isDone()
+                    && mediaController == null;
+            if (!stale && !failed) return;
+            disconnectController();
+        }
         // Crash fix (2026-12-04): building the controller binds the
         // MediaSessionService; if that fails the app must carry on
         // without native progress reporting, not die.
         try {
             SessionToken token = new SessionToken(this,
                     new ComponentName(this, FlutePlaybackService.class));
-            controllerFuture = new MediaController.Builder(this, token).buildAsync();
+            final ListenableFuture<MediaController> future =
+                    new MediaController.Builder(this, token).buildAsync();
+            controllerFuture = future;
+            final int gen = ++controllerGeneration;
             // Activity.getMainExecutor() needs API 28; minSdk is 24, so post
             // through the main-thread Handler instead.
-            controllerFuture.addListener(() -> {
+            future.addListener(() -> {
                 try {
-                    mediaController = controllerFuture.get();
+                    MediaController controller = future.get();
+                    if (gen != controllerGeneration || isDestroyed()) {
+                        // Superseded/destroyed while binding: release
+                        // the connection we just registered, attach
+                        // nothing.
+                        try { MediaController.releaseFuture(future); }
+                        catch (Throwable ignored) {}
+                        return;
+                    }
+                    mediaController = controller;
                     mediaController.addListener(controllerListener);
                 } catch (Throwable e) {
-                    mediaController = null;
+                    if (gen == controllerGeneration) mediaController = null;
                 }
             }, command -> progressHandler.post(command));
         } catch (Throwable ignored) {
@@ -926,13 +1029,14 @@ public class MainActivity extends Activity {
      *  Media3's internal unbind threw IllegalArgumentException
      *  "Service not registered" on teardown: 2026-12-13, 12-14,
      *  and again on 1.8.29 2026-12-15 18:45). Order: drop our
-     *  listener, release ONLY a connected controller (releasing one
-     *  whose connection never registered — or already unregistered
-     *  — is exactly what throws, and releaseFuture can throw it
-     *  asynchronously where try/catch cannot reach), null both
+     *  listener, release a controller that was actually obtained
+     *  (connected or not — see disconnectController), null both
      *  refs. Playback service is NOT stopped: background audio and
      *  its notification outlive the activity, as before. */
     private void disconnectController() {
+        // Invalidate any bind still in flight: its completion
+        // listener releases itself (see connectController).
+        controllerGeneration++;
         MediaController controller = mediaController;
         mediaController = null;
         ListenableFuture<MediaController> future = controllerFuture;
@@ -944,24 +1048,19 @@ public class MainActivity extends Activity {
             }
         }
         if (future != null && controller != null) {
-            boolean connected = false;
+            // Audit (2026-12-16): release whenever a controller was
+            // actually obtained, connected or not. The old
+            // isConnected() gate leaked the registered connection
+            // of a disconnected controller (service died / hard
+            // stop) — that registration is exactly what later
+            // throws "Service not registered" on unbind. A future
+            // whose controller was never obtained is handled by
+            // the generation check in its completion listener.
             try {
-                connected = controller.isConnected();
+                MediaController.releaseFuture(future);
             } catch (Throwable ignored) {
             }
-            if (connected) {
-                try {
-                    MediaController.releaseFuture(future);
-                } catch (Throwable ignored) {
-                }
-            }
-            // Not connected: the connection was never registered (or
-            // is already gone) — releasing would throw "Service not
-            // registered". Dropping the refs lets the service side
-            // clean up its end; nothing here can crash.
         }
-        // future != null but controller == null: bind never
-        // completed, nothing registered to release — refs dropped.
     }
 
     private final Player.Listener controllerListener = new Player.Listener() {
@@ -1067,7 +1166,7 @@ public class MainActivity extends Activity {
                     // whole process. This runs right when a native search
                     // result comes back ("just as the song is about to
                     // play"), so it must never throw.
-                    if (webView != null) {
+                    if (webView != null && !isDestroyed()) {
                         webView.evaluateJavascript(script, null);
                     }
                 } catch (Exception ignored) {
@@ -1123,7 +1222,8 @@ public class MainActivity extends Activity {
     private static String jsSingleQuoted(String s) {
         if (s == null) return "''";
         return "'" + s.replace("\\", "\\\\").replace("'", "\\'")
-                .replace("\n", " ").replace("\r", " ") + "'";
+                .replace("\n", " ").replace("\r", " ")
+                .replace("\u2028", " ").replace("\u2029", " ") + "'";
     }
 
     /** Handle the intent that launched (or re-launched) the app:
@@ -1172,6 +1272,7 @@ public class MainActivity extends Activity {
                     final org.json.JSONObject data =
                             SpotifyImport.parseCsv(csv, fileName);
                     runOnUiThread(() -> {
+                        if (isDestroyed() || isFinishing()) return;
                         if (data == null) {
                             Toast.makeText(MainActivity.this,
                                     "No songs found in that file",
@@ -1227,6 +1328,10 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+        // Audit: remove first — onStart runs on every unlock and
+        // onStop keeps the loop while native plays, so loops
+        // stacked up (N progress callbacks per second).
+        progressHandler.removeCallbacks(progressRunnable);
         progressHandler.post(progressRunnable);
         // v1.8.13 (BUG 1): a relaunch with SINGLE_TOP reuses the
         // existing activity, so onPageFinished does NOT fire again —
@@ -1283,6 +1388,31 @@ public class MainActivity extends Activity {
             progressHandler.removeCallbacks(progressRunnable);
         } catch (Throwable ignored) {
         }
+        try {
+            retryHandler.removeCallbacksAndMessages(null);
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (netCallback != null) {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(netCallback);
+                netCallback = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            // Resolve a dangling file-chooser callback or the
+            // page's input promise hangs forever.
+            if (pendingFileChooserCallback != null) {
+                pendingFileChooserCallback.onReceiveValue(null);
+                pendingFileChooserCallback = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (currentInstance.get() == this) {
+            currentInstance = new WeakReference<>(null);
+        }
         super.onDestroy();
     }
 
@@ -1303,6 +1433,10 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
+        if (offlineShown) {
+            finish();
+            return;
+        }
         // v1.9.46: Spotify-style back — the web decides (overlay
         // close / Home / previous screen) via __fluteBackButton;
         // false (or no web handler, e.g. offline screen) exits.

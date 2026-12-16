@@ -7,7 +7,7 @@ import java.util.Map;
  * v1.8.7: in-memory cache of resolved NewPipe stream URLs.
  *
  * Why: a NewPipe extraction is a ~1s network call with no
- * cancellation (NewPipeAudio uses a cached thread pool), and the
+ * cancellation (NewPipeAudio's pool has no cancellation), and the
  * web re-syncs the native [prev, current, next] window on EVERY
  * track change. The neighbour URLs were re-extracted from scratch
  * every time, so SET_NEXT landed 1-2s after the track started and
@@ -18,7 +18,8 @@ import java.util.Map;
  * recently-played track skips the extraction too.
  *
  * Safety: YouTube googlevideo URLs are signed and expire after
- * hours; a 15-minute TTL is safely inside that. The cache holds
+ * hours; an 8-minute TTL (3 for opus, see below) plus the URL's
+ * own expire= guard is safely inside that. The cache holds
  * URLs only — the User-Agent never varies here (NewPipe's Chrome
  * UA is the same string as FlutePlaybackService.DEFAULT_UA, and
  * playNativeTrack passes no explicit UA), so a cached URL is
@@ -30,8 +31,12 @@ import java.util.Map;
  */
 public class StreamUrlCache {
 
-    /** Stream URLs stay valid for hours; 15 minutes is safely inside. */
+    /** Stream URLs stay valid for hours; 8 minutes is safely inside. */
     public static final long TTL_MS = 8 * 60 * 1000;
+    /** 2026-12-16: cached OPUS URLs are the ones that keep 2004ing
+     *  on seek-back/neighbour play (fresh opus plays fine), so opus
+     *  entries age out much faster; m4a keeps the full TTL. */
+    public static final long OPUS_TTL_MS = 3 * 60 * 1000;
     private static final int MAX_ENTRIES = 50;
 
     public static class Entry {
@@ -39,6 +44,8 @@ public class StreamUrlCache {
         public final long bitrate;
         public final String mimeType;
         public final String formatName;
+        /** Format-health class (opus/m4a/"") — see NewPipeAudio. */
+        public final String formatClass;
         public final long fetchedAtMs;
 
         public Entry(String url, long bitrate, String mimeType, String formatName, long fetchedAtMs) {
@@ -46,16 +53,25 @@ public class StreamUrlCache {
             this.bitrate = bitrate;
             this.mimeType = mimeType;
             this.formatName = formatName;
+            String cls = NewPipeAudio.formatClassOf(0, mimeType, formatName);
+            this.formatClass = cls.isEmpty()
+                    ? NewPipeAudio.formatClassOfUrl(url) : cls;
             this.fetchedAtMs = fetchedAtMs;
         }
 
         public boolean isExpired(long nowMs) {
-            if (nowMs - fetchedAtMs > TTL_MS) return true;
+            long ttl = NewPipeAudio.FORMAT_OPUS.equals(formatClass)
+                    ? OPUS_TTL_MS : TTL_MS;
+            if (nowMs - fetchedAtMs > ttl) return true;
             // googlevideo URLs carry expire=<epoch-seconds>; never hand
             // out a URL inside its last 90s (2004 source error).
             try {
-                int i = url.indexOf("expire=");
+                // Match the expire= PARAMETER, not any substring
+                // that happens to contain it.
+                int i = url.indexOf("&expire=");
+                if (i < 0) i = url.indexOf("?expire=");
                 if (i >= 0) {
+                    i += 1;
                     int j = i + 7, k = j;
                     while (k < url.length() && Character.isDigit(url.charAt(k))) k++;
                     if (k > j) {
@@ -84,14 +100,59 @@ public class StreamUrlCache {
             CACHE.remove(videoId);
             return null;
         }
+        // Format health: never hand out a cached URL whose format
+        // recently 2004'd (for this video, or globally) — that is
+        // the seek-back-into-dead-opus loop. Caller extracts fresh
+        // and the health ranking picks the alternate format.
+        if (NewPipeAudio.isFormatDead(videoId, e.formatClass)) {
+            CACHE.remove(videoId);
+            DiagnosticsLog.log("ENGINE", "stream URL cache dropped dead "
+                    + e.formatClass + " entry for \"" + videoId + "\"");
+            return null;
+        }
         return e;
+    }
+
+    /** Entry without expiry/health filtering — the 2004 handler
+     *  reads the failed format off it before invalidating. */
+    public static synchronized Entry peek(String videoId) {
+        return videoId == null ? null : CACHE.get(videoId);
+    }
+
+    /** Drop EVERY cached URL of one format class. Called on a
+     *  real 2004: if one cached opus URL is dead, its cached
+     *  siblings (same age/shape, pre-resolved neighbours) are
+     *  suspect too — re-extracting them as m4a in the background
+     *  is cheaper than each 2004ing on tap. Returns the count. */
+    public static synchronized int invalidateFormat(String formatClass) {
+        if (formatClass == null || formatClass.isEmpty()) return 0;
+        int removed = 0;
+        java.util.Iterator<Map.Entry<String, Entry>> it =
+                CACHE.entrySet().iterator();
+        while (it.hasNext()) {
+            if (formatClass.equals(it.next().getValue().formatClass)) {
+                it.remove();
+                removed++;
+            }
+        }
+        return removed;
     }
 
     public static synchronized void put(String videoId, String url, long bitrate,
                                         String mimeType, String formatName) {
         if (videoId == null || url == null || url.isEmpty()) return;
-        CACHE.put(videoId, new Entry(url, bitrate, mimeType, formatName,
-                System.currentTimeMillis()));
+        Entry e = new Entry(url, bitrate, mimeType, formatName,
+                System.currentTimeMillis());
+        // Re-check (2026-12-16): an extraction that STARTED before a
+        // 2004 marked this format dead can land AFTER the purge and
+        // re-cache the dead shape. get() would filter it while the
+        // mark lives, but never store it at all.
+        if (NewPipeAudio.isFormatDead(videoId, e.formatClass)) {
+            DiagnosticsLog.log("ENGINE", "stream URL cache refused dead "
+                    + e.formatClass + " entry for \"" + videoId + "\"");
+            return;
+        }
+        CACHE.put(videoId, e);
     }
 
     public static synchronized void invalidate(String videoId) {

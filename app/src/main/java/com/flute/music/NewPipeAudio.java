@@ -101,16 +101,160 @@ public class NewPipeAudio {
         boolean started;
         boolean done;
         AudioResult result;
+        Runnable watchdog;
     }
+    /** Overall extraction deadline. The downloader timeouts are
+     *  per-request (6s connect / 8s read) and StreamInfo.getInfo
+     *  makes several requests, so a pathological extraction could
+     *  hang every waiter (advance spinner, neighbour refill, web
+     *  play) for minutes with no error and no fallback. The
+     *  watchdog finishes the holder with an error at 25s — the
+     *  zombie thread's late result is discarded by
+     *  finishExtraction's idempotence, and a still-queued task
+     *  that only starts after the watchdog skips its work. */
+    private static final long EXTRACTION_WATCHDOG_MS = 25000;
     private static final ConcurrentHashMap<String, InFlight> IN_FLIGHT =
             new ConcurrentHashMap<>();
-    /** videoIds whose last stream URL 403'd (2004): next extraction
-     *  prefers the alternate format (m4a) instead of re-picking the
-     *  same opus URL shape that just failed. Consumed on use. */
-    private static final java.util.Set<String> ALTERNATE_NEXT =
-            ConcurrentHashMap.newKeySet();
+    // ---- Format health (2026-12-16 load-path fix) ----
+    // Log pattern (20:28 Company, 20:31 Me and the Devil): CACHED
+    // opus stream URLs 2004 repeatedly, fresh m4a plays; fresh opus
+    // also plays (Past Lives, headphone Next) — opus is not dead,
+    // aged/pre-resolved opus URLs are. The old ALTERNATE_NEXT flag
+    // was consumed by ONE extraction, so seek-back to the same song
+    // re-picked the dead opus shape and 2004'd again with no retry
+    // left. Now health is remembered, not consumed:
+    //  - per video: a format that 2004'd stays avoided for 30 min
+    //    (seek-back/replay extracts the alternate every time);
+    //  - global: any 2004 makes new extractions avoid that format
+    //    for 10 min (vice versa for m4a), and the caller purges
+    //    every cached URL of that format (StreamUrlCache);
+    //  - background (neighbour/pre-resolve/download) extractions
+    //    prefer m4a by default: those URLs sit in the cache/window
+    //    and are played later — exactly the cache-hit-prone shape
+    //    that keeps 2004ing as opus. A fresh urgent tap still gets
+    //    opus first when nothing failed recently.
+    // If BOTH formats are dead for a video, ranking falls back to
+    // the default (fresh URL either way) — that is also the last
+    // native retry before the YT fallback.
+    public static final String FORMAT_OPUS = "opus";
+    public static final String FORMAT_M4A = "m4a";
+    private static final long VIDEO_FORMAT_DEAD_MS = 30 * 60 * 1000;
+    private static final long GLOBAL_FORMAT_DEAD_MS = 10 * 60 * 1000;
+    private static final ConcurrentHashMap<String, Long> VIDEO_OPUS_DEAD_UNTIL =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> VIDEO_M4A_DEAD_UNTIL =
+            new ConcurrentHashMap<>();
+    private static volatile long sGlobalOpusDeadUntilMs = 0;
+    private static volatile long sGlobalM4aDeadUntilMs = 0;
+    /** Last format class actually chosen per videoId, so a caller
+     *  that only knows "this stream failed" can mark the right
+     *  format dead. Session-only, capped by clear-on-overflow. */
+    private static final ConcurrentHashMap<String, String> LAST_CHOSEN_FORMAT =
+            new ConcurrentHashMap<>();
+
+    /** Coarse format class for health/ranking: opus (251/250/249,
+     *  webm/opus mime), m4a (140/139, mp4 mime), "" for anything
+     *  else (vorbis etc. — never preferred, never marked dead). */
+    public static String formatClassOf(int itag, String mime, String formatName) {
+        if (itag == 251 || itag == 250 || itag == 249) return FORMAT_OPUS;
+        if (itag == 140 || itag == 139) return FORMAT_M4A;
+        String m = mime == null ? "" : mime.toLowerCase(java.util.Locale.ROOT);
+        if (m.contains("opus") || m.contains("webm")) return FORMAT_OPUS;
+        if (m.contains("mp4") || m.contains("m4a")) return FORMAT_M4A;
+        String f = formatName == null ? "" : formatName.toLowerCase(java.util.Locale.ROOT);
+        if (f.contains("webm") || f.contains("opus")) return FORMAT_OPUS;
+        if (f.contains("m4a") || f.contains("mp4")) return FORMAT_M4A;
+        return "";
+    }
+
+    /** Format class of a googlevideo URL (itag= / mime= params).
+     *  "" when neither is recognisable (download-cache URLs keep
+     *  their original params, so this still works for them). */
+    public static String formatClassOfUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        int i = url.indexOf("itag=");
+        if (i >= 0) {
+            int j = i + 5, k = j;
+            while (k < url.length() && Character.isDigit(url.charAt(k))) k++;
+            if (k > j) {
+                try {
+                    String cls = formatClassOf(
+                            Integer.parseInt(url.substring(j, k)), "", "");
+                    if (!cls.isEmpty()) return cls;
+                } catch (Throwable ignored) {}
+            }
+        }
+        String u = url.toLowerCase(java.util.Locale.ROOT);
+        if (u.contains("opus") || u.contains("webm")) return FORMAT_OPUS;
+        if (u.contains("mp4") || u.contains("m4a")) return FORMAT_M4A;
+        return "";
+    }
+
+    private static boolean deadUntil(Long untilMs, long nowMs) {
+        return untilMs != null && nowMs < untilMs;
+    }
+
+    /** True when this format must not be handed out for this video
+     *  right now (per-video memory OR the global recent-failure
+     *  window). StreamUrlCache.get and the window checks use this
+     *  so a dead-format URL is never served from cache/window. */
+    public static boolean isFormatDead(String videoId, String formatClass) {
+        if (formatClass == null || formatClass.isEmpty()) return false;
+        long now = System.currentTimeMillis();
+        if (FORMAT_OPUS.equals(formatClass)) {
+            return now < sGlobalOpusDeadUntilMs
+                    || (videoId != null
+                        && deadUntil(VIDEO_OPUS_DEAD_UNTIL.get(videoId), now));
+        }
+        if (FORMAT_M4A.equals(formatClass)) {
+            return now < sGlobalM4aDeadUntilMs
+                    || (videoId != null
+                        && deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), now));
+        }
+        return false;
+    }
+
+    /**
+     * Remember a failed format. failedClass "" = infer from the
+     * last format chosen for this video (default opus, the old
+     * ranking's first pick). globalScope=true is the real-2004
+     * path (avoid the format everywhere for 10 min; caller purges
+     * cached URLs of it); false is the extraction-retry path
+     * (per-video flip only — an extraction failure is not proof
+     * the format is dead globally). Returns the class marked, ""
+     * when nothing was marked. NOT consumed on use any more.
+     */
+    public static String markStreamFailed(String videoId, String failedClass,
+                                          boolean globalScope) {
+        if (videoId == null || videoId.isEmpty()) return "";
+        String cls = failedClass == null ? "" : failedClass;
+        if (cls.isEmpty()) {
+            cls = LAST_CHOSEN_FORMAT.get(videoId);
+            if (cls == null) cls = FORMAT_OPUS;
+        }
+        if (!FORMAT_OPUS.equals(cls) && !FORMAT_M4A.equals(cls)) return "";
+        long now = System.currentTimeMillis();
+        if (VIDEO_OPUS_DEAD_UNTIL.size() > 256
+                || VIDEO_M4A_DEAD_UNTIL.size() > 256) {
+            // Session bookkeeping must not grow unboundedly.
+            VIDEO_OPUS_DEAD_UNTIL.entrySet().removeIf(e -> now >= e.getValue());
+            VIDEO_M4A_DEAD_UNTIL.entrySet().removeIf(e -> now >= e.getValue());
+        }
+        if (FORMAT_OPUS.equals(cls)) {
+            VIDEO_OPUS_DEAD_UNTIL.put(videoId, now + VIDEO_FORMAT_DEAD_MS);
+            if (globalScope) sGlobalOpusDeadUntilMs = now + GLOBAL_FORMAT_DEAD_MS;
+        } else {
+            VIDEO_M4A_DEAD_UNTIL.put(videoId, now + VIDEO_FORMAT_DEAD_MS);
+            if (globalScope) sGlobalM4aDeadUntilMs = now + GLOBAL_FORMAT_DEAD_MS;
+        }
+        DiagnosticsLog.log("ENGINE", "format health: " + cls + " dead for \""
+                + videoId + "\" 30m"
+                + (globalScope ? ", avoided globally 10m" : " (per-video only)"));
+        return cls;
+    }
+
     public static void markStreamFailed(String videoId) {
-        if (videoId != null && !videoId.isEmpty()) ALTERNATE_NEXT.add(videoId);
+        markStreamFailed(videoId, "", false);
     }
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -124,6 +268,10 @@ public class NewPipeAudio {
          *  the web so Diagnostics shows which track was picked. */
         public String audioTrackName = "";
         public String audioTrackType = "";
+        /** Format-health class of the chosen stream (opus/m4a/"")
+         *  and its itag — logged with the choice reason. */
+        public String formatClass = "";
+        public int itag = 0;
         public String error = "";
     }
 
@@ -181,6 +329,14 @@ public class NewPipeAudio {
         }
     }
 
+    /** 0 = preferred format class, 1 = other known class,
+     *  2 = unknown/other (vorbis...). */
+    private static int classTier(AudioStream s, String preferClass) {
+        String cls = formatClassOf(s.getItag(), mimeOf(s), "");
+        if (preferClass.equals(cls)) return 0;
+        return cls.isEmpty() ? 2 : 1;
+    }
+
     /**
      * Extract the best audio-only stream for a YouTube videoId.
      * "Best" = original audio track first (see audioTrackTier), then
@@ -194,14 +350,59 @@ public class NewPipeAudio {
 
     public static void extractAudio(final String videoId, final AudioCallback cb,
                                     boolean urgent) {
+        // Audit (2026-12-16): null/empty id NPE'd on the
+        // ConcurrentHashMap (bridge thread) and a null callback
+        // orphaned the extraction. Report failure instead.
+        if (cb == null) return;
+        if (videoId == null || videoId.isEmpty()) {
+            AudioResult failed = new AudioResult();
+            failed.error = "no video id";
+            mainHandler.post(() -> {
+                try { cb.onResult(failed); } catch (Throwable ignored) {}
+            });
+            return;
+        }
         final InFlight mine = new InFlight();
         mine.waiters.add(cb);
         Task task = new Task(urgent ? 0 : 1, () -> {
-            synchronized (mine) { mine.started = true; }
-            // Consumed by the WINNING extraction at run time (a
-            // joiner must not eat the flag, and a failure that
-            // lands while this sat queued still alternates).
-            final boolean alternate = ALTERNATE_NEXT.remove(videoId);
+            synchronized (mine) {
+                if (mine.done) return; // watchdog already answered
+                mine.started = true;
+            }
+            // Format preference decided at RUN time (not queue
+            // time): a 2004 that lands while this sat queued still
+            // flips the choice. Health is remembered, not consumed
+            // (see markStreamFailed) — every extraction for this
+            // video avoids the dead format until it expires.
+            final long nowMs = System.currentTimeMillis();
+            final boolean opusDeadVideo =
+                    deadUntil(VIDEO_OPUS_DEAD_UNTIL.get(videoId), nowMs);
+            final boolean m4aDeadVideo =
+                    deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), nowMs);
+            final boolean opusDeadGlobal = nowMs < sGlobalOpusDeadUntilMs;
+            final boolean m4aDeadGlobal = nowMs < sGlobalM4aDeadUntilMs;
+            final String preferClass;
+            final String preferReason;
+            if (opusDeadVideo && !m4aDeadVideo) {
+                preferClass = FORMAT_M4A; preferReason = "opus dead for this video";
+            } else if (m4aDeadVideo && !opusDeadVideo) {
+                preferClass = FORMAT_OPUS; preferReason = "m4a dead for this video";
+            } else if (opusDeadVideo && m4aDeadVideo) {
+                preferClass = ""; preferReason = "both formats dead for this video, default ranking";
+            } else if (opusDeadGlobal && !m4aDeadGlobal) {
+                preferClass = FORMAT_M4A; preferReason = "recent opus 2004 (global)";
+            } else if (m4aDeadGlobal && !opusDeadGlobal) {
+                preferClass = FORMAT_OPUS; preferReason = "recent m4a 2004 (global)";
+            } else if (!urgent) {
+                // Neighbour/pre-resolve/download: the URL will sit
+                // cached and be played later — the exact shape
+                // that 2004s as opus. m4a first; an urgent tap on
+                // the same song joins/hits this and still starts
+                // fast, just as m4a.
+                preferClass = FORMAT_M4A; preferReason = "background pre-resolve (cache-hit-prone)";
+            } else {
+                preferClass = ""; preferReason = "default (opus first)";
+            }
             AudioResult out = new AudioResult();
             try {
                 if (!initialized) init();
@@ -222,16 +423,18 @@ public class NewPipeAudio {
                                 int ta = audioTrackTier(a);
                                 int tb = audioTrackTier(b);
                                 if (ta != tb) return Integer.compare(ta, tb);
+                                if (!preferClass.isEmpty()) {
+                                    // Preferred format class first
+                                    // (all its itags), then the other
+                                    // known class, then the rest.
+                                    int ca = classTier(a, preferClass);
+                                    int cb = classTier(b, preferClass);
+                                    if (ca != cb) return Integer.compare(ca, cb);
+                                }
                                 int ra = InnerTubeClient.formatRank(
                                         a.getItag(), mimeOf(a));
                                 int rb = InnerTubeClient.formatRank(
                                         b.getItag(), mimeOf(b));
-                                if (alternate) {
-                                    // 140 (m4a) first, then 251, rest as-is:
-                                    // the opus URL shape just 403'd.
-                                    ra = ra == 1 ? 0 : ra == 0 ? 1 : ra;
-                                    rb = rb == 1 ? 0 : rb == 0 ? 1 : rb;
-                                }
                                 if (ra != rb) return Integer.compare(ra, rb);
                                 return Long.compare(b.getBitrate(), a.getBitrate());
                             }
@@ -258,6 +461,21 @@ public class NewPipeAudio {
                         } catch (Throwable ignored) {
                             out.audioTrackType = "";
                         }
+                        out.itag = best.getItag();
+                        out.formatClass = formatClassOf(
+                                out.itag, out.mimeType, out.formatName);
+                        if (!out.url.isEmpty() && !out.formatClass.isEmpty()) {
+                            if (LAST_CHOSEN_FORMAT.size() > 256) {
+                                LAST_CHOSEN_FORMAT.clear();
+                            }
+                            LAST_CHOSEN_FORMAT.put(videoId, out.formatClass);
+                        }
+                        DiagnosticsLog.log("ENGINE", "format choice \""
+                                + videoId + "\": "
+                                + (out.formatClass.isEmpty() ? "other" : out.formatClass)
+                                + " itag=" + out.itag
+                                + (urgent ? " urgent" : " background")
+                                + " (" + preferReason + ")");
                         if (out.url.isEmpty()) out.error = "empty stream url";
                     }
                 }
@@ -327,6 +545,18 @@ public class NewPipeAudio {
             // in the queue (remove + re-queue) — never in between.
             synchronized (mine) {
                 mine.queued = true;
+                // Arm the watchdog BEFORE executing, under the
+                // holder lock: a fast extraction finishing first
+                // would otherwise leave a stray watchdog posted
+                // against an already-answered holder.
+                mine.watchdog = () -> {
+                    AudioResult timedOut = new AudioResult();
+                    timedOut.error = "extraction timed out";
+                    DiagnosticsLog.log("ENGINE", "extraction watchdog fired for \""
+                            + videoId + "\" (" + EXTRACTION_WATCHDOG_MS + "ms)");
+                    finishExtraction(videoId, mine, timedOut);
+                };
+                mainHandler.postDelayed(mine.watchdog, EXTRACTION_WATCHDOG_MS);
                 executor.execute(task);
             }
         } catch (Throwable t) {
@@ -345,13 +575,17 @@ public class NewPipeAudio {
     private static void finishExtraction(String videoId, InFlight holder,
                                          AudioResult out) {
         List<AudioCallback> copy;
+        Runnable watchdog;
         synchronized (holder) {
             if (holder.done) return;
             holder.done = true;
             holder.result = out;
             copy = new ArrayList<>(holder.waiters);
             holder.waiters.clear();
+            watchdog = holder.watchdog;
+            holder.watchdog = null;
         }
+        if (watchdog != null) mainHandler.removeCallbacks(watchdog);
         IN_FLIGHT.remove(videoId, holder);
         mainHandler.post(() -> {
             for (AudioCallback c : copy) {
@@ -427,11 +661,12 @@ public class NewPipeAudio {
         }
 
         private static String readAll(InputStream in) throws IOException {
-            BufferedReader r = new BufferedReader(
-                    new InputStreamReader(in, StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            }
             return sb.toString();
         }
     }

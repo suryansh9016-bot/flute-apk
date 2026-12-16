@@ -132,6 +132,15 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             MediaNotification.ActionFactory actionFactory,
             MediaNotification.Provider.Callback onNotificationChangedCallback) {
         ensureNotificationChannel();
+        // Audit (2026-12-16): discard any pending artwork callback
+        // from the previous build up front. It was only discarded
+        // when the new build also had a bitmap future — a track
+        // with no artwork (or a stop) let the stale callback
+        // re-post the OLD track's notification over the new one.
+        if (pendingBitmapCallback != null) {
+            pendingBitmapCallback.discardIfPending();
+            pendingBitmapCallback = null;
+        }
 
         Player player = mediaSession.getPlayer();
         boolean isPlaying = player != null && player.isPlaying();
@@ -151,7 +160,14 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     actionFactory.createCustomActionFromCustomCommandButton(
                             mediaSession, button));
         }
-        mediaStyle.setShowActionsInCompactView(1, 2, 3);
+        // Compact = Prev/Toggle/Next. With the heart at index 0
+        // that is 1/2/3; derive from the real count so a layout
+        // change can never point past the action list.
+        if (buttons.size() >= 4) {
+            mediaStyle.setShowActionsInCompactView(1, 2, 3);
+        } else if (buttons.size() == 3) {
+            mediaStyle.setShowActionsInCompactView(0, 1, 2);
+        }
 
         // Metadata (title / artist / album art), same as the default
         // provider. Artwork loads async; the callback re-posts the
@@ -165,9 +181,6 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             ListenableFuture<Bitmap> bitmapFuture =
                     mediaSession.getBitmapLoader().loadBitmapFromMetadata(metadata);
             if (bitmapFuture != null) {
-                if (pendingBitmapCallback != null) {
-                    pendingBitmapCallback.discardIfPending();
-                }
                 if (bitmapFuture.isDone()) {
                     try {
                         builder.setLargeIcon(Futures.getDone(bitmapFuture));
@@ -178,7 +191,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     pendingBitmapCallback = new OnBitmapLoadedFutureCallback(
                             DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
                             builder,
-                            onNotificationChangedCallback);
+                            onNotificationChangedCallback,
+                            mediaSession);
                     Futures.addCallback(bitmapFuture, pendingBitmapCallback,
                             command -> mainHandler.post(command));
                 }
@@ -302,16 +316,19 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         private final int notificationId;
         private final NotificationCompat.Builder builder;
         private final MediaNotification.Provider.Callback onNotificationChangedCallback;
+        private final MediaSession mediaSession;
 
         private boolean discarded;
 
         OnBitmapLoadedFutureCallback(
                 int notificationId,
                 NotificationCompat.Builder builder,
-                MediaNotification.Provider.Callback onNotificationChangedCallback) {
+                MediaNotification.Provider.Callback onNotificationChangedCallback,
+                MediaSession mediaSession) {
             this.notificationId = notificationId;
             this.builder = builder;
             this.onNotificationChangedCallback = onNotificationChangedCallback;
+            this.mediaSession = mediaSession;
         }
 
         void discardIfPending() {
@@ -320,6 +337,19 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
 
         @Override
         public void onSuccess(Bitmap result) {
+            // Audit: artwork that lands after a hard stop (player
+            // IDLE / queue cleared) must not resurrect the card —
+            // no new createNotification runs on stop to discard
+            // this callback. Paused/ended cards still get their art.
+            try {
+                Player p = mediaSession != null ? mediaSession.getPlayer() : null;
+                if (p == null || p.getPlaybackState() == Player.STATE_IDLE
+                        || p.getCurrentMediaItem() == null) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+                return;
+            }
             if (!discarded) {
                 builder.setLargeIcon(result);
                 onNotificationChangedCallback.onNotificationChanged(

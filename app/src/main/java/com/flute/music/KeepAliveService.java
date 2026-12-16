@@ -128,6 +128,9 @@ public class KeepAliveService extends Service {
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus = false;
+    /** True from request until abandon, incl. a DELAYED grant —
+     *  abandon must run for those too or focus is held forever. */
+    private boolean audioFocusRequested = false;
 
     /** v1.4: the media session behind the system media card. */
     private MediaSessionCompat mediaSession;
@@ -268,7 +271,14 @@ public class KeepAliveService extends Service {
         // below. stopForeground() on a not-yet-foreground service does
         // NOT satisfy the contract — that was the old mistake.
         try {
-            startForegroundNow(buildMinimalNotification(currentTitle));
+            // Audit: with a card already up, posting the minimal
+            // placeholder first stripped buttons/art/title on every
+            // STATE/REFRESH/START command (visible flicker, dead
+            // lockscreen buttons for a beat). Already foreground:
+            // re-post the FULL current card to satisfy the contract.
+            startForegroundNow(hasActiveCard
+                    ? buildNotification()
+                    : buildMinimalNotification(currentTitle));
         } catch (Throwable ignored) {
             // startForeground itself failed (e.g. bad notification) —
             // nothing else can satisfy the contract; still run the
@@ -343,10 +353,18 @@ public class KeepAliveService extends Service {
                     long durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0);
                     currentTitle = title != null ? title : "Flute";
                     currentArtist = artist != null ? artist : "Playing";
-                    currentArtworkUrl = artwork == null ? "" : artwork;
+                    String newArtworkUrl = artwork == null ? "" : artwork;
+                    // Same cover as already loaded: keep the bitmap
+                    // instead of blanking the card and re-downloading
+                    // it on every start (pause/resume/reassert path).
+                    boolean sameArtwork = newArtworkUrl.equals(currentArtworkUrl)
+                            && currentArtwork != null;
+                    currentArtworkUrl = newArtworkUrl;
                     currentDurationMs = durationMs;
-                    currentArtwork = null;
-                    artGeneration++;
+                    if (!sameArtwork) {
+                        currentArtwork = null;
+                        artGeneration++;
+                    }
 
                     ensureSession();
                     hasActiveCard = true;
@@ -361,7 +379,9 @@ public class KeepAliveService extends Service {
                     Notification notification = buildNotification();
                     startForegroundNow(notification);
                     DiagnosticsLog.log("NOTIFY", "foreground media notification posted (silent channel) — \"" + currentTitle + "\"");
-                    fetchCoverAsync(currentArtworkUrl, artGeneration);
+                    if (currentArtwork == null) {
+                        fetchCoverAsync(currentArtworkUrl, artGeneration);
+                    }
                 } catch (Throwable e) {
                     // Catch Throwable, not just Exception: a missing-method
                     // error (NoSuchMethodError — an Error, not an Exception)
@@ -423,6 +443,7 @@ public class KeepAliveService extends Service {
     /** Release everything: session, focus, wake lock, foreground state. */
     private void stopEverything() {
         // Item 19: no zombie card / stale running flag after stop.
+        artGeneration++; // late cover download must not land post-stop
         hasActiveCard = false;
         sRunning = false;
         sPlaying = false;
@@ -458,7 +479,11 @@ public class KeepAliveService extends Service {
     private void acquireWakeLock() {
         try {
             if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire();
+                // Bounded: if the web dies while isPlaying stays
+                // true, an untimed lock drains the battery forever.
+                // 4h covers any real listening session; the next
+                // play/state command re-acquires.
+                wakeLock.acquire(4 * 60 * 60 * 1000L);
             }
         } catch (Throwable ignored) {
         }
@@ -533,6 +558,15 @@ public class KeepAliveService extends Service {
                 }
 
                 @Override
+                public void onStop() {
+                    // Bluetooth disconnect / system stop: pause the
+                    // web player instead of the default no-op, which
+                    // left audio playing with no session control.
+                    DiagnosticsLog.log("NOTIF", "keepalive session stop (system)");
+                    if (isPlaying) sendSessionCommand("toggle");
+                }
+
+                @Override
                 public void onSkipToPrevious() {
                     DiagnosticsLog.log("NOTIF", "keepalive session prev (headphone/system)");
                     sendSessionCommand("prev");
@@ -591,6 +625,12 @@ public class KeepAliveService extends Service {
             sPlaying = playing;
             setSessionPlaybackState();
             if (playing) {
+                // Session creation can fail at ACTION_START; retry
+                // here or the card stays session-less (no lockscreen
+                // transport / headphone target) for the whole run.
+                ensureSession();
+                setSessionMetadata();
+                setSessionPlaybackState();
                 if (mediaSession != null) mediaSession.setActive(true);
                 startReassert();
                 requestAudioFocus();
@@ -635,7 +675,8 @@ public class KeepAliveService extends Service {
                     | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS;
             mediaSession.setPlaybackState(new PlaybackStateCompat.Builder()
                     .setActions(actions)
-                    .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                    .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
+                            isPlaying ? 1.0f : 0.0f)
                     .build());
         } catch (Throwable ignored) {
         }
@@ -665,6 +706,8 @@ public class KeepAliveService extends Service {
      *  for an old track never overwrites the new track (generation). */
     private void fetchCoverAsync(final String artworkUrl, final int generation) {
         if (artworkUrl == null || artworkUrl.isEmpty()) return;
+        if (artExecutor.isShutdown()) return;
+        try {
         artExecutor.execute(() -> {
             Bitmap bitmap = null;
             HttpURLConnection conn = null;
@@ -674,9 +717,37 @@ public class KeepAliveService extends Service {
                 conn.setReadTimeout(8000);
                 conn.setRequestProperty("User-Agent", "Flute/1.4");
                 if (conn.getResponseCode() == 200) {
+                    // Bounded read + sampled decode: decodeStream on
+                    // an unbounded response could OOM the process on
+                    // a huge/malicious image before the 512px cap
+                    // below ever ran.
                     InputStream in = conn.getInputStream();
                     try {
-                        bitmap = BitmapFactory.decodeStream(in);
+                        java.io.ByteArrayOutputStream bos =
+                                new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[16 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            bos.write(buf, 0, n);
+                            if (bos.size() > 3 * 1024 * 1024) break;
+                        }
+                        if (bos.size() <= 3 * 1024 * 1024) {
+                            byte[] bytes = bos.toByteArray();
+                            BitmapFactory.Options bounds =
+                                    new BitmapFactory.Options();
+                            bounds.inJustDecodeBounds = true;
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                            BitmapFactory.Options opts =
+                                    new BitmapFactory.Options();
+                            int sample = 1;
+                            while (bounds.outWidth / (sample * 2) >= MAX_ART_PX
+                                    && bounds.outHeight / (sample * 2) >= MAX_ART_PX) {
+                                sample *= 2;
+                            }
+                            opts.inSampleSize = sample;
+                            bitmap = BitmapFactory.decodeByteArray(
+                                    bytes, 0, bytes.length, opts);
+                        }
                     } finally {
                         try { in.close(); } catch (Exception ignored) {}
                     }
@@ -710,6 +781,10 @@ public class KeepAliveService extends Service {
                 }
             });
         });
+        } catch (Throwable ignored) {
+            // Executor shut down between the check and execute
+            // (service destroying) — no cover, never a crash.
+        }
     }
 
     private void refreshNotification() {
@@ -776,7 +851,8 @@ public class KeepAliveService extends Service {
             DiagnosticsLog.log("FOCUS", "requestAudioFocus skipped — YT/WebView engine owns audio focus (v1.7.3)");
             return;
         }
-        if (audioManager == null || hasAudioFocus) return;
+        if (audioManager == null || hasAudioFocus || audioFocusRequested) return;
+        audioFocusRequested = true;
         try {
             int result;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -799,11 +875,12 @@ public class KeepAliveService extends Service {
             DiagnosticsLog.log("FOCUS", "requestAudioFocus → " + (hasAudioFocus ? "GRANTED" : "DENIED"));
         } catch (Throwable ignored) {
             hasAudioFocus = false;
+            audioFocusRequested = false;
         }
     }
 
     private void abandonAudioFocus() {
-        if (audioManager == null || !hasAudioFocus) return;
+        if (audioManager == null || (!hasAudioFocus && !audioFocusRequested)) return;
         DiagnosticsLog.log("FOCUS", "abandonAudioFocus");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
@@ -815,6 +892,7 @@ public class KeepAliveService extends Service {
         } catch (Throwable ignored) {
         } finally {
             hasAudioFocus = false;
+            audioFocusRequested = false;
             audioFocusRequest = null;
         }
     }
@@ -828,20 +906,42 @@ public class KeepAliveService extends Service {
     // ------------------------------------------------------------------
 
     /** Create the silent playback channel if it does not exist yet. */
+    private static boolean channelStateLogged;
+
     private static void ensureSilentChannel(NotificationManager nm) {
         if (nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         try {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_DEFAULT);
-            channel.setDescription("Shows while Flute is playing — silent, no sound or vibration");
-            channel.setSound(null, null);
-            channel.enableVibration(false);
-            channel.setShowBadge(false);
-            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-            nm.createNotificationChannel(channel);
-            try {
-                nm.deleteNotificationChannel(OLD_CHANNEL_ID);
-            } catch (Throwable ignored) {
+            // Audit: this runs on EVERY card build. Creating the
+            // channel + deleting the old one each time was two
+            // binder calls per update for nothing; only create when
+            // missing (also restores it if the user deleted it in
+            // Settings, which a cached "ensured" flag would miss).
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_DEFAULT);
+                channel.setDescription("Shows while Flute is playing — silent, no sound or vibration");
+                channel.setSound(null, null);
+                channel.enableVibration(false);
+                channel.setShowBadge(false);
+                channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                nm.createNotificationChannel(channel);
+                try {
+                    nm.deleteNotificationChannel(OLD_CHANNEL_ID);
+                } catch (Throwable ignored) {
+                }
+            }
+            // Audit: log the effective channel state once, like the
+            // native provider — a user/OEM-lowered importance is
+            // otherwise invisible in diagnostics (lockscreen card
+            // missing with no clue in the log).
+            if (!channelStateLogged) {
+                channelStateLogged = true;
+                NotificationChannel ch = nm.getNotificationChannel(CHANNEL_ID);
+                DiagnosticsLog.log("NOTIFY", "keepalive channel " + CHANNEL_ID
+                        + " importance=" + (ch != null ? ch.getImportance() : -1)
+                        + " lockscreenVisibility="
+                        + (ch != null ? ch.getLockscreenVisibility() : -999)
+                        + " notificationsEnabled=" + nm.areNotificationsEnabled());
             }
         } catch (Throwable ignored) {
         }
@@ -875,6 +975,8 @@ public class KeepAliveService extends Service {
         }
         return b.setSmallIcon(R.drawable.ic_note)
                 .setContentTitle(title)
+                // Audit: placeholder card tap did nothing.
+                .setContentIntent(contentPendingIntent())
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
@@ -955,8 +1057,16 @@ public class KeepAliveService extends Service {
     /** Swiping the card: soft stop — pause-and-keep, card re-posts. */
     private PendingIntent deletePendingIntent() {
         Intent stop = new Intent(this, KeepAliveService.class).setAction(ACTION_STOP);
-        return PendingIntent.getService(this, 0, stop,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                | PendingIntent.FLAG_IMMUTABLE;
+        // Audit: plain getService can hit background-start
+        // restrictions when the card is swiped with the app
+        // backgrounded; onStartCommand goes foreground first, so
+        // the foreground-service PendingIntent is the safe form.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(this, 0, stop, flags);
+        }
+        return PendingIntent.getService(this, 0, stop, flags);
     }
 
     private PendingIntent actionIntent(String action) {
