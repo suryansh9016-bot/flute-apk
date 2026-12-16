@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -26,19 +28,26 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * The "FluteNative" object the web app sees as window.FluteNative.
@@ -1307,9 +1316,10 @@ public class FluteBridge {
         }
     }
 
-    /** v1.8.9: repeat mode for native playback ('one' / 'off' / 'all'
-     *  — only 'one' changes the native player; 'all' is a web queue
-     *  rule, the service never sees it as a repeat mode). Mirrors
+    /** v1.8.9: repeat mode for native playback ('one' / 'two' /
+     *  'off' / 'all' — 'one'/'two' set REPEAT_MODE_ONE ('two' adds
+     *  the native double-tap Next/Prev rule, v1.8.33); 'all' is a
+     *  web queue rule, the service never sees it as a repeat mode). Mirrors
      *  setVolumeNative: the bridge runs off the main thread, the
      *  service applies it there. No-op when the activity is gone. */
     @JavascriptInterface
@@ -1343,6 +1353,7 @@ public class FluteBridge {
      *  download reaches a terminal state in handleDownloadComplete. */
     private static final String KEY_PENDING_DOWNLOAD_ID = "pending_download_id";
     private static final String KEY_PENDING_VERSION = "pending_version_code";
+    private static final String KEY_UPDATE_URL = "update_url";
     private static final String APK_FILE_NAME = "flute-latest.apk";
     private static final String FILE_PROVIDER_AUTHORITY = "com.flute.music.fileprovider";
 
@@ -1425,6 +1436,76 @@ public class FluteBridge {
         }
     }
 
+    /** Full pre-install validation. Archive-manifest parsing alone
+     *  is NOT enough: a truncated/corrupt download can still parse
+     *  its manifest (so the version guard passes) while the system
+     *  installer rejects the package with a bare "App not
+     *  installed." (2026-12-16, 1.8.32 banner). Verify: package +
+     *  newer version, signing cert matches the installed app, and
+     *  every zip entry actually reads (CRC) — a partial file fails
+     *  here, where we can delete + re-download, instead of in the
+     *  installer, where the user gets a dead end. */
+    @SuppressWarnings("deprecation")
+    private boolean isValidUpdateApk(Context ctx, File apk) {
+        try {
+            if (apk == null || !apk.exists() || apk.length() < 100_000) return false;
+            if (apkArchiveVersionCode(ctx, apk) <= BuildConfig.VERSION_CODE) return false;
+            PackageManager pm = ctx.getPackageManager();
+            int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? PackageManager.GET_SIGNING_CERTIFICATES
+                    : PackageManager.GET_SIGNATURES;
+            PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+            PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), flags);
+            if (archive == null) return false;
+            Set<String> archiveCerts = certDigests(archive);
+            Set<String> installedCerts = certDigests(installed);
+            if (archiveCerts.isEmpty() || installedCerts.isEmpty()) return false;
+            boolean certMatch = false;
+            for (String d : archiveCerts) if (installedCerts.contains(d)) certMatch = true;
+            if (!certMatch) return false;
+            try (ZipFile zip = new ZipFile(apk)) {
+                if (zip.getEntry("AndroidManifest.xml") == null
+                        || zip.getEntry("classes.dex") == null) return false;
+                byte[] buf = new byte[64 * 1024];
+                Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry e = entries.nextElement();
+                    if (e.isDirectory()) continue;
+                    try (InputStream in = zip.getInputStream(e)) {
+                        if (in == null) return false;
+                        while (in.read(buf) != -1) { /* CRC checked by ZipFile */ }
+                    }
+                }
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private Set<String> certDigests(PackageInfo info) {
+        Set<String> out = new HashSet<>();
+        try {
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    && info.signingInfo != null) {
+                sigs = info.signingInfo.getApkContentsSigners();
+            }
+            if (sigs == null) sigs = info.signatures;
+            if (sigs == null) return out;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Signature s : sigs) {
+                byte[] digest = md.digest(s.toByteArray());
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest) hex.append(String.format(Locale.US, "%02x", b));
+                out.add(hex.toString());
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
     /** Delete the downloaded update file (and any DownloadManager
      *  numbered variants like flute-latest-1.apk left by an enqueue
      *  onto an existing destination) + its saved version record. */
@@ -1470,6 +1551,8 @@ public class FluteBridge {
         pendingUpdateVersionCode = versionCode;
         updateDownloadUrl = url;
         updateRetryUsed = false;
+        a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_UPDATE_URL, url).apply();
         a.runOnUiThread(() -> startApkDownload(a, url));
     }
 
@@ -1575,10 +1658,13 @@ public class FluteBridge {
             DownloadManager.Query query = new DownloadManager.Query().setFilterById(id);
             Cursor cursor = dm.query(query);
             int status = DownloadManager.STATUS_FAILED;
+            long totalBytes = -1;
             if (cursor != null) {
                 try {
                     if (cursor.moveToFirst()) {
                         status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                        totalBytes = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
                     }
                 } finally {
                     cursor.close();
@@ -1600,7 +1686,10 @@ public class FluteBridge {
             // the server file may not have been swapped yet when
             // version.json went live (2026-12-14 stale install).
             int actual = apkArchiveVersionCode(ctx, downloadedApkFile(ctx));
-            if (actual <= BuildConfig.VERSION_CODE) {
+            File downloaded = downloadedApkFile(ctx);
+            boolean sizeOk = totalBytes <= 0
+                    || (downloaded != null && downloaded.length() == totalBytes);
+            if (!sizeOk || !isValidUpdateApk(ctx, downloaded)) {
                 deleteDownloadedApk(ctx);
                 ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                         .remove(KEY_PENDING_DOWNLOAD_ID)
@@ -1614,7 +1703,7 @@ public class FluteBridge {
                     return;
                 }
                 sendUpdateResult("failed",
-                        "The update is not ready on the server yet. Try again in a little while.");
+                        "The downloaded update was incomplete, so it was deleted. Tap Download & install to try again.");
                 return;
             }
             // Remember the file's REAL version, so a later boot can
@@ -1666,12 +1755,26 @@ public class FluteBridge {
             File apk = downloadedApkFile(a);
             if (apk == null || !apk.exists()) {
                 sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
-            } else if (apkArchiveVersionCode(a, apk) <= BuildConfig.VERSION_CODE) {
-                // v1.8.26: never open the installer for a file that
-                // is not newer than the running build.
+            } else if (!isValidUpdateApk(a, apk)) {
+                // Corrupt/truncated/wrong-signed file: never hand it
+                // to the installer ("App not installed." dead end).
+                // Delete and re-download fresh once from the stored
+                // URL; only if that is impossible, say so clearly.
+                int wanted = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                        .getInt(KEY_DOWNLOADED_VERSION, 0);
+                String url = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                        .getString(KEY_UPDATE_URL, null);
                 deleteDownloadedApk(a);
-                sendUpdateResult("failed",
-                        "That downloaded file was not a newer version, so it was deleted. Tap Download & install to get the update fresh.");
+                if (url != null && wanted > BuildConfig.VERSION_CODE) {
+                    pendingUpdateVersionCode = wanted;
+                    updateDownloadUrl = url;
+                    updateRetryUsed = true;
+                    sendUpdateResult("downloading", null);
+                    startApkDownload(a, url);
+                } else {
+                    sendUpdateResult("failed",
+                            "That downloaded file was incomplete, so it was deleted. Tap Download & install to get the update fresh.");
+                }
             } else if (!fireInstallIntent(a)) {
                 sendUpdateResult("failed", "The installer didn't open. Tap Install again.");
             } else {

@@ -258,6 +258,16 @@ public class FlutePlaybackService extends MediaSessionService {
      *  player must never see as a repeat mode (see setRepeatMode). */
     private static volatile String sRepeatModeName = "off";
     private static volatile boolean sRepeatAll = false;
+    /** v1.8.33 Repeat 2: like repeat-one (player holds
+     *  REPEAT_MODE_ONE, natural end loops, single Next/Prev
+     *  restarts) EXCEPT a DOUBLE Next/Prev within 800ms changes
+     *  song, and the new song then repeats. Web sends the
+     *  distinct name "two" (APK >= 1.8.33; older APKs got "one"
+     *  from the web, so notification double-taps restarted). */
+    private static volatile boolean sRepeatTwo = false;
+    private static volatile long sLastRepeat2NextAtMs = 0;
+    private static volatile long sLastRepeat2PrevAtMs = 0;
+    private static final long REPEAT2_DOUBLE_MS = 800;
     /** v1.9.46: notification heart colour — web syncs whether the
      *  current song is liked / in its source playlist; red heart
      *  when true, white otherwise. Read by buildCustomLayout and
@@ -506,8 +516,9 @@ public class FlutePlaybackService extends MediaSessionService {
         return n;
     }
 
-    /** v1.8.9: set the native repeat mode ('one' -> REPEAT_MODE_ONE,
-     *  anything else -> OFF). Safe before the player exists — the mode
+    /** v1.8.9: set the native repeat mode ('one'/'two' ->
+     *  REPEAT_MODE_ONE, anything else -> OFF; 'two' additionally
+     *  arms the double-tap Next/Prev rule). Safe before the player exists — the mode
      *  is stored and applied in buildPlayer. Must be called on the main
      *  thread (ExoPlayer verifies the application thread); the bridge
      *  posts here via runOnUiThread. */
@@ -516,7 +527,10 @@ public class FlutePlaybackService extends MediaSessionService {
             String m = mode == null ? "off" : mode;
             sRepeatModeName = m;
             sRepeatAll = "all".equals(m);
-            int nativeMode = "one".equals(m) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
+            sRepeatTwo = "two".equals(m);
+            if (!sRepeatTwo) { sLastRepeat2NextAtMs = 0; sLastRepeat2PrevAtMs = 0; }
+            int nativeMode = ("one".equals(m) || sRepeatTwo)
+                    ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
             sRepeatMode = nativeMode;
             FlutePlaybackService s = sInstance;
             if (s != null && s.player != null) {
@@ -802,7 +816,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 sNativeQueueSynced = !restored.isEmpty();
                 sRepeatModeName = repeat == null ? "off" : repeat;
                 sRepeatAll = "all".equals(sRepeatModeName);
-                sRepeatMode = "one".equals(sRepeatModeName)
+                sRepeatTwo = "two".equals(sRepeatModeName);
+                sRepeatMode = ("one".equals(sRepeatModeName) || sRepeatTwo)
                         ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
                 sQueueIsPlaylist = isPlaylist;
             }
@@ -1470,6 +1485,13 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             if (playerCommand == Player.COMMAND_SEEK_TO_NEXT
                     || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
+                // v1.8.33 Repeat 2: headset/system-card Next gets
+                // the same double-tap rule as the notification.
+                if (sRepeatTwo) {
+                    if (repeat2DoubleTap(true)) repeat2AdvanceNext("session next");
+                    else restartCurrentForRepeat("session next");
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
                 if (player != null
                         && player.getRepeatMode() == Player.REPEAT_MODE_ONE
                         && player.getCurrentMediaItem() != null) {
@@ -1516,6 +1538,13 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             if (playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS
                     || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
+                // v1.8.33 Repeat 2: single Prev restarts, double
+                // Prev goes back (overrides the 3s rule, web parity).
+                if (sRepeatTwo) {
+                    if (repeat2DoubleTap(false)) repeat2AdvancePrev("session prev");
+                    else restartCurrentForRepeat("session prev");
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
                 // v1.8.14: mirror of Next above — the 3s restart rule,
                 // then the native queue, denied so the window never
                 // moves as well. Unsynced: allow through (window).
@@ -1813,7 +1842,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (player != null && player.getCurrentMediaItem() != null) {
                     player.seekTo(0);
                     player.play();
-                    DiagnosticsLog.log("STATE", "native ENDED -> restart (repeat-one)");
+                    DiagnosticsLog.log("STATE", "native ENDED -> restart (repeat-" + sRepeatModeName + ")");
                     return;
                 }
                 int idx;
@@ -2033,6 +2062,84 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+
+    /** v1.8.33 Repeat 2 double-tap gate: true on the second tap
+     *  within 800ms (and resets, so a third tap is a fresh single
+     *  restart on the new song — web parity). */
+    private boolean repeat2DoubleTap(boolean next) {
+        long now = System.currentTimeMillis();
+        long last = next ? sLastRepeat2NextAtMs : sLastRepeat2PrevAtMs;
+        if (now - last > REPEAT2_DOUBLE_MS) {
+            if (next) sLastRepeat2NextAtMs = now; else sLastRepeat2PrevAtMs = now;
+            return false;
+        }
+        if (next) sLastRepeat2NextAtMs = 0; else sLastRepeat2PrevAtMs = 0;
+        return true;
+    }
+
+    /** Restart the current song (repeat-one / Repeat-2 single
+     *  tap). With no live item, replay the queue's current entry. */
+    private void restartCurrentForRepeat(String surface) {
+        try {
+            if (player != null && player.getCurrentMediaItem() != null) {
+                player.seekTo(0);
+                player.play();
+                DiagnosticsLog.log("NOTIF", surface + " -> restart (repeat-" + sRepeatModeName + ")");
+                return;
+            }
+            int idx;
+            synchronized (sNativeQueueLock) {
+                if (sNativeQueue.isEmpty()) {
+                    DiagnosticsLog.log("NOTIF", surface + " — repeat-" + sRepeatModeName
+                            + ", no queue entry to restart");
+                    return;
+                }
+                idx = sNativeQueueIndex;
+            }
+            playQueueEntryAt(idx, +1);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** v1.8.33 Repeat 2 double Next: advance to the next playable
+     *  entry (it then repeats — player stays REPEAT_MODE_ONE). At
+     *  the queue end the web's double Next runs the similar-songs
+     *  refill, so native does the same; if no refill can start,
+     *  restart current rather than stopping dead. The advance
+     *  fires TrackChanged, which syncs the web pointer — the web
+     *  double-tap handler is not involved, so no double-advance. */
+    private void repeat2AdvanceNext(String surface) {
+        int target;
+        synchronized (sNativeQueueLock) {
+            target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+        }
+        if (target >= 0) {
+            DiagnosticsLog.log("NOTIF", surface + " — repeat-2 double Next, advancing to index " + target);
+            playQueueEntryAt(target, +1);
+            return;
+        }
+        DiagnosticsLog.log("NOTIF", surface + " — repeat-2 double Next at queue end, radio refill");
+        if (tryNativeRadioRefill()) return;
+        restartCurrentForRepeat(surface);
+    }
+
+    /** v1.8.33 Repeat 2 double Prev: previous playable entry (it
+     *  then repeats). At the queue start the web restarts current
+     *  (goBack seekToStart) — same here, no wrap (wrap is
+     *  repeat-all only). */
+    private void repeat2AdvancePrev(String surface) {
+        int target;
+        synchronized (sNativeQueueLock) {
+            target = findPlayableIndexLocked(sNativeQueueIndex - 1, -1);
+        }
+        if (target >= 0) {
+            DiagnosticsLog.log("NOTIF", surface + " — repeat-2 double Prev, going back to index " + target);
+            playQueueEntryAt(target, -1);
+            return;
+        }
+        restartCurrentForRepeat(surface);
+    }
+
     private void onNotificationToggle() {
         try {
             if (player == null) return;
@@ -2066,6 +2173,11 @@ public class FlutePlaybackService extends MediaSessionService {
         // window is deliberately NOT consulted: decisions use the
         // authoritative queue, never the window.
         try {
+            if (sRepeatTwo) {
+                if (repeat2DoubleTap(true)) repeat2AdvanceNext("notification next");
+                else restartCurrentForRepeat("notification next");
+                return;
+            }
             if (sRepeatMode == Player.REPEAT_MODE_ONE) {
                 if (player != null && player.getCurrentMediaItem() != null) {
                     player.seekTo(0);
@@ -2120,6 +2232,13 @@ public class FlutePlaybackService extends MediaSessionService {
         // does nothing. The old forwardToWeb("prev-back") is gone by
         // design: on 1.8.13 EVERY previous-song tap went to the WebView
         // and died there when it was frozen.
+        // v1.8.33 Repeat 2 overrides the 3s rule (web parity):
+        // single Prev restarts, double Prev goes back.
+        if (sRepeatTwo) {
+            if (repeat2DoubleTap(false)) repeat2AdvancePrev("notification prev");
+            else restartCurrentForRepeat("notification prev");
+            return;
+        }
         try {
             if (player != null && player.getCurrentPosition() > 3000) {
                 player.seekTo(0); // restart, like the web's prev
