@@ -1539,7 +1539,16 @@ public class FlutePlaybackService extends MediaSessionService {
                             }
                         }
                         if (target < 0) {
-                            DiagnosticsLog.log("NOTIF", "session prev — start of native queue, doing nothing");
+                            // v1.8.31: Prev at queue start (repeat off)
+                            // was dead (log 2026-12-16, 3 taps, index 0).
+                            // Restart the current song instead — Prev
+                            // is never a dead button.
+                            DiagnosticsLog.log("NOTIF", "session prev — start of queue, restarting current (repeat "
+                                    + sRepeatModeName + ")");
+                            try {
+                                if (player != null) { player.seekTo(0); player.play(); }
+                            } catch (Throwable ignored) {
+                            }
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                         }
                     }
@@ -2135,8 +2144,17 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
             }
             if (target < 0) {
-                DiagnosticsLog.log("NOTIF", "notification prev — start of native queue, doing nothing (index "
-                        + sNativeQueueIndex + ")");
+                // v1.8.31: Prev at queue start (repeat off) was dead
+                // (log 2026-12-16 07:24, 3 taps at index 0 in a
+                // 4-song playlist; Next worked). Restart the current
+                // song — Prev is never a dead button. Repeat-all
+                // wrap above is unchanged.
+                DiagnosticsLog.log("NOTIF", "notification prev — start of queue, restarting current (index "
+                        + sNativeQueueIndex + ", repeat " + sRepeatModeName + ")");
+                try {
+                    if (player != null) { player.seekTo(0); player.play(); }
+                } catch (Throwable ignored) {
+                }
                 return;
             }
         }
