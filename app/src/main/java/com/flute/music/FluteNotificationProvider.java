@@ -93,6 +93,22 @@ import java.util.concurrent.ExecutionException;
  */
 public class FluteNotificationProvider implements MediaNotification.Provider {
 
+    /**
+     * Lock-screen fix (2026-12-16): the old channel was Media3's default
+     * id at IMPORTANCE_LOW with no lockscreen visibility and the
+     * notification carried no category. The shade card showed and its
+     * buttons worked, but OEM builds (ColorOS & friends) hide LOW
+     * "silent" media channels from the lock screen / media center, so
+     * lock-screen controls never appeared. A channel's importance and
+     * lockscreen visibility are frozen at creation (re-creating the
+     * same id changes only name/description), so the fix needs a NEW
+     * channel id: IMPORTANCE_DEFAULT with sound/vibration/badge off
+     * (still silent in practice) + lockscreen VISIBILITY_PUBLIC, and
+     * CATEGORY_TRANSPORT on the notification itself so the system
+     * treats it as media transport everywhere. Design/buttons unchanged.
+     */
+    private static final String CHANNEL_ID = "flute_media_playback_v2";
+
     private final FlutePlaybackService service;
     private final Context context;
     private final NotificationManager notificationManager;
@@ -127,8 +143,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         List<CommandButton> buttons = service.buildCustomLayout(isPlaying);
 
         NotificationCompat.Builder builder =
-                new NotificationCompat.Builder(context,
-                        DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID);
+                new NotificationCompat.Builder(context, CHANNEL_ID);
         MediaStyleNotificationHelper.MediaStyle mediaStyle =
                 new MediaStyleNotificationHelper.MediaStyle(mediaSession);
         for (CommandButton button : buttons) {
@@ -199,6 +214,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                                 androidx.media3.session.R.drawable
                                         .media3_notification_small_icon)
                         .setStyle(mediaStyle)
+                        .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+                        .setSilent(true)
                         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                         .setOngoing(false)
                         .setGroup(DefaultMediaNotificationProvider.GROUP_KEY)
@@ -219,23 +236,51 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         return service.handleNotificationAction(action);
     }
 
+    private boolean channelStateLogged;
+
     private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT < 26
-                || notificationManager.getNotificationChannel(
-                                DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID)
-                        != null) {
+        if (Build.VERSION.SDK_INT < 26) {
             return;
         }
-        NotificationChannel channel = new NotificationChannel(
-                DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID,
-                context.getString(
-                        DefaultMediaNotificationProvider
-                                .DEFAULT_CHANNEL_NAME_RESOURCE_ID),
-                NotificationManager.IMPORTANCE_LOW);
-        if (Build.VERSION.SDK_INT <= 27) {
+        if (notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(
+                            DefaultMediaNotificationProvider
+                                    .DEFAULT_CHANNEL_NAME_RESOURCE_ID),
+                    // DEFAULT (not LOW) so OEM lock screens/media
+                    // centers do not file it as a hidden silent
+                    // notification; sound/vibration/badge stay off and
+                    // the notification itself is setSilent, so nothing
+                    // audible or heads-up changes.
+                    NotificationManager.IMPORTANCE_DEFAULT);
+            channel.setSound(null, null);
+            channel.enableVibration(false);
             channel.setShowBadge(false);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            notificationManager.createNotificationChannel(channel);
+            // Retire the old LOW channel so Settings does not show a
+            // dead duplicate the user might toggle by mistake.
+            try {
+                notificationManager.deleteNotificationChannel(
+                        DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID);
+            } catch (Throwable ignored) {
+            }
         }
-        notificationManager.createNotificationChannel(channel);
+        if (!channelStateLogged) {
+            channelStateLogged = true;
+            try {
+                NotificationChannel ch =
+                        notificationManager.getNotificationChannel(CHANNEL_ID);
+                DiagnosticsLog.log("NOTIF", "media channel " + CHANNEL_ID
+                        + " importance=" + (ch != null ? ch.getImportance() : -1)
+                        + " lockscreenVisibility="
+                        + (ch != null ? ch.getLockscreenVisibility() : -999)
+                        + " notificationsEnabled="
+                        + notificationManager.areNotificationsEnabled());
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     // Same rule as DefaultMediaNotificationProvider.getPlaybackStartTimeEpochMs.

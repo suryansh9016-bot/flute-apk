@@ -103,7 +103,15 @@ public class KeepAliveService extends Service {
     // fresh id is mandatory. The old channel simply stops being used.
     // IMPORTANCE_LOW + setSound(null) + no vibration/badge = the media
     // card still shows, but nothing ever chimes.
-    private static final String CHANNEL_ID = "flute_media_silent_v2";
+    // Lock-screen fix (2026-12-16): LOW channels are hidden from the
+    // lock screen / media center on OEM builds (ColorOS & friends) —
+    // shade card fine, lock-screen controls absent. v3 is
+    // IMPORTANCE_DEFAULT with sound/vibration/badge off +
+    // lockscreen VISIBILITY_PUBLIC (still silent, see
+    // ensureSilentChannel); a fresh id is mandatory because channel
+    // importance/lockscreen visibility freeze at creation.
+    private static final String CHANNEL_ID = "flute_media_silent_v3";
+    private static final String OLD_CHANNEL_ID = "flute_media_silent_v2";
     private static final int NOTIFICATION_ID = 2;
 
     private static final int MAX_ART_PX = 512;
@@ -727,12 +735,17 @@ public class KeepAliveService extends Service {
         if (nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         try {
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_LOW);
+                    CHANNEL_ID, "Flute playback", NotificationManager.IMPORTANCE_DEFAULT);
             channel.setDescription("Shows while Flute is playing — silent, no sound or vibration");
             channel.setSound(null, null);
             channel.enableVibration(false);
             channel.setShowBadge(false);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             nm.createNotificationChannel(channel);
+            try {
+                nm.deleteNotificationChannel(OLD_CHANNEL_ID);
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -765,6 +778,8 @@ public class KeepAliveService extends Service {
         }
         return b.setSmallIcon(R.drawable.ic_note)
                 .setContentTitle(title)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
                 .build();
     }
@@ -791,6 +806,7 @@ public class KeepAliveService extends Service {
                 .setContentText(currentArtist)
                 .setContentIntent(contentPendingIntent())
                 .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setSilent(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(isPlaying)
                 .setOnlyAlertOnce(true)
