@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -125,6 +126,20 @@ public class KeepAliveService extends Service {
     private static final int MAX_ART_PX = 512;
 
     private PowerManager.WakeLock wakeLock;
+    /** When the current 4h wake-lock grant started (renewal clock). */
+    private long wakeLockAcquiredAtMs = 0;
+    /** Persisted card (disconnect audit 2026-12-16): if the process
+     *  is killed despite the foreground service (OEM battery
+     *  managers do this on long lock), START_STICKY restarts us with
+     *  a null intent and NO track/session — the old code cleaned up
+     *  and the card/controls were simply gone. The last card is now
+     *  persisted so the restart can restore it paused. Cleared on
+     *  every deliberate teardown (hard stop / task removal). */
+    private static final String CARD_PREFS = "flute_keepalive_card";
+    private static final String KEY_CARD_TITLE = "title";
+    private static final String KEY_CARD_ARTIST = "artist";
+    private static final String KEY_CARD_ARTWORK = "artwork";
+    private static final String KEY_CARD_DURATION = "durationMs";
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus = false;
@@ -285,12 +300,18 @@ public class KeepAliveService extends Service {
             // action below so the service at least stops itself.
         }
         if (intent == null) {
-            // Audit fix (item 19): a null intent is a system
-            // restart after a kill. This fresh instance has no
-            // track/session/card (hasActiveCard false) — the old
-            // START_STICKY left the placeholder notification up
-            // forever with nothing playing. Clean up and do not
-            // stick; a real play re-starts us via ACTION_START.
+            // Null intent = system restart after a kill. Restore
+            // the persisted card PAUSED (session + foreground +
+            // buttons) so lockscreen/headphone controls survive
+            // the kill; a Play tap then queues the web command and
+            // relaunches the activity (FluteActionReceiver /
+            // sendSessionCommand), which resumes the web player.
+            // Never auto-play here: the WebView that owns the audio
+            // died with the old process. No persisted card = the
+            // old item-19 zombie cleanup.
+            if (!hasActiveCard && restorePersistedCard()) {
+                return START_STICKY;
+            }
             if (!hasActiveCard) {
                 try { stopForeground(true); } catch (Throwable ignored) {}
                 cancelNotification();
@@ -371,6 +392,7 @@ public class KeepAliveService extends Service {
                     sRunning = true;
                     isPlaying = true;
                     sPlaying = true;
+                    persistCard();
                     startReassert();
                     setSessionMetadata();
                     setSessionPlaybackState();
@@ -443,6 +465,11 @@ public class KeepAliveService extends Service {
     /** Release everything: session, focus, wake lock, foreground state. */
     private void stopEverything() {
         // Item 19: no zombie card / stale running flag after stop.
+        // Deliberate teardown also clears the persisted card, so a
+        // sticky restart cannot resurrect controls after a
+        // swipe-away / engine switch. (A process kill never runs
+        // this, which is exactly the case restore exists for.)
+        clearPersistedCard();
         artGeneration++; // late cover download must not land post-stop
         hasActiveCard = false;
         sRunning = false;
@@ -481,15 +508,97 @@ public class KeepAliveService extends Service {
             if (wakeLock != null && !wakeLock.isHeld()) {
                 // Bounded: if the web dies while isPlaying stays
                 // true, an untimed lock drains the battery forever.
-                // 4h covers any real listening session; the next
-                // play/state command re-acquires.
+                // 4h per grant; the 15s reassert renews it while
+                // playing (see reassertRunnable), so a >4h listening
+                // session no longer loses the CPU at the 4h mark —
+                // the old code only re-acquired on a play/state
+                // command, and a song playing through the expiry
+                // could stall in Doze with the card still up.
                 wakeLock.acquire(4 * 60 * 60 * 1000L);
+                wakeLockAcquiredAtMs = System.currentTimeMillis();
             }
         } catch (Throwable ignored) {
         }
     }
 
+    /** Renew the bounded wake lock before it expires (playing only). */
+    private void renewWakeLockIfNeeded() {
+        try {
+            if (wakeLock == null) return;
+            if (!wakeLock.isHeld()) {
+                acquireWakeLock();
+            } else if (System.currentTimeMillis() - wakeLockAcquiredAtMs
+                    > 3 * 60 * 60 * 1000L) {
+                // Re-grant a fresh 4h window well before expiry.
+                // Release+acquire on the main thread; the gap is
+                // sub-millisecond and the foreground service holds
+                // the process regardless.
+                wakeLock.release();
+                wakeLock.acquire(4 * 60 * 60 * 1000L);
+                wakeLockAcquiredAtMs = System.currentTimeMillis();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistCard() {
+        try {
+            getSharedPreferences(CARD_PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_CARD_TITLE, currentTitle)
+                    .putString(KEY_CARD_ARTIST, currentArtist)
+                    .putString(KEY_CARD_ARTWORK, currentArtworkUrl)
+                    .putLong(KEY_CARD_DURATION, currentDurationMs)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void clearPersistedCard() {
+        try {
+            getSharedPreferences(CARD_PREFS, MODE_PRIVATE).edit().clear().apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Sticky-restart restore: rebuild session + paused card from
+     *  the persisted track. False when nothing was persisted. */
+    private boolean restorePersistedCard() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(CARD_PREFS, MODE_PRIVATE);
+            String title = prefs.getString(KEY_CARD_TITLE, null);
+            if (title == null || title.isEmpty()) return false;
+            currentTitle = title;
+            String artist = prefs.getString(KEY_CARD_ARTIST, null);
+            currentArtist = artist != null ? artist : "Playing";
+            String artwork = prefs.getString(KEY_CARD_ARTWORK, null);
+            currentArtworkUrl = artwork != null ? artwork : "";
+            currentDurationMs = prefs.getLong(KEY_CARD_DURATION, 0);
+            currentArtwork = null;
+            artGeneration++;
+            ensureSession();
+            hasActiveCard = true;
+            sRunning = true;
+            isPlaying = false;
+            sPlaying = false;
+            if (mediaSession != null) mediaSession.setActive(true);
+            setSessionMetadata();
+            setSessionPlaybackState();
+            startForegroundNow(buildNotification());
+            DiagnosticsLog.log("NOTIFY",
+                    "keepAlive restored paused card after restart — \"" + currentTitle + "\"");
+            if (!currentArtworkUrl.isEmpty()) {
+                fetchCoverAsync(currentArtworkUrl, artGeneration);
+            }
+            return true;
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIFY", "keepAlive card restore failed: " + t);
+            hasActiveCard = false;
+            return false;
+        }
+    }
+
     private void releaseWakeLock() {
+        wakeLockAcquiredAtMs = 0;
         if (wakeLock != null && wakeLock.isHeld()) {
             try {
                 wakeLock.release();
@@ -593,9 +702,16 @@ public class KeepAliveService extends Service {
         @Override
         public void run() {
             try {
-                if (mediaSession != null && hasActiveCard && isPlaying) {
-                    mediaSession.setActive(true);
-                    setSessionPlaybackState();
+                if (hasActiveCard && isPlaying) {
+                    // Wake-lock renewal must run even if session
+                    // creation failed — otherwise that degraded
+                    // path still loses the CPU at the 4h expiry.
+                    if (mediaSession != null) {
+                        mediaSession.setActive(true);
+                        setSessionPlaybackState();
+                    }
+                    // 4h wake-lock grant must not expire mid-song.
+                    renewWakeLockIfNeeded();
                     mainHandler.postDelayed(this, 15000);
                 }
             } catch (Throwable ignored) {
@@ -639,6 +755,20 @@ public class KeepAliveService extends Service {
                 stopReassert();
                 releaseWakeLock();
                 abandonAudioFocus();
+                // Long pause / sleep timer: the session must stay
+                // ACTIVE (paused state) or the system drops it as
+                // the headphone/Bluetooth target and the lockscreen
+                // card loses its transport. The foreground service
+                // + ongoing card stay up; no wake lock is held
+                // while paused, so the CPU can sleep — a button
+                // tap wakes the process through the PendingIntent /
+                // session callback. No periodic re-assert while
+                // paused: that would steal buttons back from
+                // another app the user switched to.
+                ensureSession();
+                if (mediaSession != null) mediaSession.setActive(true);
+                setSessionMetadata();
+                setSessionPlaybackState();
             }
             refreshNotification();
         } catch (Throwable ignored) {

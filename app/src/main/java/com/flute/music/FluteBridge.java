@@ -161,6 +161,149 @@ public class FluteBridge {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Permissions (Settings section + first-launch gentle prompt).
+    // Flute never asked for battery exemption before, so OEM battery
+    // savers could kill playback/notification controls on long locks
+    // with no in-app way to fix it. These only ASK / open the system
+    // screens — the user always decides there. Notification design
+    // and buttons are untouched.
+    // ------------------------------------------------------------------
+
+    /** JSON: {notifications, batteryUnrestricted, installApps, sdk}.
+     *  notifications = runtime permission (13+) AND notifications
+     *  actually enabled for the app. installApps = "install unknown
+     *  apps" for in-app updates. */
+    @JavascriptInterface
+    public String getPermissionStatus() {
+        try {
+            JSONObject out = new JSONObject();
+            boolean notif = true;
+            try {
+                android.app.NotificationManager nm = (android.app.NotificationManager)
+                        appContext.getSystemService(Context.NOTIFICATION_SERVICE);
+                notif = nm != null && nm.areNotificationsEnabled();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notif = notif && appContext.checkSelfPermission(
+                            android.Manifest.permission.POST_NOTIFICATIONS)
+                            == PackageManager.PERMISSION_GRANTED;
+                }
+            } catch (Exception ignored) {
+            }
+            boolean battery = true;
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager)
+                        appContext.getSystemService(Context.POWER_SERVICE);
+                battery = pm != null && pm.isIgnoringBatteryOptimizations(
+                        appContext.getPackageName());
+            } catch (Exception ignored) {
+            }
+            boolean install = true;
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    install = appContext.getPackageManager()
+                            .canRequestPackageInstalls();
+                }
+            } catch (Exception ignored) {
+            }
+            out.put("notifications", notif);
+            out.put("batteryUnrestricted", battery);
+            out.put("installApps", install);
+            out.put("sdk", Build.VERSION.SDK_INT);
+            return out.toString();
+        } catch (Exception ignored) {
+            return "{}";
+        }
+    }
+
+    private void startSettingsIntent(Intent intent) {
+        mainHandler.post(() -> {
+            try {
+                MainActivity a = activityRef.get();
+                if (a != null && !a.isDestroyed() && !a.isFinishing()) {
+                    a.startActivity(intent);
+                } else {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    appContext.startActivity(intent);
+                }
+            } catch (Exception e) {
+                try {
+                    Intent fallback = new Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + appContext.getPackageName()));
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    appContext.startActivity(fallback);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    /** Allow notifications: system prompt, or notification settings
+     *  when the prompt can no longer be shown. */
+    @JavascriptInterface
+    public void requestNotificationPermission() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a != null) {
+                a.requestNotificationPermissionFromUi();
+            } else {
+                Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                intent.putExtra(Settings.EXTRA_APP_PACKAGE, appContext.getPackageName());
+                startSettingsIntent(intent);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Battery: system "allow background / unrestricted" dialog for
+     *  Flute; falls back to the battery-optimisation list, then app
+     *  details (some OEMs block the direct dialog). */
+    @JavascriptInterface
+    public void openBatterySettings() {
+        try {
+            Intent intent = new Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + appContext.getPackageName()));
+            mainHandler.post(() -> {
+                try {
+                    MainActivity a = activityRef.get();
+                    if (a != null && !a.isDestroyed() && !a.isFinishing()) {
+                        a.startActivity(intent);
+                    } else {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        appContext.startActivity(intent);
+                    }
+                } catch (Exception e) {
+                    startSettingsIntent(new Intent(
+                            Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** "Install unknown apps" screen for in-app updates. */
+    @JavascriptInterface
+    public void openInstallAppsSettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startSettingsIntent(new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + appContext.getPackageName())));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Plain app-details settings (last-resort door). */
+    @JavascriptInterface
+    public void openAppSettings() {
+        startSettingsIntent(new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + appContext.getPackageName())));
+    }
+
     /** Search YouTube Music directly. Callback: __fluteInnerTubeSearchResult(id, json). */
     @JavascriptInterface
     public void innerTubeSearch(final String query, final String requestId) {
@@ -217,6 +360,7 @@ public class FluteBridge {
         // native advance.
         currentNativeRequestId = requestId;
         FlutePlaybackService.noteExplicitPlayRequest();
+        FlutePlaybackService.pauseForExplicitPlay(videoId);
         final long playStartedAtMs = System.currentTimeMillis();
         innerTube.getStream(videoId, result -> {
             if (requestId == null || !requestId.equals(currentNativeRequestId)) {
@@ -659,6 +803,9 @@ public class FluteBridge {
         // NOW, before extraction — not only when ACTION_PLAY
         // lands ~1s later and the advance may already have won.
         FlutePlaybackService.noteExplicitPlayRequest();
+        // Old song stops NOW, not when extraction lands (~2s of
+        // the previous song under the new title otherwise).
+        FlutePlaybackService.pauseForExplicitPlay(videoId);
         final long playStartedAtMs = System.currentTimeMillis();
         DiagnosticsLog.log("ENGINE", "native requested: \"" + title + "\" (" + videoId + ")");
         resolveAudio(videoId, result -> {
@@ -753,6 +900,12 @@ public class FluteBridge {
      *  Marked here (synchronously, on the JS thread); the download
      *  checks before recording. */
     private static final java.util.Set<String> sCacheCancelled = new HashSet<>();
+    /** Paused downloads (his 2026-12-16 ask: pause/resume in the
+     *  Downloads three-dots menu). Pause cancels the CacheWriter;
+     *  spans already on disk stay, resume = cacheTrack again and
+     *  CacheWriter only fetches the missing tail. */
+    private static final java.util.Set<String> sCachePaused = new HashSet<>();
+    private static final Map<String, CacheWriter> sCacheWriters = new HashMap<>();
     /** Cache list/remove/is-cached do disk + SimpleCache work;
      *  they ran on the JS bridge thread, stalling every other
      *  bridge call behind cache-lock contention with playback.
@@ -799,8 +952,14 @@ public class FluteBridge {
      *  streaming) but NOT recorded as a download. */
     @JavascriptInterface
     public void cacheTrack(final String videoId, final String title, final String artist,
-                           final String artworkUrl, final long durationMs,
+                           final String artworkUrl, final double durationMsRaw,
                            final String requestId) {
+        // double, not long: a fractional JS number (duration 271.234s
+        // * 1000) cannot convert to Java long across the WebView
+        // bridge and the call threw synchronously in JS — the
+        // "Couldn't save — bridge call failed" rows. Round here;
+        // web also rounds now, belt and braces.
+        final long durationMs = Math.round(durationMsRaw);
         final Context appCtx = appContext;
         if (videoId == null || videoId.isEmpty()) {
             sendCacheResult(requestId, videoId, "cache", false, 0, "No video id.");
@@ -815,6 +974,7 @@ public class FluteBridge {
         }
         synchronized (sCacheLock) {
             sCacheCancelled.remove(videoId);
+            sCachePaused.remove(videoId); // cacheTrack = start/resume
             List<String> waiters = sCacheWaiters.get(videoId);
             if (waiters != null) {
                 waiters.add(requestId);
@@ -839,6 +999,10 @@ public class FluteBridge {
                     finishCacheDownload(videoId, false, 0, "removed");
                     return;
                 }
+                if (sCachePaused.contains(videoId)) {
+                    finishCachePaused(videoId);
+                    return;
+                }
             }
             final String url = result.url;
             sCacheExecutor.execute(() -> downloadToCache(
@@ -860,6 +1024,10 @@ public class FluteBridge {
     private void downloadToCache(Context appCtx, String videoId, String url,
                                  String title, String artist, String artworkUrl,
                                  long durationMs) {
+        synchronized (sCacheLock) {
+            if (sCachePaused.contains(videoId)) { finishCachePaused(videoId); return; }
+            if (sCacheCancelled.contains(videoId)) { finishCacheDownload(videoId, false, 0, "removed"); return; }
+        }
         CacheDataSource cds = null;
         try {
             cds = FluteAudioCache.buildCacheDataSourceForDownload(
@@ -874,7 +1042,19 @@ public class FluteBridge {
                             sendCacheProgress(videoId, bytesCached, requestLength);
                         }
                     });
-            writer.cache();
+            synchronized (sCacheLock) { sCacheWriters.put(videoId, writer); }
+            try {
+                writer.cache();
+            } finally {
+                synchronized (sCacheLock) { sCacheWriters.remove(videoId); }
+            }
+            synchronized (sCacheLock) {
+                if (sCachePaused.contains(videoId)) {
+                    DiagnosticsLog.log("CACHE", "download paused " + videoId + " (spans kept)");
+                    finishCachePaused(videoId);
+                    return;
+                }
+            }
             long bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
             sendCacheProgress(videoId, bytes, bytes);
             if (!FluteAudioCache.isFullyCached(appCtx, videoId, bytes)) {
@@ -897,6 +1077,13 @@ public class FluteBridge {
                     + ") " + bytes + " bytes");
             finishCacheDownload(videoId, true, bytes, null);
         } catch (Exception e) {
+            synchronized (sCacheLock) {
+                if (sCachePaused.contains(videoId)) {
+                    DiagnosticsLog.log("CACHE", "download paused " + videoId + " (spans kept)");
+                    finishCachePaused(videoId);
+                    return;
+                }
+            }
             String err = e.getMessage() == null ? "download failed" : e.getMessage();
             DiagnosticsLog.log("CACHE", "download FAILED for " + videoId + " (" + err + ")");
             finishCacheDownload(videoId, false, 0, err);
@@ -921,6 +1108,34 @@ public class FluteBridge {
         for (String reqId : waiters) {
             sendCacheResult(reqId, videoId, "cache", ok, bytes, error);
         }
+    }
+
+    /** Answer waiters with action "paused" (row stays, not failed). */
+    private void finishCachePaused(String videoId) {
+        List<String> waiters;
+        synchronized (sCacheLock) { waiters = sCacheWaiters.remove(videoId); }
+        if (waiters == null) return;
+        for (String reqId : waiters) sendCacheResult(reqId, videoId, "paused", true, 0, null);
+    }
+
+    /** Pause an in-flight (or queued/extracting) download. Spans stay
+     *  on disk; resume is a fresh cacheTrack call. */
+    @JavascriptInterface
+    public void pauseCacheTrack(final String videoId, final String requestId) {
+        if (videoId == null || videoId.isEmpty()) return;
+        CacheWriter writer;
+        boolean inFlight;
+        synchronized (sCacheLock) {
+            sCachePaused.add(videoId);
+            writer = sCacheWriters.get(videoId);
+            inFlight = sCacheWaiters.containsKey(videoId);
+        }
+        if (writer != null) {
+            try { writer.cancel(); } catch (Exception ignored) {}
+        }
+        DiagnosticsLog.log("CACHE", "pause requested " + videoId + (inFlight ? "" : " (not in flight)"));
+        if (!inFlight) sendCacheResult(requestId, videoId, "paused", true, 0, null);
+        // In flight: the download path answers waiters "paused".
     }
 
     /** The Downloads list: registry entries verified against the real
@@ -961,10 +1176,16 @@ public class FluteBridge {
         // Mark cancellation synchronously so an in-flight download
         // cannot re-record the song after this returns.
         if (videoId != null && !videoId.isEmpty()) {
+            CacheWriter writer;
             synchronized (sCacheLock) {
+                sCachePaused.remove(videoId);
                 if (sCacheWaiters.containsKey(videoId)) {
                     sCacheCancelled.add(videoId);
                 }
+                writer = sCacheWriters.get(videoId);
+            }
+            if (writer != null) {
+                try { writer.cancel(); } catch (Exception ignored) {}
             }
         }
         sCacheQueryExecutor.execute(() -> {
@@ -1047,6 +1268,7 @@ public class FluteBridge {
         }
         currentNativeRequestId = requestId;
         FlutePlaybackService.noteExplicitPlayRequest(); // item 2, as playNativeTrack
+        FlutePlaybackService.pauseForExplicitPlay(videoId);
         DiagnosticsLog.log("CACHE", "playing from cache \"" + title + "\" (" + videoId
                 + ") — no extraction, stored URL may be expired, CacheDataSource serves disk");
         sendCachedPlayResult(requestId, true, null);

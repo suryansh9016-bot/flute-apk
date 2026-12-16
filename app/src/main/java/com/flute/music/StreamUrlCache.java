@@ -148,6 +148,14 @@ public class StreamUrlCache {
         // re-cache the dead shape. get() would filter it while the
         // mark lives, but never store it at all.
         if (NewPipeAudio.isFormatDead(videoId, e.formatClass)) {
+            // Purge any older entry for this video too if it is
+            // dead-format: leaving it meant get() dropped it on
+            // every read while refill kept re-resolving the same
+            // dead shape. A live-format older entry stays.
+            Entry old = CACHE.get(videoId);
+            if (old != null && NewPipeAudio.isFormatDead(videoId, old.formatClass)) {
+                CACHE.remove(videoId);
+            }
             DiagnosticsLog.log("ENGINE", "stream URL cache refused dead "
                     + e.formatClass + " entry for \"" + videoId + "\"");
             return;

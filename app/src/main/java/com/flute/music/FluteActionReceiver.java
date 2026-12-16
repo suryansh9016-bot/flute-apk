@@ -27,6 +27,9 @@ public class FluteActionReceiver extends BroadcastReceiver {
         if (Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
             KeyEvent key = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
             if (key == null || key.getAction() != KeyEvent.ACTION_DOWN) return;
+            // Long-press auto-repeat: one physical press must be
+            // one command, not a burst of Next/Prev skips.
+            if (key.getRepeatCount() > 0) return;
             String cmd;
             switch (key.getKeyCode()) {
                 case KeyEvent.KEYCODE_MEDIA_NEXT: cmd = "next"; break;

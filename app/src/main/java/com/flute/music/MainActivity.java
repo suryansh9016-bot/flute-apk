@@ -170,6 +170,45 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Settings / first-launch prompt entry (web bridge): the user
+     *  tapped "Allow" explicitly, so if the system prompt can no
+     *  longer be shown (permanent denial / pre-13 notifications
+     *  off) open the app notification settings instead of a toast
+     *  that goes nowhere. */
+    void requestNotificationPermissionFromUi() {
+        runOnUiThread(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                                != PackageManager.PERMISSION_GRANTED
+                        && !(notificationPermissionAsked
+                                && !shouldShowRequestPermissionRationale(
+                                        Manifest.permission.POST_NOTIFICATIONS))) {
+                    notificationPermissionAsked = true;
+                    requestPermissions(
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            REQUEST_NOTIFICATIONS);
+                    return;
+                }
+                // Granted already, permanently denied, or pre-13:
+                // the settings screen is the only place left to change it.
+                Intent intent = new Intent(
+                        android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,
+                        getPackageName());
+                try {
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Intent fallback = new Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(fallback);
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     private ListenableFuture<MediaController> controllerFuture;
     private MediaController mediaController;
 

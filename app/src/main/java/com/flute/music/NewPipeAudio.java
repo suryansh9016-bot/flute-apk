@@ -381,18 +381,26 @@ public class NewPipeAudio {
                     deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), nowMs);
             final boolean opusDeadGlobal = nowMs < sGlobalOpusDeadUntilMs;
             final boolean m4aDeadGlobal = nowMs < sGlobalM4aDeadUntilMs;
+            // Fix 3+4 (2026-12-16 log loop): effective dead =
+            // per-video OR global, the same test isFormatDead /
+            // StreamUrlCache.put apply. The old branch chain tested
+            // them separately, so both-global-dead (opus 2004 then
+            // m4a 2004) fell through to background-prefer-m4a and
+            // picked a format the cache then refused as dead —
+            // every neighbour refill re-extracted it forever.
+            final boolean opusDead = opusDeadVideo || opusDeadGlobal;
+            final boolean m4aDead = m4aDeadVideo || m4aDeadGlobal;
             final String preferClass;
             final String preferReason;
-            if (opusDeadVideo && !m4aDeadVideo) {
-                preferClass = FORMAT_M4A; preferReason = "opus dead for this video";
-            } else if (m4aDeadVideo && !opusDeadVideo) {
-                preferClass = FORMAT_OPUS; preferReason = "m4a dead for this video";
-            } else if (opusDeadVideo && m4aDeadVideo) {
-                preferClass = ""; preferReason = "both formats dead for this video, default ranking";
-            } else if (opusDeadGlobal && !m4aDeadGlobal) {
-                preferClass = FORMAT_M4A; preferReason = "recent opus 2004 (global)";
-            } else if (m4aDeadGlobal && !opusDeadGlobal) {
-                preferClass = FORMAT_OPUS; preferReason = "recent m4a 2004 (global)";
+            if (opusDead && !m4aDead) {
+                preferClass = FORMAT_M4A; preferReason = "opus dead (video/global)";
+            } else if (m4aDead && !opusDead) {
+                preferClass = FORMAT_OPUS; preferReason = "m4a dead (video/global)";
+            } else if (opusDead && m4aDead) {
+                // Urgent play still gets a fresh URL (last retry);
+                // background neighbour callers back off on the
+                // dead-format result instead of looping (service).
+                preferClass = ""; preferReason = "both formats dead, default ranking";
             } else if (!urgent) {
                 // Neighbour/pre-resolve/download: the URL will sit
                 // cached and be played later — the exact shape
@@ -412,6 +420,28 @@ public class NewPipeAudio {
                     StreamInfo info = StreamInfo.getInfo(
                             ServiceList.YouTube,
                             "https://www.youtube.com/watch?v=" + videoId);
+                    // Ad/identity proof: extraction is keyed by the
+                    // exact videoId and reads only that video's
+                    // audio streams — an ad stream cannot be picked
+                    // here. Log what the extractor says this video
+                    // IS (title/duration/uploader) so diagnostics
+                    // can prove stream == requested song, and flag
+                    // ad-length videos resolved upstream. Reflection
+                    // keeps this compile-safe across extractor
+                    // versions; failure just skips the log.
+                    try {
+                        Object name = info.getClass().getMethod("getName").invoke(info);
+                        Object dur = info.getClass().getMethod("getDuration").invoke(info);
+                        Object up = info.getClass().getMethod("getUploaderName").invoke(info);
+                        long durSec = dur instanceof Number ? ((Number) dur).longValue() : 0;
+                        DiagnosticsLog.log("ADGUARD", "extraction identity \"" + videoId
+                                + "\": \"" + name + "\" by " + up + " (" + durSec + "s)");
+                        if (durSec > 0 && durSec < 50) {
+                            DiagnosticsLog.log("ADGUARD", "extraction WARNING: \"" + videoId
+                                    + "\" is only " + durSec
+                                    + "s — ad/promo-length video resolved upstream");
+                        }
+                    } catch (Throwable ignored) {}
                     List<AudioStream> streams = info.getAudioStreams();
                     if (streams == null || streams.isEmpty()) {
                         out.error = "no audio streams";

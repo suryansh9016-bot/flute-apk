@@ -192,7 +192,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                             DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
                             builder,
                             onNotificationChangedCallback,
-                            mediaSession);
+                            mediaSession,
+                            service);
                     Futures.addCallback(bitmapFuture, pendingBitmapCallback,
                             command -> mainHandler.post(command));
                 }
@@ -234,6 +235,12 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                         .setOngoing(true) // never-off: card is not swipe-dismissible while app runs
                         .setGroup(DefaultMediaNotificationProvider.GROUP_KEY)
                         .build();
+        // Disconnect audit: hand the service the exact notification
+        // Media3 is about to post, so it can re-promote itself to
+        // foreground with THIS card (same design/buttons) after
+        // Media3 demotes it on pause — see
+        // FlutePlaybackService.schedulePausedForegroundHold.
+        service.noteMediaNotification(notification);
         return new MediaNotification(
                 DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
                 notification);
@@ -317,6 +324,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         private final NotificationCompat.Builder builder;
         private final MediaNotification.Provider.Callback onNotificationChangedCallback;
         private final MediaSession mediaSession;
+        private final FlutePlaybackService service;
 
         private boolean discarded;
 
@@ -324,11 +332,13 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 int notificationId,
                 NotificationCompat.Builder builder,
                 MediaNotification.Provider.Callback onNotificationChangedCallback,
-                MediaSession mediaSession) {
+                MediaSession mediaSession,
+                FlutePlaybackService service) {
             this.notificationId = notificationId;
             this.builder = builder;
             this.onNotificationChangedCallback = onNotificationChangedCallback;
             this.mediaSession = mediaSession;
+            this.service = service;
         }
 
         void discardIfPending() {
@@ -352,8 +362,12 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             }
             if (!discarded) {
                 builder.setLargeIcon(result);
+                Notification withArt = builder.build();
+                // Keep the service's foreground-hold copy current
+                // (artwork included), same as createNotification.
+                if (service != null) service.noteMediaNotification(withArt);
                 onNotificationChangedCallback.onNotificationChanged(
-                        new MediaNotification(notificationId, builder.build()));
+                        new MediaNotification(notificationId, withArt));
             }
         }
 

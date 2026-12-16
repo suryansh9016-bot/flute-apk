@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- NETWORK diagnostics: default-network callback in the playback
+         service (wifi/cellular/lost lines in Playback Diagnostics).
+         Normal permission, no runtime prompt. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Foreground service that keeps music playing with the screen off.
          mediaPlayback is the only type a music app needs. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -12,6 +16,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Lets Flute ASK (never force) for battery-optimisation exemption
+         from Settings / first-launch prompt, so OEM battery savers do
+         not kill the playback service + lockscreen controls after a
+         long lock. User decides in the system dialog. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- v1.9.17: in-app updates — the app downloads its own new APK
          and fires the system installer. Android 8+ additionally needs
          the per-source "Install unknown apps" toggle, checked at
@@ -107,11 +116,10 @@
              forwards that intent to the base MediaSessionService, which
              routes it to the session. Without this receiver the system
              discards the button press when the session is not active.
-             Note: the Android docs ask apps adding this receiver to
-             also implement onPlaybackResumption — Flute does not yet;
-             a press while the service is dead starts the service but
-             may not resume playback on its own (follow-up, not this
-             build). -->
+             onPlaybackResumption is implemented in
+             FlutePlaybackService.sessionCallback (disconnect audit
+             2026-12-16): a press while the service/process is dead
+             resolves the persisted queue entry and resumes it. -->
         <receiver
             android:name="androidx.media3.session.MediaButtonReceiver"
             android:exported="true">

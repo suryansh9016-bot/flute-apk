@@ -1,16 +1,25 @@
 package com.flute.music;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 
 import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.ForwardingPlayer;
@@ -33,6 +42,7 @@ import androidx.media3.session.SessionResult;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -226,6 +236,441 @@ public class FlutePlaybackService extends MediaSessionService {
     /** True once a PLAY has started native playback (until STOP/destroy). */
     public static boolean isNativePlaying() {
         return sNativePlaying;
+    }
+
+    // ---- Disconnect audit (2026-12-16): paused foreground hold +
+    // restart restore. Media3 1.4.1's MediaNotificationManager only
+    // runs the service in the foreground while playWhenReady &&
+    // (READY || BUFFERING) (shouldRunInForeground); the moment the
+    // user pauses — or the sleep timer pauses — it demotes the
+    // service (stopForeground DETACH, card stays posted). The
+    // process is then an ordinary background process: on a long
+    // lock / Doze / OEM battery management it gets killed, and the
+    // detached card's buttons, the session and the headphone target
+    // all die with it ("controls disconnected after 1 hour").
+    // (Media3 only added a 10-minute paused grace in a later
+    // release; 1.4.1 demotes immediately.) The never-off rule
+    // therefore needs our own hold: shortly after Media3 demotes,
+    // re-promote with the EXACT notification it just posted
+    // (stashed by FluteNotificationProvider — same design, same
+    // buttons, same PendingIntents). Media3's internal
+    // startedInForeground flag stays false after its demote, so its
+    // later notification updates notify() in place and do not
+    // demote us again; on resume it promotes itself as usual.
+    // No wake lock is held by this: a paused foreground service
+    // lets the CPU sleep, and a button tap wakes the process.
+    // Hard stop (engine switch) / task removal / destroy cancel
+    // the hold and clear the persisted intent below, so controls
+    // still end exactly where they always did.
+    private volatile Notification lastMediaNotification;
+    private volatile Notification resurrectionNotification;
+    private boolean foregroundHoldRepost = false;
+    private boolean foregroundHoldVerifyArmed = false;
+
+    /** Called by FluteNotificationProvider on every card build.
+     *  Track-end fix (2026-12-16, live report: song ended, card
+     *  vanished ~3s, came back with the next song): Media3's
+     *  demote/cancel update is not always the ENDED event itself
+     *  — a late artwork callback or a custom-layout refresh
+     *  during the advance extraction re-runs its update in the
+     *  ENDED/IDLE state and can cancel the card AFTER the hold
+     *  already re-posted it, leaving nothing to bring it back
+     *  until the next song loads. Every card build in a demote
+     *  state therefore re-arms the hold, so the re-post always
+     *  lands after Media3's last update. Hard stop / task
+     *  removal clear sNativePlaying first, so this can never
+     *  resurrect a deliberately ended card. */
+    void noteMediaNotification(Notification notification) {
+        if (notification == null) return;
+        lastMediaNotification = notification;
+        try {
+            if (!sNativePlaying || player == null
+                    || player.getCurrentMediaItem() == null) return;
+            int state = player.getPlaybackState();
+            if (state == Player.STATE_ENDED
+                    || state == Player.STATE_IDLE) {
+                schedulePausedForegroundHold(true);
+            } else if (!player.getPlayWhenReady()) {
+                schedulePausedForegroundHold(false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private final Runnable foregroundHoldRunnable = () -> {
+        boolean repost = foregroundHoldRepost;
+        foregroundHoldRepost = false;
+        runPausedForegroundHold(repost, true);
+    };
+
+    /** One verification re-post ~750ms after the hold: if Media3's
+     *  demote/cancel update landed after our (now earlier) hold,
+     *  this puts the exact card back and re-promotes. Runs once
+     *  per hold — the re-post is a direct notify(), which builds
+     *  no new card, so it cannot loop. */
+    private final Runnable foregroundHoldVerifyRunnable = () -> {
+        foregroundHoldVerifyArmed = false;
+        runPausedForegroundHold(true, false);
+    };
+
+    /** Re-promote after Media3's pause demote. Short delay so
+     *  Media3's own notification update (which performs the
+     *  demote) lands first — that update rides the same main-
+     *  thread player event, so 250ms is ample; the old 750ms was
+     *  a visible card disappearance at every track end that
+     *  needed an extraction (window miss / radio / 2004 retry).
+     *  The verify re-post above covers a demote update that
+     *  lands later than the hold. repost=true also re-posts the
+     *  card (swipe-dismiss / ENDED / error paths where Media3
+     *  may have removed it). */
+    private void schedulePausedForegroundHold(boolean repost) {
+        try {
+            if (repost) foregroundHoldRepost = true;
+            mainHandler.removeCallbacks(foregroundHoldRunnable);
+            mainHandler.postDelayed(foregroundHoldRunnable, 250);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void cancelPausedForegroundHold() {
+        try {
+            foregroundHoldRepost = false;
+            foregroundHoldVerifyArmed = false;
+            mainHandler.removeCallbacks(foregroundHoldRunnable);
+            mainHandler.removeCallbacks(foregroundHoldVerifyRunnable);
+            mainHandler.removeCallbacks(positionHeartbeatRunnable);
+            mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void runPausedForegroundHold(boolean repost, boolean armVerify) {
+        try {
+            if (sInstance != this || !sNativePlaying || player == null
+                    || player.getCurrentMediaItem() == null) {
+                return;
+            }
+            int state = player.getPlaybackState();
+            boolean media3Foreground = player.getPlayWhenReady()
+                    && (state == Player.STATE_READY
+                            || state == Player.STATE_BUFFERING);
+            if (media3Foreground) return; // Media3 owns foreground now
+            Notification notification = lastMediaNotification;
+            if (notification == null) return;
+            if (repost) {
+                NotificationManager nm =
+                        getSystemService(NotificationManager.class);
+                if (nm != null) {
+                    nm.notify(DefaultMediaNotificationProvider
+                            .DEFAULT_NOTIFICATION_ID, notification);
+                }
+            }
+            if (startForegroundWith(notification)) {
+                resurrectionNotification = null;
+                mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+                DiagnosticsLog.log("NOTIF",
+                        "paused foreground hold — service kept foreground, card+controls stay");
+            }
+            if (armVerify && !foregroundHoldVerifyArmed) {
+                foregroundHoldVerifyArmed = true;
+                mainHandler.postDelayed(foregroundHoldVerifyRunnable, 750);
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF", "paused foreground hold failed: " + t);
+        }
+    }
+
+    private boolean startForegroundWith(Notification notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                        DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(
+                        DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+                        notification);
+            }
+            return true;
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF", "startForeground failed: " + t);
+            return false;
+        }
+    }
+
+    // Persisted playback intent (same prefs file as the queue):
+    // was native the active engine, was it playing, and where.
+    // A sticky restart / media-button resurrection after a process
+    // kill uses this to restore the card (paused) or resume
+    // (was playing) instead of coming back empty with dead
+    // controls. Cleared only on hard stop / task removal.
+    private static final String KEY_NATIVE_ACTIVE = "native_active";
+    private static final String KEY_WAS_PLAYING = "was_playing";
+    private static final String KEY_POSITION_MS = "position_ms";
+
+    private void persistPlaybackIntent(boolean active, boolean wasPlaying,
+                                       long positionMs) {
+        try {
+            getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_NATIVE_ACTIVE, active)
+                    .putBoolean(KEY_WAS_PLAYING, wasPlaying)
+                    .putLong(KEY_POSITION_MS, Math.max(0, positionMs))
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistPlaybackIntentFromPlayer() {
+        try {
+            if (player == null || player.getCurrentMediaItem() == null) return;
+            int state = player.getPlaybackState();
+            boolean wasPlaying = player.getPlayWhenReady()
+                    && state != Player.STATE_ENDED
+                    && state != Player.STATE_IDLE;
+            long position = state == Player.STATE_ENDED
+                    ? 0 : player.getCurrentPosition();
+            persistPlaybackIntent(sNativePlaying, wasPlaying, position);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** While playing, refresh the persisted position so a kill
+     *  mid-song resumes near the kill point, not at 0:00. */
+    private final Runnable positionHeartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (sInstance == FlutePlaybackService.this
+                        && player != null && player.isPlaying()) {
+                    persistPlaybackIntentFromPlayer();
+                    mainHandler.postDelayed(this, 15000);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private boolean persistedNativeActive() {
+        try {
+            return getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                    .getBoolean(KEY_NATIVE_ACTIVE, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private long persistedPositionMs() {
+        try {
+            return getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                    .getLong(KEY_POSITION_MS, 0);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /** Transient foreground card for a resurrection (sticky restart
+     *  / headphone Play / notification tap after a process kill):
+     *  the service may have been started with
+     *  startForegroundService (media-button receiver), which
+     *  crashes the app if startForeground is not called within
+     *  ~5s — and stream extraction can take longer than that.
+     *  Same channel/title/artist as the real card; Media3 replaces
+     *  it (same notification id) with the exact card as soon as the
+     *  item loads. Only when native was the active engine and a
+     *  playable queue entry exists — never resurrect after a
+     *  swipe-away / engine switch. */
+    private boolean promoteResurrectionForeground() {
+        return promoteResurrectionForeground(false);
+    }
+
+    /** forceTransient: post the placeholder even when native was
+     *  NOT the active engine (swipe-away / hard stop / KeepAlive
+     *  mode). The manifest MediaButtonReceiver starts this service
+     *  with startForegroundService, so NOT calling startForeground
+     *  within ~5s crashes the app
+     *  (ForegroundServiceDidNotStartInTimeException, API 31+) —
+     *  even when the correct answer is "do not resume". The
+     *  caller schedules the cleanup runnable a few seconds out,
+     *  which removes the placeholder and stops the service; no
+     *  playback is started by this path. */
+    private boolean promoteResurrectionForeground(boolean forceTransient) {
+        try {
+            if (lastMediaNotification != null) {
+                return startForegroundWith(lastMediaNotification);
+            }
+            if (!forceTransient && !sNativePlaying
+                    && !persistedNativeActive()) return false;
+            JSONObject entry = null;
+            synchronized (sNativeQueueLock) {
+                int idx = findPlayableIndexLocked(sNativeQueueIndex, +1);
+                if (idx < 0) idx = findPlayableIndexLocked(sNativeQueueIndex, -1);
+                if (idx >= 0) entry = copyQueueEntry(sNativeQueue.get(idx));
+            }
+            // No queue entry: only the forced transient may still
+            // post (generic title) — it exists solely to meet the
+            // foreground-start deadline before cleanup stops us.
+            if (entry == null && !forceTransient) return false;
+            // Must match FluteNotificationProvider's channel.
+            String channelId = "flute_media_playback_v2";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager nm =
+                        getSystemService(NotificationManager.class);
+                if (nm != null && nm.getNotificationChannel(channelId) == null) {
+                    NotificationChannel channel = new NotificationChannel(
+                            channelId, "Flute playback",
+                            NotificationManager.IMPORTANCE_DEFAULT);
+                    channel.setSound(null, null);
+                    channel.enableVibration(false);
+                    channel.setShowBadge(false);
+                    channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    nm.createNotificationChannel(channel);
+                }
+            }
+            NotificationCompat.Builder builder = Build.VERSION.SDK_INT
+                    >= Build.VERSION_CODES.O
+                    ? new NotificationCompat.Builder(this, channelId)
+                    : new NotificationCompat.Builder(this);
+            String title = entry != null ? entry.optString("title", "") : "";
+            String artist = entry != null ? entry.optString("artist", "") : "";
+            Notification notification = builder
+                    .setSmallIcon(androidx.media3.session.R.drawable
+                            .media3_notification_small_icon)
+                    .setContentTitle(title.isEmpty() ? "Flute" : title)
+                    .setContentText(artist)
+                    .setContentIntent(sessionActivityPendingIntent())
+                    .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+                    .setSilent(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .build();
+            resurrectionNotification = notification;
+            boolean ok = startForegroundWith(notification);
+            if (ok) {
+                mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+                mainHandler.postDelayed(resurrectionCleanupRunnable, 20000);
+                DiagnosticsLog.log("NOTIF",
+                        "resurrection foreground card posted — restoring controls");
+            }
+            return ok;
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF", "resurrection foreground failed: " + t);
+            return false;
+        }
+    }
+
+    /** If the resurrection load never lands an item, do not leave a
+     *  button-less zombie foreground card up forever. */
+    private final Runnable resurrectionCleanupRunnable = () -> {
+        try {
+            if (sInstance != this || resurrectionNotification == null) return;
+            if (player != null && player.getCurrentMediaItem() != null) {
+                resurrectionNotification = null;
+                return;
+            }
+            DiagnosticsLog.log("NOTIF",
+                    "resurrection load did not land — removing placeholder card");
+            resurrectionNotification = null;
+            try { stopForeground(true); } catch (Throwable ignored) {}
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.cancel(DefaultMediaNotificationProvider
+                        .DEFAULT_NOTIFICATION_ID);
+            }
+            stopSelf();
+        } catch (Throwable ignored) {
+        }
+    };
+
+    /** Sticky-restart restore (null intent after a kill): native
+     *  was active and a queue survives — restore controls instead
+     *  of an empty service. Was playing: resume the entry at the
+     *  persisted position. Was paused (incl. sleep timer): load
+     *  the entry paused so the exact card/session/headphone
+     *  target are back. False = nothing to restore. */
+    private boolean restoreAfterRestartIfNeeded() {
+        try {
+            if (!persistedNativeActive()) return false;
+            final int idx;
+            synchronized (sNativeQueueLock) {
+                int found = findPlayableIndexLocked(sNativeQueueIndex, +1);
+                if (found < 0) found = findPlayableIndexLocked(sNativeQueueIndex, -1);
+                idx = found;
+            }
+            if (idx < 0) return false;
+            boolean wasPlaying = getSharedPreferences(
+                    NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                    .getBoolean(KEY_WAS_PLAYING, false);
+            long positionMs = persistedPositionMs();
+            sNativePlaying = true;
+            promoteResurrectionForeground();
+            DiagnosticsLog.log("NOTIF", "service restart restore — "
+                    + (wasPlaying ? "resuming" : "restoring paused card")
+                    + " at index " + idx + " position " + positionMs);
+            if (wasPlaying) {
+                playQueueEntryAt(idx, +1, positionMs);
+            } else {
+                loadRestoredEntryPaused(idx, positionMs);
+            }
+            return true;
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF", "restart restore failed: " + t);
+            return false;
+        }
+    }
+
+    /** Load one queue entry paused (restart restore). Generation-
+     *  guarded like an advance: a web ACTION_PLAY landing during
+     *  the resolve wins and this load is discarded. */
+    private void loadRestoredEntryPaused(final int targetIndex,
+                                         final long positionMs) {
+        try {
+            if (player == null) {
+                try { buildPlayer(null); } catch (Throwable ignored) {}
+                if (player == null) return;
+            }
+            final JSONObject entry;
+            synchronized (sNativeQueueLock) {
+                if (targetIndex < 0 || targetIndex >= sNativeQueue.size()) return;
+                entry = copyQueueEntry(sNativeQueue.get(targetIndex));
+                sNativeQueueIndex = targetIndex;
+                persistNativeQueueLocked(getApplicationContext());
+            }
+            final String videoId = entry.optString("videoId", "");
+            if (videoId.isEmpty()) return;
+            final long gen = sNativeAdvanceGen.incrementAndGet();
+            resolveQueueStream(videoId, result -> {
+                try {
+                    if (gen != sNativeAdvanceGen.get() || player == null
+                            || player.getCurrentMediaItem() != null) {
+                        return; // a newer play won
+                    }
+                    if (result == null || result.url == null
+                            || result.url.isEmpty()) {
+                        DiagnosticsLog.log("NOTIF",
+                                "paused restore resolve failed for \"" + videoId + "\"");
+                        return; // cleanup runnable removes placeholder
+                    }
+                    MediaItem item = toMediaItem(result.url, entry);
+                    if (item == null) return;
+                    sCurrentVideoId = videoId;
+                    currentUserAgent = DEFAULT_UA;
+                    player.setMediaItem(item, Math.max(0, positionMs));
+                    player.pause();
+                    player.prepare();
+                    updateCustomLayout(false);
+                    // Replace the placeholder with the exact card
+                    // and keep the service foreground while paused.
+                    schedulePausedForegroundHold(true);
+                    refillWindowFromQueue("restart restore");
+                    DiagnosticsLog.log("NOTIF", "paused card restored — \""
+                            + entry.optString("title", "") + "\"");
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
     }
 
     /** v1.8.2: the live service instance, so the web bridge can ask the
@@ -537,6 +982,39 @@ public class FlutePlaybackService extends MediaSessionService {
         sNativeAdvanceGen.incrementAndGet();
         clearPendingAdvance();
         clearLastAdvanceGrace();
+    }
+
+    /** Tap-a-new-song silence (2026-12-16 live report: tapped
+     *  Saibo while Teri Ore played, old song kept playing ~2s
+     *  through the extraction): pause the old audio the moment
+     *  an explicit play for a DIFFERENT song starts resolving,
+     *  instead of when ACTION_PLAY lands. The card/session stay
+     *  (paused hold, design untouched); the new load replaces
+     *  the item as before. Same song already starting is left
+     *  alone — the ACTION_PLAY dedupe adopts it, and pausing it
+     *  would break that. Direct player.pause(), not
+     *  ACTION_PAUSE: no pending-load pointer revert, the web
+     *  queue sync owns the pointer for the tapped song. Main
+     *  thread via the service handler (bridge calls arrive on
+     *  the JS thread). */
+    public static void pauseForExplicitPlay(String videoId) {
+        FlutePlaybackService s = sInstance;
+        if (s == null || videoId == null || videoId.isEmpty()) return;
+        s.mainHandler.post(() -> {
+            try {
+                if (s.player == null
+                        || s.player.getCurrentMediaItem() == null) return;
+                if (s.isSameSongAlreadyStarting(videoId)) return;
+                if (s.player.getPlayWhenReady()) {
+                    s.player.pause();
+                    s.persistPlaybackIntentFromPlayer();
+                    s.schedulePausedForegroundHold(false);
+                    DiagnosticsLog.log("ENGINE",
+                            "explicit play — old audio paused instantly while new song loads");
+                }
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     /** Re-check (2026-12-16): a bridge tap extraction (playNativeTrack
@@ -1106,7 +1584,13 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final int MAX_ADVANCE_SKIPS = 5;
 
     private void playQueueEntryAt(final int targetIndex, final int step) {
-        playQueueEntryAt(targetIndex, step, MAX_ADVANCE_SKIPS);
+        playQueueEntryAt(targetIndex, step, MAX_ADVANCE_SKIPS, 0);
+    }
+
+    /** Restart-resume variant: start at the persisted position. */
+    private void playQueueEntryAt(final int targetIndex, final int step,
+                                  long startPositionMs) {
+        playQueueEntryAt(targetIndex, step, MAX_ADVANCE_SKIPS, startPositionMs);
     }
 
     /** Re-check (2026-12-16) slow-load fix: notification / session /
@@ -1160,6 +1644,10 @@ public class FlutePlaybackService extends MediaSessionService {
             if (step > 0) player.seekToNextMediaItem();
             else player.seekToPreviousMediaItem();
             player.play();
+            // Keep the card: re-publish layout so Media3 re-posts
+            // the notification for the new item instead of the
+            // card vanishing across the transition/load.
+            updateCustomLayout(true);
             synchronized (sNativeQueueLock) {
                 sNativeQueueIndex = targetIndex;
                 persistNativeQueueLocked(getApplicationContext());
@@ -1194,7 +1682,11 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void playQueueEntryAt(final int targetIndex, final int step,
-                                  final int skipsLeft) {
+                                  final int skipsLeft,
+                                  final long startPositionMs) {
+        // Any native queue play makes native the active engine
+        // (restart restore / foreground hold guards read this).
+        sNativePlaying = true;
         if (player == null) {
             if (sInstance != this) return; // destroyed service
             // A failed onCreate build must not strand every later
@@ -1231,8 +1723,13 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         final String videoId = entry.optString("videoId", "");
         if (videoId.isEmpty()) return; // unreachable — findPlayableIndexLocked guarantees non-empty
+        // Fallback (no live window slot): old item/card stay up
+        // while resolving — reassert the card, never stop/clear.
+        try { updateCustomLayout(player != null && player.isPlaying()); }
+        catch (Throwable ignored) {}
         resolveQueueStream(videoId, result -> onAdvanceResolved(
-                entry, playableIndex, step, skipsLeft, false, gen, result));
+                entry, playableIndex, step, skipsLeft, false, gen, result,
+                startPositionMs));
     }
 
     /** Resolve callback for playQueueEntryAt (main thread).
@@ -1252,7 +1749,8 @@ public class FlutePlaybackService extends MediaSessionService {
     private void onAdvanceResolved(final JSONObject entry, final int playableIndex,
                                    final int step, final int skipsLeft,
                                    final boolean retriedFresh, final long gen,
-                                   NewPipeAudio.AudioResult result) {
+                                   NewPipeAudio.AudioResult result,
+                                   final long startPositionMs) {
         final String videoId = entry.optString("videoId", "");
         final String instanceId = entry.optString("instanceId", "");
         try {
@@ -1282,7 +1780,8 @@ public class FlutePlaybackService extends MediaSessionService {
                         sPendingAdvanceAtMs = System.currentTimeMillis();
                     }
                     resolveQueueStream(videoId, true, true, retry -> onAdvanceResolved(
-                            entry, playableIndex, step, skipsLeft, true, gen, retry));
+                            entry, playableIndex, step, skipsLeft, true, gen, retry,
+                            startPositionMs));
                     return;
                 }
                 int skipTarget = -1;
@@ -1301,7 +1800,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("ENGINE", "native advance skipping dead entry index "
                             + playableIndex + " -> " + skipTarget
                             + " (" + (skipsLeft - 1) + " skips left)");
-                    playQueueEntryAt(skipTarget, step, skipsLeft - 1);
+                    playQueueEntryAt(skipTarget, step, skipsLeft - 1, 0);
                     return;
                 }
                 clearPendingAdvance();
@@ -1327,15 +1826,19 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             sCurrentVideoId = videoId;
             // The old song ended while this advance was resolving
-            // and the window already auto-advanced into this exact
-            // entry — reloading it as a singleton would restart
-            // it from 0:00. It is already the intended song.
+            // and the window (or a web advance) already started
+            // this song — reloading it as a singleton would
+            // restart it from 0:00 (double start). It is already
+            // the intended song. Exact mediaId at any position,
+            // or instance-compatible same song inside its first
+            // seconds (bridge plays carry no instanceId).
             MediaItem already = player.getCurrentMediaItem();
             int alreadyState = player.getPlaybackState();
             if (already != null && item.mediaId != null
-                    && item.mediaId.equals(already.mediaId)
-                    && alreadyState != Player.STATE_ENDED
-                    && alreadyState != Player.STATE_IDLE) {
+                    && ((item.mediaId.equals(already.mediaId)
+                            && alreadyState != Player.STATE_ENDED
+                            && alreadyState != Player.STATE_IDLE)
+                        || isSameSongAlreadyStarting(item.mediaId))) {
                 DiagnosticsLog.log("ENGINE", "native advance already playing \""
                         + entry.optString("title", "") + "\" — no reload");
                 player.play();
@@ -1346,10 +1849,16 @@ public class FlutePlaybackService extends MediaSessionService {
             // fetched with the default UA — never keep a previous
             // InnerTube track's UA for them (CDN 403 / 2004).
             currentUserAgent = DEFAULT_UA;
-            player.setMediaItems(Collections.singletonList(item),
-                    /* resetPosition= */ true);
+            if (startPositionMs > 0) {
+                player.setMediaItem(item, startPositionMs);
+            } else {
+                player.setMediaItems(Collections.singletonList(item),
+                        /* resetPosition= */ true);
+            }
             player.prepare();
             player.play();
+            persistPlaybackIntent(true, true, startPositionMs);
+            updateCustomLayout(true); // card re-post across load
             DiagnosticsLog.log("ENGINE", "native advance PLAY \""
                     + entry.optString("title", "") + "\" (" + videoId
                     + ") index=" + playableIndex);
@@ -1453,6 +1962,17 @@ public class FlutePlaybackService extends MediaSessionService {
     private String lastRefillMediaId = "";
     private long lastRefillAtMs = 0;
     private static final long REFILL_COALESCE_MS = 750;
+    // Fix 3+4: chain refills only unblock next2 after next lands —
+    // 3 hops cover prev/next/next2. Uncapped, a dead-format slot
+    // re-chained forever (reason suffix "+chain+chain+..." in log).
+    private static final int MAX_REFILL_CHAIN = 3;
+    private static int refillChainDepth(String reason) {
+        int depth = 0, i = 0;
+        while (reason != null && (i = reason.indexOf("+chain", i)) >= 0) {
+            depth++; i += 6;
+        }
+        return depth;
+    }
     private static final long REFILL_DEFER_BACKSTOP_MS = 2500;
 
     /** True while the current item is still buffering — the bridge
@@ -1483,6 +2003,60 @@ public class FlutePlaybackService extends MediaSessionService {
         return downloadedUrl(videoIdOf(item.mediaId)) == null;
     }
 
+    /** Track-end double-start guard (2026-12-16 live report:
+     *  next song started, then started again): true when the
+     *  player is already starting the SAME song a second advance
+     *  is about to load — web + native both advancing (ENDED
+     *  forward race, trim-end + natural end, stale YT ENDED), or
+     *  a native advance resolving after the window already
+     *  auto-advanced into the entry. The old guards compared the
+     *  exact mediaId, but the bridge play path carries no
+     *  instanceId (bare videoId) while queue/window items carry
+     *  videoId#instanceId, so the overlap never matched and
+     *  ACTION_PLAY reloaded the song from 0:00. Compatible =
+     *  same videoId and instanceIds equal or either side empty
+     *  (two different stacked copies both carrying ids never
+     *  dedupe). Narrow on purpose: only while playWhenReady in
+     *  READY/BUFFERING inside the first seconds — an explicit
+     *  replay later in the song, a paused reload, a repeat-one
+     *  ENDED reload and a dead-format retry all load as before. */
+    private boolean isSameSongAlreadyStarting(String targetMediaId) {
+        try {
+            if (player == null || targetMediaId == null
+                    || targetMediaId.isEmpty()) return false;
+            MediaItem current = player.getCurrentMediaItem();
+            if (current == null || current.mediaId == null) return false;
+            if (!videoIdOf(current.mediaId).equals(videoIdOf(targetMediaId))) {
+                return false;
+            }
+            String curInst = instanceIdOf(current.mediaId);
+            String tgtInst = instanceIdOf(targetMediaId);
+            if (!curInst.isEmpty() && !tgtInst.isEmpty()
+                    && !curInst.equals(tgtInst)) return false;
+            int state = player.getPlaybackState();
+            if (!player.getPlayWhenReady()
+                    || (state != Player.STATE_READY
+                        && state != Player.STATE_BUFFERING)) return false;
+            if (player.getCurrentPosition() >= 8000) return false;
+            return !isDeadWindowItem(current);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Fix 3+4: web neighbour hint carrying a dead-format URL
+     *  must not enter the window (same poison as refill loop:
+     *  slot never matches, chain re-resolves, Next can't seek).
+     *  Purges the cache entry so a later resolve is fresh. */
+    private boolean rejectDeadHintItem(MediaItem item, String slot) {
+        if (item == null || !isDeadWindowItem(item)) return false;
+        StreamUrlCache.invalidate(videoIdOf(item.mediaId));
+        DiagnosticsLog.log("ENGINE", "SET_" + slot
+                + " rejected dead-format hint for \""
+                + videoIdOf(item.mediaId) + "\" — slot cleared, cache purged");
+        return true;
+    }
+
     private static String queueEntryMediaId(JSONObject e) {
         String vid = e.optString("videoId", "");
         String inst = e.optString("instanceId", "");
@@ -1500,6 +2074,11 @@ public class FlutePlaybackService extends MediaSessionService {
      *  no slot — the queue-advance paths skip them at play time. */
     private void refillWindowFromQueue(String reason) {
         try {
+            if (refillChainDepth(reason) > MAX_REFILL_CHAIN) {
+                DiagnosticsLog.log("ENGINE", "window refill chain capped ("
+                        + reason + ")");
+                return;
+            }
             if (player == null) return;
             MediaItem current = player.getCurrentMediaItem();
             if (current == null || current.mediaId == null) return;
@@ -1523,6 +2102,11 @@ public class FlutePlaybackService extends MediaSessionService {
                     // into. The already-correct check below makes
                     // an unchanged sync a cheap no-op anyway.
                     && !"queue sync".equals(reason)) {
+                int coalesced = DiagnosticsLog.count("window-refill-coalesced");
+                if (coalesced % 50 == 0) {
+                    DiagnosticsLog.log("REFILL", "window refill coalesced "
+                            + coalesced + " duplicate triggers this session");
+                }
                 return;
             }
             final JSONObject[] neighbours = new JSONObject[3]; // prev, next, next2
@@ -1552,6 +2136,13 @@ public class FlutePlaybackService extends MediaSessionService {
             // own refill moments later.
             lastRefillMediaId = currentMediaId;
             lastRefillAtMs = refillNow;
+            int windowRefills = DiagnosticsLog.count("window-refill");
+            if (windowRefills % 25 == 0) {
+                DiagnosticsLog.log("REFILL", "window refill #" + windowRefills
+                        + " this session (last reason \"" + reason
+                        + "\", coalesced " + DiagnosticsLog.countOf("window-refill-coalesced")
+                        + ") — high counts = refill loop, check reasons");
+            }
             // Already-correct window: every slot holds its intended
             // entry with a live format and nothing stale sits
             // outside — no trims, no resolves, no churn.
@@ -1653,6 +2244,16 @@ public class FlutePlaybackService extends MediaSessionService {
         Long failedAt = sWindowRefillFailedAt.get(expectedId);
         if (failedAt != null
                 && System.currentTimeMillis() - failedAt < WINDOW_REFILL_RETRY_MS) return;
+        // Dead item sitting in the slot: purge its cache entry so
+        // the resolve below is a fresh extraction of the alternate
+        // format, never a re-serve of the dead URL.
+        if (target >= 0 && target < player.getMediaItemCount()) {
+            MediaItem existingDead = player.getMediaItemAt(target);
+            if (existingDead != null && expectedId.equals(existingDead.mediaId)
+                    && isDeadWindowItem(existingDead)) {
+                StreamUrlCache.invalidate(videoId);
+            }
+        }
         String flightKey = slot + "|" + currentMediaId + "|" + expectedId;
         if (!sWindowRefillInFlight.add(flightKey)) return;
         resolveQueueStreamBg(videoId, result -> {
@@ -1699,6 +2300,49 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     return;
                 }
+                // Fix 3+4 ROOT LOOP: extraction "succeeded" with a
+                // dead-format URL (both formats dead / only dead
+                // class offered). Inserting it made the slot never
+                // match (isDeadWindowItem), so the chain refill
+                // re-resolved it every 1-2s forever and headphone
+                // Next could never window-seek. Treat as a failed
+                // neighbour: purge cache, clear the dead slot,
+                // back off 60s, NO chain. Downloaded items exempt
+                // (bytes from disk, format cannot 2004 them).
+                String resultClass = result.formatClass != null
+                        && !result.formatClass.isEmpty() ? result.formatClass
+                        : NewPipeAudio.formatClassOfUrl(result.url);
+                if (NewPipeAudio.isFormatDead(videoId, resultClass)
+                        && downloadedUrl(videoId) == null) {
+                    StreamUrlCache.invalidate(videoId);
+                    sWindowRefillFailedAt.put(expectedId,
+                            System.currentTimeMillis());
+                    DiagnosticsLog.log("ENGINE", "window refill " + slot
+                            + " dead-format " + resultClass + " for \""
+                            + entry.optString("title", "")
+                            + "\" — backed off, no chain (" + reason + ")");
+                    if (player != null) {
+                        MediaItem nowCur2 = player.getCurrentMediaItem();
+                        if (nowCur2 != null
+                                && currentMediaId.equals(nowCur2.mediaId)) {
+                            int c2 = player.getCurrentMediaItemIndex();
+                            int t2 = "prev".equals(slot) ? c2 - 1
+                                    : "next".equals(slot) ? c2 + 1 : c2 + 2;
+                            if (t2 >= 0 && t2 < player.getMediaItemCount()) {
+                                MediaItem ex2 = player.getMediaItemAt(t2);
+                                if (ex2 != null && isDeadWindowItem(ex2)) {
+                                    if ("prev".equals(slot)) {
+                                        player.removeMediaItems(t2, t2 + 1);
+                                    } else {
+                                        player.removeMediaItems(
+                                                t2, player.getMediaItemCount());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if (player == null) return;
                 MediaItem nowCurrent = player.getCurrentMediaItem();
                 if (nowCurrent == null || !currentMediaId.equals(nowCurrent.mediaId)) {
@@ -1728,8 +2372,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         + entry.optString("title", "") + "\" current="
                         + player.getCurrentMediaItemIndex() + " count="
                         + player.getMediaItemCount() + " (" + reason + ")");
-                // Chain: filling next may unblock next2.
-                refillWindowFromQueue(reason + "+chain");
+                // Chain: filling next may unblock next2 (capped).
+                if (refillChainDepth(reason) < MAX_REFILL_CHAIN) {
+                    refillWindowFromQueue(reason + "+chain");
+                }
             } catch (Throwable t) {
                 DiagnosticsLog.log("ENGINE", "window refill " + slot + " failed: " + t);
             }
@@ -1812,6 +2458,8 @@ public class FlutePlaybackService extends MediaSessionService {
             // its callback lands afterwards and reloads/skips.
             s.cancelPendingLoad("window advance next");
             s.player.seekToNextMediaItem();
+            s.player.play();
+            s.updateCustomLayout(true);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -1950,6 +2598,8 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             s.cancelPendingLoad("window advance prev");
             s.player.seekToPreviousMediaItem();
+            s.player.play();
+            s.updateCustomLayout(true);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -2041,6 +2691,102 @@ public class FlutePlaybackService extends MediaSessionService {
                     .build();
         }
 
+        // Playback resumption (disconnect audit): the manifest
+        // MediaButtonReceiver requires this — without it a
+        // headphone/Bluetooth Play after the process was killed
+        // (long pause, OEM kill) started the service with an empty
+        // player, nothing played, and the foreground-service start
+        // deadline could crash the app. Resolve the persisted
+        // queue entry (download cache first, else extraction) and
+        // hand Media3 the item at the persisted position; it
+        // prepares + plays and posts the exact card. The
+        // resurrection placeholder covers the extraction window.
+        @Override
+        public ListenableFuture<MediaSession.MediaItemsWithStartPosition>
+                onPlaybackResumption(MediaSession session,
+                                     MediaSession.ControllerInfo controller) {
+            SettableFuture<MediaSession.MediaItemsWithStartPosition> future =
+                    SettableFuture.create();
+            try {
+                final JSONObject entry;
+                final int idx;
+                synchronized (sNativeQueueLock) {
+                    int found = findPlayableIndexLocked(sNativeQueueIndex, +1);
+                    if (found < 0) {
+                        found = findPlayableIndexLocked(sNativeQueueIndex, -1);
+                    }
+                    idx = found;
+                    entry = idx >= 0
+                            ? copyQueueEntry(sNativeQueue.get(idx)) : null;
+                }
+                if (entry == null) {
+                    // Same foreground-start deadline as the gated
+                    // path below: meet it, then clean up + stop.
+                    promoteResurrectionForeground(true);
+                    mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+                    mainHandler.postDelayed(resurrectionCleanupRunnable, 4000);
+                    future.setException(new UnsupportedOperationException(
+                            "no queue entry to resume"));
+                    return future;
+                }
+                // Audit fix: the queue outlives a swipe-away / hard
+                // stop (only the persisted intent is cleared), so
+                // resuming on queue presence alone resurrected
+                // playback after recents-swipe — the one exit that
+                // must end controls — and hijacked headphone Play
+                // from KeepAlive (downloaded/YT) mode. Gate on the
+                // intent, like restoreAfterRestartIfNeeded. The
+                // transient placeholder still satisfies the
+                // startForegroundService deadline; cleanup removes
+                // it and stops this service seconds later.
+                if (!sNativePlaying && !persistedNativeActive()) {
+                    promoteResurrectionForeground(true);
+                    mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+                    mainHandler.postDelayed(resurrectionCleanupRunnable, 4000);
+                    DiagnosticsLog.log("NOTIF",
+                            "playback resumption refused — native not active (swipe-away/hard stop/KeepAlive)");
+                    future.setException(new UnsupportedOperationException(
+                            "native playback not active"));
+                    return future;
+                }
+                sNativePlaying = true;
+                promoteResurrectionForeground();
+                final String videoId = entry.optString("videoId", "");
+                DiagnosticsLog.log("NOTIF",
+                        "playback resumption requested — index " + idx);
+                resolveQueueStream(videoId, result -> {
+                    try {
+                        if (result == null || result.url == null
+                                || result.url.isEmpty()) {
+                            future.setException(new IllegalStateException(
+                                    "resumption resolve failed"));
+                            return;
+                        }
+                        MediaItem item = toMediaItem(result.url, entry);
+                        if (item == null) {
+                            future.setException(new IllegalStateException(
+                                    "resumption item build failed"));
+                            return;
+                        }
+                        synchronized (sNativeQueueLock) {
+                            sNativeQueueIndex = idx;
+                            persistNativeQueueLocked(getApplicationContext());
+                        }
+                        sCurrentVideoId = videoId;
+                        currentUserAgent = DEFAULT_UA;
+                        future.set(new MediaSession.MediaItemsWithStartPosition(
+                                Collections.singletonList(item), 0,
+                                persistedPositionMs()));
+                    } catch (Throwable t) {
+                        future.setException(t);
+                    }
+                });
+            } catch (Throwable t) {
+                future.setException(t);
+            }
+            return future;
+        }
+
         @Override
         public ListenableFuture<SessionResult> onCustomCommand(
                 MediaSession session, MediaSession.ControllerInfo controller,
@@ -2088,6 +2834,26 @@ public class FlutePlaybackService extends MediaSessionService {
         public int onPlayerCommandRequest(
                 MediaSession session, MediaSession.ControllerInfo controller,
                 int playerCommand) {
+            // Audit fix: transport command into an EMPTY player
+            // while native is not the active engine (recents
+            // swipe-away / hard stop cleared the persisted intent,
+            // or KeepAlive owns playback) must not resurrect the
+            // persisted queue — headphone Next after swipe-away
+            // restarted the service via the manifest receiver and
+            // advanceToQueueIndex played. A loaded item (paused
+            // card, sleep timer) is untouched: sNativePlaying /
+            // the item itself proves native owns playback.
+            if ((playerCommand == Player.COMMAND_SEEK_TO_NEXT
+                    || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
+                    || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS
+                    || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
+                    || playerCommand == Player.COMMAND_PLAY_PAUSE)
+                    && (player == null || player.getCurrentMediaItem() == null)
+                    && !sNativePlaying && !persistedNativeActive()) {
+                DiagnosticsLog.log("NOTIF",
+                        "session transport refused — native not active, empty player");
+                return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+            }
             // Audit fix (item 9): headset/Bluetooth/system-card
             // pause or stop cancels a pending advance load, same
             // as the notification toggle / ACTION_PAUSE. The
@@ -2099,6 +2865,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 // reaches STATE_IDLE with an empty timeline.
                 cancelPendingLoad("session stop -> pause");
                 if (player != null) player.pause();
+                persistPlaybackIntentFromPlayer();
+                // A swipe-dismiss while already paused fires no
+                // player event, so nothing re-posts the card and
+                // Media3 has demoted the service — re-post + hold.
+                schedulePausedForegroundHold(true);
                 return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
             }
             if (playerCommand == Player.COMMAND_PLAY_PAUSE && player != null) {
@@ -2328,7 +3099,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *  tap then lands in onPlayerCommandRequest, which already
      *  redirects it (repeat-two double-tap / repeat-one restart /
      *  native-queue advance). Everything else delegates untouched. */
-    private static final class SessionPlayer extends ForwardingPlayer {
+    private final class SessionPlayer extends ForwardingPlayer {
         SessionPlayer(Player player) {
             super(player);
         }
@@ -2344,6 +3115,8 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void stop() {
             pause();
+            persistPlaybackIntentFromPlayer();
+            schedulePausedForegroundHold(true);
         }
     }
 
@@ -2365,6 +3138,24 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             updateCustomLayout(isPlaying);
+            persistPlaybackIntentFromPlayer();
+            try {
+                mainHandler.removeCallbacks(positionHeartbeatRunnable);
+                if (isPlaying) {
+                    mainHandler.postDelayed(positionHeartbeatRunnable, 15000);
+                } else {
+                    // Paused (incl. sleep timer): Media3 demotes
+                    // the service on this update — hold foreground.
+                    schedulePausedForegroundHold(false);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            persistPlaybackIntentFromPlayer();
+            if (!playWhenReady) schedulePausedForegroundHold(false);
         }
 
         @Override
@@ -2404,9 +3195,89 @@ public class FlutePlaybackService extends MediaSessionService {
      * :1239, MEDIA_ITEM_TRANSITION_REASON_REPEAT = 0 / AUTO = 1 /
      * SEEK = 2 / PLAYLIST_CHANGED = 3 :1455-1473. */
     private boolean wasBuffering = false;
+    private long bufferingSinceMs = 0;
+    // NETWORK diagnostics (2026-12-16): default-network callback
+    // registered in onCreate, unregistered in onDestroy. Logs
+    // NETWORK lines (transport/validated/metered) so stream
+    // stalls/reconnects in Playback Diagnostics line up against
+    // the network change that caused them — including the
+    // locked-phone case where the WebView is frozen and only
+    // native can see it. Web mirror: installNetworkDiagnostics.
+    private ConnectivityManager.NetworkCallback networkCallback = null;
+    private String lastNetworkDesc = "";
+
+    private String describeNetwork(NetworkCapabilities caps) {
+        if (caps == null) return "no network";
+        StringBuilder sb = new StringBuilder();
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) sb.append("wifi");
+        else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) sb.append("cellular");
+        else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) sb.append("ethernet");
+        else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) sb.append("vpn");
+        else sb.append("other");
+        sb.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                ? " validated" : " NOT-validated");
+        sb.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                ? " unmetered" : " metered");
+        int downKbps = caps.getLinkDownstreamBandwidthKbps();
+        if (downKbps > 0) sb.append(" down~").append(downKbps / 1000).append("Mbps");
+        return sb.toString();
+    }
+
+    private void registerNetworkDiagnostics() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            Network active = cm.getActiveNetwork();
+            lastNetworkDesc = describeNetwork(
+                    active != null ? cm.getNetworkCapabilities(active) : null);
+            DiagnosticsLog.log("NETWORK", "at start: " + lastNetworkDesc);
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    DiagnosticsLog.log("NETWORK", "available (change #"
+                            + DiagnosticsLog.count("network-change") + ")");
+                }
+                @Override public void onLost(Network network) {
+                    lastNetworkDesc = "no network";
+                    DiagnosticsLog.log("NETWORK", "LOST — no default network (change #"
+                            + DiagnosticsLog.count("network-change")
+                            + ") — stream will stall/reconnect");
+                }
+                @Override public void onCapabilitiesChanged(
+                        Network network, NetworkCapabilities caps) {
+                    String desc = describeNetwork(caps);
+                    if (desc.equals(lastNetworkDesc)) return;
+                    DiagnosticsLog.log("NETWORK", lastNetworkDesc + " -> " + desc
+                            + " (change #" + DiagnosticsLog.count("network-change") + ")");
+                    lastNetworkDesc = desc;
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NETWORK", "callback register failed: " + t);
+            networkCallback = null;
+        }
+    }
+
+    private void unregisterNetworkDiagnostics() {
+        try {
+            if (networkCallback == null) return;
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {
+        }
+        networkCallback = null;
+    }
     private final Player.Listener playbackStateListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
+            if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
+                // ENDED at queue end / IDLE on error: Media3 demotes
+                // and may remove the card — hold + re-post so Play /
+                // Next / Prev stay alive (toggle reloads/restarts).
+                schedulePausedForegroundHold(true);
+            }
             if (state == Player.STATE_ENDED) {
                 // v1.8.14: NATIVE auto-advance — the playlist ran out,
                 // so the service moves to the next queue entry itself
@@ -2417,11 +3288,29 @@ public class FlutePlaybackService extends MediaSessionService {
                 handleNativeEnded();
             } else if (state == Player.STATE_BUFFERING) {
                 wasBuffering = true;
+                if (bufferingSinceMs == 0) {
+                    bufferingSinceMs = System.currentTimeMillis();
+                }
                 DiagnosticsLog.log("STATE", "native BUFFERING");
             } else if (state == Player.STATE_READY) {
+                // Paused load landed (restart restore): replace any
+                // resurrection placeholder with the exact card and
+                // hold foreground. Playing loads are Media3's.
+                if (player != null && !player.getPlayWhenReady()) {
+                    schedulePausedForegroundHold(true);
+                }
                 if (wasBuffering) {
                     wasBuffering = false;
+                    long stallMs = bufferingSinceMs > 0
+                            ? System.currentTimeMillis() - bufferingSinceMs : 0;
+                    bufferingSinceMs = 0;
                     DiagnosticsLog.log("STATE", "native READY (buffering done)");
+                    if (stallMs >= 2000) {
+                        DiagnosticsLog.log("RECONNECT", "native stream recovered after "
+                                + (stallMs / 1000.0) + "s buffering (stall #"
+                                + DiagnosticsLog.count("native-stall")
+                                + ") — check NETWORK lines above");
+                    }
                 }
                 // A song that reached READY ended its 2004 incident:
                 // a later failure (seek-back, replay) gets a fresh
@@ -2773,7 +3662,12 @@ public class FlutePlaybackService extends MediaSessionService {
         sRadioRefillSeed = seedVideoId;
         sRadioRefillAtMs = refillNowMs;
         sRadioRefillGen = gen;
-        DiagnosticsLog.log("STATE", "native radio refill: fetching RDAMVM for \"" + seedVideoId + "\"");
+        int radioRefills = DiagnosticsLog.count("native-radio-refill");
+        int seedRefills = DiagnosticsLog.count("native-radio-seed:" + seedVideoId);
+        DiagnosticsLog.log("REFILL", "native radio refill #" + radioRefills
+                + ": fetching RDAMVM for \"" + seedVideoId + "\" (seed refill #"
+                + seedRefills + ")"
+                + (seedRefills >= 3 ? " — LOOP? same seed refilled " + seedRefills + "x" : ""));
         try {
         sRadioClient.getRadio(seedVideoId, result -> {
             try {
@@ -2847,7 +3741,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     persistNativeQueueLocked(getApplicationContext());
                 }
-                DiagnosticsLog.log("STATE", "native radio refill: appended " + out[1] + " tracks, playing index " + out[0]);
+                DiagnosticsLog.log("REFILL", "native radio refill appended " + out[1]
+                        + " tracks, playing index " + out[0]
+                        + " (session radio refills " + DiagnosticsLog.countOf("native-radio-refill") + ")");
                 playQueueEntryAt(out[0], +1);
             } catch (Throwable t) {
                 DiagnosticsLog.log("ENGINE", "native radio refill failed: " + t);
@@ -3220,6 +4116,14 @@ public class FlutePlaybackService extends MediaSessionService {
 
     boolean handleNotificationAction(String action) {
         DiagnosticsLog.log("NOTIF", "notification action received: " + action);
+        // A transport tap makes native the active engine again
+        // (e.g. card restored after a kill): foreground-hold and
+        // restart-restore guards read this flag.
+        if (CUSTOM_ACTION_NEXT.equals(action)
+                || CUSTOM_ACTION_PREV.equals(action)
+                || CUSTOM_ACTION_TOGGLE.equals(action)) {
+            sNativePlaying = true;
+        }
         if (CUSTOM_ACTION_NEXT.equals(action)) {
             onNotificationNext();
             return true;
@@ -3436,7 +4340,7 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             incident[1] = now;
             if (incident[0] >= MAX_ERROR_RETRIES) {
-                DiagnosticsLog.log("ERROR", "2004 " + marked + " for \"" + vid
+                DiagnosticsLog.log("RECONNECT", "2004 " + marked + " for \"" + vid
                         + "\" — native retry budget exhausted ("
                         + MAX_ERROR_RETRIES + "), YT fallback now"
                         + " (purged cache=" + purgedCache
@@ -3461,9 +4365,10 @@ public class FlutePlaybackService extends MediaSessionService {
             final int attempt = (int) incident[0];
             final String failedMediaId = failedItem.mediaId;
             final long resumePosMs = Math.max(0, player.getCurrentPosition());
-            DiagnosticsLog.log("ERROR", "2004 " + marked + " for \"" + vid
-                    + "\" — native in-place retry " + attempt + "/"
-                    + MAX_ERROR_RETRIES + " fresh alternate format, pos="
+            DiagnosticsLog.log("RECONNECT", "2004 " + marked + " for \"" + vid
+                    + "\" — stream reconnect, in-place retry " + attempt + "/"
+                    + MAX_ERROR_RETRIES + " (session reconnect #"
+                    + DiagnosticsLog.count("stream-reconnect") + "), fresh alternate format, pos="
                     + resumePosMs + "ms (purged cache=" + purgedCache
                     + " window=" + purgedWindow + ")");
             startErrorRetryExtraction(vid, failedMediaId, resumePosMs, false);
@@ -3483,6 +4388,11 @@ public class FlutePlaybackService extends MediaSessionService {
                                            final boolean reextracted) {
             // Fresh extraction, urgent: bypasses the stream-URL
             // cache entirely; format health picks the alternate.
+            // The error left the player IDLE and Media3 demoted /
+            // cancelled the card — hold + re-post it across the
+            // extraction instead of the card vanishing until the
+            // retry lands (~3s in the live report).
+            schedulePausedForegroundHold(true);
             sErrorRetryInFlightMediaId = failedMediaId;
             NewPipeAudio.extractAudio(vid, result -> {
                 if (failedMediaId.equals(sErrorRetryInFlightMediaId)) {
@@ -3560,7 +4470,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // conversely a play tapped during it is honoured
                     // even if the song was paused when it errored.
                     if (player.getPlayWhenReady()) player.play();
-                    DiagnosticsLog.log("ERROR", "2004 retry playing \""
+                    DiagnosticsLog.log("RECONNECT", "2004 retry playing \""
                             + vid + "\" as " + result.formatClass
                             + " itag=" + result.itag + " at index=" + index
                             + " pos=" + landingPosMs + "ms");
@@ -3731,8 +4641,30 @@ public class FlutePlaybackService extends MediaSessionService {
     private static void safeStartService(Context ctx, Intent i) {
         try {
             ctx.startService(i);
-        } catch (IllegalStateException | SecurityException ignored) {
-            // Background-restricted (or permission denied): nothing to do.
+        } catch (IllegalStateException | SecurityException e) {
+            // Background-restricted. Disconnect audit: a bridge play
+            // landing after lock with the service dead used to be
+            // silently dropped here. ACTION_PLAY carries a resolved
+            // URL, so playback (and Media3's foreground promotion)
+            // starts immediately — retry as a foreground service.
+            // Same for RESUME with an item already loaded. Pause /
+            // stop / set-next on a dead service stay no-ops.
+            try {
+                String action = i.getAction();
+                FlutePlaybackService svc = sInstance;
+                boolean resumeLoaded = ACTION_RESUME.equals(action)
+                        && svc != null && svc.player != null
+                        && svc.player.getCurrentMediaItem() != null;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && (ACTION_PLAY.equals(action) || resumeLoaded)) {
+                    ctx.startForegroundService(i);
+                    DiagnosticsLog.log("NOTIF",
+                            "background start recovered via foreground service: "
+                                    + action);
+                }
+            } catch (Throwable ignored) {
+                // Still restricted: nothing more we can do.
+            }
         }
     }
 
@@ -3892,6 +4824,7 @@ public class FlutePlaybackService extends MediaSessionService {
     public void onCreate() {
         super.onCreate();
         sInstance = this;
+        registerNetworkDiagnostics();
         // v1.8.14: restore the persisted native queue (+ repeat mode)
         // BEFORE buildPlayer, so the restored repeat mode is applied
         // when the player is built. Nothing auto-plays here — the web
@@ -3993,7 +4926,47 @@ public class FlutePlaybackService extends MediaSessionService {
         // for unknown actions). Flute's own actions keep the existing
         // handling below; the base is a no-op for them (neither
         // isMediaAction nor isCustomAction), so they stay owned here.
+        if (intent == null) {
+            // START_STICKY restart after a process kill (long pause
+            // / OEM kill). The old code fell through and returned
+            // START_STICKY with an empty player: no card, dead
+            // buttons, dead headphone target. Restore from the
+            // persisted queue + playback intent instead; with
+            // nothing to restore, do not linger as a zombie.
+            if (player != null && player.getCurrentMediaItem() != null) {
+                schedulePausedForegroundHold(true);
+                return START_STICKY;
+            }
+            if (restoreAfterRestartIfNeeded()) {
+                return START_STICKY;
+            }
+            DiagnosticsLog.log("NOTIF",
+                    "sticky restart with nothing to restore — stopping");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (intent != null && intent.getAction() != null && !isFluteAction(intent.getAction())) {
+            // Media-button / notification-action resurrection after
+            // a kill: player is empty and extraction may outlast
+            // the foreground-service start deadline. Post the
+            // transient card first (no-op when a card/item exists
+            // or native was not the active engine), then let the
+            // base class route the tap as before.
+            if (player == null || player.getCurrentMediaItem() == null) {
+                if (!promoteResurrectionForeground()
+                        && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
+                    // Receiver started us as a foreground service
+                    // but native is not active: meet the start
+                    // deadline with the transient placeholder, then
+                    // cleanup stops us (resumption/transport gates
+                    // above refuse playback). Without this the app
+                    // crashes ~5s after a headphone press that
+                    // follows a swipe-away.
+                    promoteResurrectionForeground(true);
+                    mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+                    mainHandler.postDelayed(resurrectionCleanupRunnable, 4000);
+                }
+            }
             DiagnosticsLog.log("NOTIF", "forwarding library intent to super: " + intent.getAction());
             try {
                 return super.onStartCommand(intent, flags, startId);
@@ -4023,6 +4996,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     clearPendingAdvance();
                     clearLastAdvanceGrace();
                     sNativePlaying = true;
+                    persistPlaybackIntent(true, true, 0);
                     String ua = intent.getStringExtra(EXTRA_USER_AGENT);
                     // No UA extra = NewPipe/download URL fetched
                     // with the default UA. Keeping a previous
@@ -4058,6 +5032,27 @@ public class FlutePlaybackService extends MediaSessionService {
                                 sNativeQueueIndex = match;
                                 persistNativeQueueLocked(getApplicationContext());
                             }
+                        }
+                        // Double-start guard: web + native both
+                        // advanced into this song (native window
+                        // AUTO / ENDED advance started it, then the
+                        // web's resolve landed here) — reloading
+                        // the singleton restarted it from 0:00.
+                        // Same song already starting = adopt it:
+                        // keep playing, refill the window, no
+                        // reload. Explicit replay later / paused /
+                        // ENDED / dead-format loads are untouched
+                        // (see isSameSongAlreadyStarting).
+                        if (isSameSongAlreadyStarting(item.mediaId)) {
+                            player.play();
+                            persistPlaybackIntent(true, true,
+                                    Math.max(0, player.getCurrentPosition()));
+                            updateCustomLayout(true);
+                            DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY deduped — \""
+                                    + intent.getStringExtra(EXTRA_TITLE)
+                                    + "\" already starting, no reload");
+                            refillWindowFromQueue("ACTION_PLAY dedupe");
+                            break;
                         }
                         player.setMediaItems(Collections.singletonList(item),
                                 /* resetPosition= */ true);
@@ -4111,6 +5106,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         break;
                     }
                     MediaItem item = toMediaItem(intent);
+                    if (rejectDeadHintItem(item, "NEXT")) {
+                        int cDead = player.getCurrentMediaItemIndex();
+                        if (cDead >= 0 && cDead + 1 < player.getMediaItemCount()) {
+                            player.removeMediaItems(cDead + 1, player.getMediaItemCount());
+                        }
+                        break;
+                    }
                     if (item != null && player.getMediaItemCount() > 0) {
                         try {
                             int current = player.getCurrentMediaItemIndex();
@@ -4183,6 +5185,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         break;
                     }
                     MediaItem item = toMediaItem(intent);
+                    if (rejectDeadHintItem(item, "NEXT2")) {
+                        int cDead = player.getCurrentMediaItemIndex();
+                        if (cDead >= 0 && cDead + 2 < player.getMediaItemCount()) {
+                            player.removeMediaItems(cDead + 2, player.getMediaItemCount());
+                        }
+                        break;
+                    }
                     if (item != null && player.getMediaItemCount() > 0) {
                         try {
                             int current = player.getCurrentMediaItemIndex();
@@ -4239,6 +5248,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         break;
                     }
                     MediaItem item = toMediaItem(intent);
+                    if (rejectDeadHintItem(item, "PREV")) {
+                        int cDead = player.getCurrentMediaItemIndex();
+                        if (cDead > 0) player.removeMediaItems(cDead - 1, cDead);
+                        break;
+                    }
                     if (item != null && player.getMediaItemCount() > 0) {
                         try {
                             int current = player.getCurrentMediaItemIndex();
@@ -4278,6 +5292,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     // bridge pause) cancels a pending load.
                     cancelPendingLoad("ACTION_PAUSE");
                     player.pause();
+                    persistPlaybackIntentFromPlayer();
+                    schedulePausedForegroundHold(false);
                     break;
                 case ACTION_RESUME:
                     if (player == null) {
@@ -4318,6 +5334,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         cancelPendingLoad("ACTION_SEEK");
                     }
                     player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0));
+                    // Seek-then-kill must restore at the seek point.
+                    persistPlaybackIntent(sNativePlaying,
+                            player.getPlayWhenReady(),
+                            intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     break;
                 case ACTION_STOP:
                     // 2026-12-16 requirement: controls NEVER turn
@@ -4334,10 +5354,18 @@ public class FlutePlaybackService extends MediaSessionService {
                     // task removal / app kill ends the session.
                     cancelPendingLoad("ACTION_STOP");
                     player.pause();
+                    persistPlaybackIntentFromPlayer();
+                    // Sleep timer / dismiss: even when already
+                    // paused (no player event), Media3 has demoted
+                    // the service — hold foreground + card so a
+                    // lockscreen/headphone Play an hour later works.
+                    schedulePausedForegroundHold(true);
                     DiagnosticsLog.log("STATE", "stop -> paused, session+card kept");
                     break;
                 case ACTION_HARD_STOP:
                     cancelPendingLoad("ACTION_HARD_STOP");
+                    cancelPausedForegroundHold();
+                    persistPlaybackIntent(false, false, 0);
                     sNativePlaying = false;
                     if (player != null) {
                         player.stop();
@@ -4460,8 +5488,13 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        unregisterNetworkDiagnostics();
         // Item 9: no pending load may land after teardown.
         try { cancelPendingLoad("onDestroy"); } catch (Throwable ignored) {}
+        try { cancelPausedForegroundHold(); } catch (Throwable ignored) {}
+        // Persisted playback intent deliberately NOT cleared here:
+        // a system destroy + sticky restart restores the card.
+        // Task removal / hard stop clear it before stopSelf.
         if (sInstance == this) sInstance = null;
         sNativePlaying = false;
         // Audit: each release guarded separately — a throw from
@@ -4519,6 +5552,8 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
             cancelPendingLoad("task removed");
+            cancelPausedForegroundHold();
+            persistPlaybackIntent(false, false, 0);
             sNativePlaying = false;
             if (player != null) {
                 player.stop();

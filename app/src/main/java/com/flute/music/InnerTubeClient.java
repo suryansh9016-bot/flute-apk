@@ -718,8 +718,25 @@ public class InnerTubeClient {
                                 "musicResponsiveListItemFlexColumnRenderer", "text");
                         col1Text = runsText(col1);
                     }
-                    if (!col1Text.toLowerCase().startsWith("artist")) continue;
+                    // Composer/topic channels (Lena Raine): col1 is a
+                    // bare audience line ("1.2M monthly listeners"),
+                    // no "Artist" prefix — accept UC channel rows
+                    // with an audience line and no videoId. Mirrors web.
+                    String col1Lower = col1Text.toLowerCase();
+                    boolean artistPrefix = col1Lower.startsWith("artist");
                     Artist a = artistFromListItem(it);
+                    if (!artistPrefix) {
+                        boolean audience = col1Lower.contains("monthly")
+                                || col1Lower.contains("subscribers")
+                                || col1Lower.contains("audience");
+                        // Audit fix: the no-videoId half of the rule
+                        // above was never actually checked — a song/
+                        // video row whose byline mentions subscribers
+                        // could pass as a composer channel. A watch
+                        // endpoint anywhere on the row disqualifies it.
+                        if (a == null || !a.browseId.startsWith("UC")
+                                || !audience || rowHasWatchEndpoint(it)) continue;
+                    }
                     if (a == null) continue;
                     String key = !a.browseId.isEmpty()
                             ? a.browseId : "name:" + a.name.toLowerCase();
@@ -872,6 +889,34 @@ public class InnerTubeClient {
      *  thumbnail from thumbnail.musicThumbnailRenderer.thumbnail
      *  (lastThumb = largest). Shared by both parseArtists legs so the
      *  shelf and the bare-row fallback read identical fields. */
+    /** True when the row itself (or its title run) navigates to a
+     *  watch page — i.e. it is a song/video row, never an artist
+     *  channel row. Used by the Lena Raine composer-channel leg of
+     *  parseArtists. */
+    private static boolean rowHasWatchEndpoint(JSONObject it) {
+        try {
+            JSONObject nav = it.optJSONObject("navigationEndpoint");
+            if (nav != null && nav.has("watchEndpoint")) return true;
+            JSONArray cols = it.optJSONArray("flexColumns");
+            if (cols != null && cols.length() > 0) {
+                JSONObject col0 = deep(cols.optJSONObject(0),
+                        "musicResponsiveListItemFlexColumnRenderer", "text");
+                JSONArray runs = col0 != null ? col0.optJSONArray("runs") : null;
+                if (runs != null) {
+                    for (int i = 0; i < runs.length(); i++) {
+                        JSONObject runNav = deep(runs.optJSONObject(i),
+                                "navigationEndpoint");
+                        if (runNav != null && runNav.has("watchEndpoint")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     private static Artist artistFromListItem(JSONObject it) {
         if (it == null) return null;
         Artist a = new Artist();
@@ -935,7 +980,7 @@ public class InnerTubeClient {
                         body.put("thirdParty", thirdParty);
                     }
                     JSONObject res = post("player", body, c, PLAYER_DEADLINE_MS - (System.currentTimeMillis() - start));
-                    StreamResult r = parsePlayer(res, c.name);
+                    StreamResult r = parsePlayer(res, c.name, videoId);
                     r.userAgent = c.userAgent;
                     if (r.url != null && !r.url.isEmpty()) { best = r; break; }
                     // Remember the most informative failure (e.g. LOGIN_REQUIRED).
@@ -1198,6 +1243,11 @@ public class InnerTubeClient {
     }
 
     static StreamResult parsePlayer(JSONObject res, String clientName) {
+        return parsePlayer(res, clientName, "");
+    }
+
+    static StreamResult parsePlayer(JSONObject res, String clientName,
+                                    String videoId) {
         StreamResult r = new StreamResult();
         r.clientUsed = clientName;
         try {
@@ -1206,6 +1256,28 @@ public class InnerTubeClient {
                 r.playabilityStatus = ps.optString("status", "");
                 r.playabilityReason = ps.optString("reason", "");
             }
+            // Ad proof: a /player response can carry adPlacements/
+            // playerAds — extraction reads ONLY streamingData for
+            // the requested videoId, so those can never become the
+            // stream. Log their presence + the video identity the
+            // response actually describes, so diagnostics can prove
+            // stream == requested song (or catch a mismatch).
+            try {
+                boolean hasAds = res.has("adPlacements") || res.has("playerAds")
+                        || res.has("adBreakHeartbeatParams");
+                JSONObject vd = res.optJSONObject("videoDetails");
+                String vdId = vd != null ? vd.optString("videoId", "") : "";
+                String vdTitle = vd != null ? vd.optString("title", "") : "";
+                long vdLen = vd != null ? vd.optLong("lengthSeconds", 0) : 0;
+                DiagnosticsLog.log("ADGUARD", "player response for \"" + videoId
+                        + "\": videoDetails=\"" + vdTitle + "\" (" + vdId + ", "
+                        + vdLen + "s), adPlacements "
+                        + (hasAds ? "PRESENT but ignored (streamingData only)" : "absent"));
+                if (!vdId.isEmpty() && !videoId.isEmpty() && !vdId.equals(videoId)) {
+                    DiagnosticsLog.log("ADGUARD", "player identity MISMATCH: asked "
+                            + videoId + ", response describes " + vdId);
+                }
+            } catch (Throwable ignored) {}
             JSONObject sd = res.optJSONObject("streamingData");
             if (sd == null) { r.error = "no streamingData"; return r; }
             JSONArray fmts = sd.optJSONArray("adaptiveFormats");
@@ -1233,6 +1305,18 @@ public class InnerTubeClient {
                     int ta = audioTrackTier(a);
                     int tb = audioTrackTier(b);
                     if (ta != tb) return Integer.compare(ta, tb);
+                    // Re-check (2026-12-16): format health applies
+                    // here too — this legacy path used to re-pick
+                    // the opus shape that just 2004'd (per-video /
+                    // global dead window) and burn the in-place
+                    // retry budget on a known-dead format.
+                    boolean da = NewPipeAudio.isFormatDead(videoId,
+                            NewPipeAudio.formatClassOf(a.optInt("itag", 0),
+                                    a.optString("mimeType", ""), ""));
+                    boolean db = NewPipeAudio.isFormatDead(videoId,
+                            NewPipeAudio.formatClassOf(b.optInt("itag", 0),
+                                    b.optString("mimeType", ""), ""));
+                    if (da != db) return da ? 1 : -1;
                     int ra = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
                     int rb = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
                     if (ra != rb) return Integer.compare(ra, rb);
@@ -1269,14 +1353,120 @@ public class InnerTubeClient {
         return "";
     }
 
+    // ---- Ad guard (2026-12-16, user heard an ad) ----
+    // Mirror of web lib/adGuard.ts. Paid-placement renderers
+    // (promoted*/adSlot/searchPyv/...) and Sponsored badges never
+    // become tracks; radio (auto-pick) additionally drops
+    // known-duration items under 50s. Search rows are explicit
+    // and visible, so no duration drop there. Every drop logs
+    // ADGUARD so Playback Diagnostics proves it.
+    private static boolean isAdKey(String key) {
+        return key != null && (key.toLowerCase(java.util.Locale.ROOT).contains("promoted")
+                || key.startsWith("adSlot") || key.startsWith("searchPyv")
+                || key.startsWith("inStreamAd") || key.startsWith("adPlacement")
+                || key.equals("playerAds"));
+    }
+
+    private static boolean isAdLabel(String v) {
+        if (v == null) return false;
+        String s = v.trim().toLowerCase(java.util.Locale.ROOT);
+        return s.equals("sponsored") || s.equals("promoted") || s.equals("ad")
+                || s.equals("advertisement") || s.startsWith("sponsored ");
+    }
+
+    /** Paid-placement marker anywhere inside this renderer. */
+    private static boolean hasAdMarker(Object node, int depth) {
+        if (node == null || depth > 14) return false;
+        if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                if (hasAdMarker(a.opt(i), depth + 1)) return true;
+            }
+            return false;
+        }
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            JSONArray names = o.names();
+            if (names == null) return false;
+            for (int i = 0; i < names.length(); i++) {
+                String k = names.optString(i);
+                if (isAdKey(k)) return true;
+                if (("label".equals(k) || "accessibilityLabel".equals(k)
+                        || "style".equals(k)) && isAdLabel(o.optString(k, ""))) {
+                    return true;
+                }
+                if (hasAdMarker(o.opt(k), depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Every videoId inside a paid-placement renderer in res —
+     *  the flat row collect loses the parent ad shelf. */
+    private static java.util.Set<String> collectAdVideoIds(JSONObject res) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        collectAdVideoIds(res, 0, false, out);
+        return out;
+    }
+
+    private static void collectAdVideoIds(Object node, int depth,
+                                          boolean inAd, java.util.Set<String> out) {
+        if (node == null || depth > 16) return;
+        if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                collectAdVideoIds(a.opt(i), depth + 1, inAd, out);
+            }
+            return;
+        }
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            if (inAd) {
+                String id = o.optString("videoId", "");
+                if (!id.isEmpty()) out.add(id);
+            }
+            JSONArray names = o.names();
+            if (names == null) return;
+            for (int i = 0; i < names.length(); i++) {
+                String k = names.optString(i);
+                collectAdVideoIds(o.opt(k), depth + 1, inAd || isAdKey(k), out);
+            }
+        }
+    }
+
+    private static boolean sponsoredTitle(String title, String artist) {
+        String t = (title == null ? "" : title) + " " + (artist == null ? "" : artist);
+        String low = t.toLowerCase(java.util.Locale.ROOT);
+        return low.contains(" sponsored") || low.startsWith("sponsored")
+                || low.contains(" promoted") || low.contains("advertisement")
+                || low.contains("#ad ") || low.endsWith("#ad");
+    }
+
+    private static void logAdDrop(String source, Track t, String reason) {
+        DiagnosticsLog.log("ADGUARD", "dropped " + source + " item \""
+                + (t.title == null ? "" : t.title) + "\" by "
+                + (t.artist == null ? "" : t.artist) + " (" + t.videoId + ", "
+                + (t.durationSec > 0 ? t.durationSec + "s" : "dur?") + ") — " + reason);
+    }
+
     static List<Track> parseSearch(JSONObject res) {
         List<Track> out = new ArrayList<>();
         try {
+            java.util.Set<String> adIds = collectAdVideoIds(res);
             List<JSONObject> items = new ArrayList<>();
             collect(res, "musicResponsiveListItemRenderer", items);
             for (JSONObject it : items) {
                 Track t = trackFromListItem(it);
-                if (t != null && !t.videoId.isEmpty()) out.add(t);
+                if (t == null || t.videoId.isEmpty()) continue;
+                if (adIds.contains(t.videoId) || hasAdMarker(it, 0)) {
+                    logAdDrop("search", t, "sponsored-renderer");
+                    continue;
+                }
+                if (sponsoredTitle(t.title, t.artist)) {
+                    logAdDrop("search", t, "sponsored-title");
+                    continue;
+                }
+                out.add(t);
                 if (out.size() >= 20) break;
             }
         } catch (Exception ignored) {}
@@ -1291,6 +1481,7 @@ public class InnerTubeClient {
     static List<Track> parseYouTubeSearch(JSONObject res) {
         List<Track> out = new ArrayList<>();
         try {
+            java.util.Set<String> adIds = collectAdVideoIds(res);
             List<JSONObject> items = new ArrayList<>();
             collect(res, "videoRenderer", items);
             for (JSONObject it : items) {
@@ -1307,7 +1498,16 @@ public class InnerTubeClient {
                 if (lt != null) len = lt.optString("simpleText", "");
                 t.durationSec = parseDuration(len);
                 t.thumbnail = lastThumb(it.optJSONObject("thumbnail"));
-                if (!t.videoId.isEmpty()) out.add(t);
+                if (t.videoId.isEmpty()) continue;
+                if (adIds.contains(t.videoId) || hasAdMarker(it, 0)) {
+                    logAdDrop("yt-search", t, "sponsored-renderer");
+                    continue;
+                }
+                if (sponsoredTitle(t.title, t.artist)) {
+                    logAdDrop("yt-search", t, "sponsored-title");
+                    continue;
+                }
+                out.add(t);
                 if (out.size() >= 20) break;
             }
         } catch (Exception ignored) {}
@@ -1317,6 +1517,7 @@ public class InnerTubeClient {
     static List<Track> parseNext(JSONObject res) {
         List<Track> out = new ArrayList<>();
         try {
+            java.util.Set<String> adIds = collectAdVideoIds(res);
             List<JSONObject> items = new ArrayList<>();
             collect(res, "playlistPanelVideoRenderer", items);
             for (JSONObject it : items) {
@@ -1329,7 +1530,23 @@ public class InnerTubeClient {
                 if (lt != null) len = lt.optString("simpleText", "");
                 t.durationSec = parseDuration(len);
                 t.thumbnail = lastThumb(it.optJSONObject("thumbnail"));
-                if (!t.videoId.isEmpty()) out.add(t);
+                if (t.videoId.isEmpty()) continue;
+                // Radio = auto-pick (queue refill/mixes): sponsored
+                // items and ad-length items never enter. Unknown
+                // duration (0) keeps — YT Music omits it for songs.
+                if (adIds.contains(t.videoId) || hasAdMarker(it, 0)) {
+                    logAdDrop("radio", t, "sponsored-renderer");
+                    continue;
+                }
+                if (sponsoredTitle(t.title, t.artist)) {
+                    logAdDrop("radio", t, "sponsored-title");
+                    continue;
+                }
+                if (t.durationSec > 0 && t.durationSec < 50) {
+                    logAdDrop("radio", t, "short-" + t.durationSec + "s");
+                    continue;
+                }
+                out.add(t);
                 if (out.size() >= 20) break;
             }
         } catch (Exception ignored) {}
