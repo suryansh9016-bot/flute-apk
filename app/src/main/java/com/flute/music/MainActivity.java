@@ -839,7 +839,12 @@ public class MainActivity extends Activity {
         // play, including auto-advance while the phone is locked. Any
         // throw here kills the whole app process mid-song.
         try {
-            stopNative();
+            // Engine switch: KeepAlive posts its own card, so the
+            // native session hard-stops (web stop() stays soft).
+            try {
+                FlutePlaybackService.startHardStop(this);
+            } catch (Exception ignored) {
+            }
             ensureNotificationPermission();
             if (webView != null) webView.setKeepVisible(true);
             KeepAliveService.start(this, title, artist, artworkUrl, durationMs);
@@ -866,7 +871,9 @@ public class MainActivity extends Activity {
 
     private void stopKeepAlive() {
         try {
-            KeepAliveService.stop(this);
+            // Engine switch only (playNative): native card replaces
+            // this one. Web keepAliveStop() stays soft pause-keep.
+            KeepAliveService.stop(this, true);
         } catch (Exception ignored) {
         }
     }

@@ -217,7 +217,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                         .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                         .setSilent(true)
                         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                        .setOngoing(false)
+                        .setOngoing(true) // never-off: card is not swipe-dismissible while app runs
                         .setGroup(DefaultMediaNotificationProvider.GROUP_KEY)
                         .build();
         return new MediaNotification(

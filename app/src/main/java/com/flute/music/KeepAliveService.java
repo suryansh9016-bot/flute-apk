@@ -74,6 +74,11 @@ public class KeepAliveService extends Service {
 
     public static final String ACTION_START = "com.flute.music.KEEP_ALIVE_START";
     public static final String ACTION_STOP = "com.flute.music.KEEP_ALIVE_STOP";
+    /** With ACTION_STOP: true only for engine switch (native taking
+     *  over posts its own card). Web keepAliveStop (sleep timer,
+     *  dismiss, YT ended/error) and card swipe are soft: pause-and-
+     *  keep, session+card stay (2026-12-16 never-off requirement). */
+    public static final String EXTRA_HARD_STOP = "hardStop";
     /** v1.4: pause/resume without killing the service (the media card
      *  stays up while paused, like Brain.fm). */
     public static final String ACTION_STATE = "com.flute.music.KEEP_ALIVE_STATE";
@@ -157,8 +162,13 @@ public class KeepAliveService extends Service {
     }
 
     public static void stop(Context ctx) {
-        startAsForeground(ctx,
-                new Intent(ctx, KeepAliveService.class).setAction(ACTION_STOP));
+        stop(ctx, false);
+    }
+
+    public static void stop(Context ctx, boolean hard) {
+        Intent i = new Intent(ctx, KeepAliveService.class).setAction(ACTION_STOP);
+        i.putExtra(EXTRA_HARD_STOP, hard);
+        startAsForeground(ctx, i);
     }
 
     /** v1.4: pause (false) / resume (true) without stopping the service. */
@@ -279,7 +289,18 @@ public class KeepAliveService extends Service {
         }
         try {
             if (ACTION_STOP.equals(intent.getAction())) {
-                stopEverything();
+                if (intent.getBooleanExtra(EXTRA_HARD_STOP, false)
+                        || !hasActiveCard) {
+                    stopEverything();
+                } else {
+                    // Soft stop (sleep/dismiss/swipe/ended): pause
+                    // state only — session, card and service stay so
+                    // notification/lockscreen/headset controls keep
+                    // working. setPlaying(false) also re-posts the
+                    // card if this came from a swipe-dismiss.
+                    setPlaying(false);
+                    DiagnosticsLog.log("NOTIFY", "keepAlive soft stop -> paused, card kept");
+                }
                 return START_STICKY;
             }
             if (ACTION_REFRESH_HEART.equals(intent.getAction())) {
@@ -808,7 +829,7 @@ public class KeepAliveService extends Service {
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setSilent(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setOngoing(isPlaying)
+                .setOngoing(true) // never-off while app runs
                 .setOnlyAlertOnce(true)
                 .setDeleteIntent(deletePendingIntent());
         if (currentArtwork != null) {
@@ -855,7 +876,7 @@ public class KeepAliveService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    /** Swiping the paused card away stops the service entirely. */
+    /** Swiping the card: soft stop — pause-and-keep, card re-posts. */
     private PendingIntent deletePendingIntent() {
         Intent stop = new Intent(this, KeepAliveService.class).setAction(ACTION_STOP);
         return PendingIntent.getService(this, 0, stop,

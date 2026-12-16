@@ -85,6 +85,13 @@ public class FlutePlaybackService extends MediaSessionService {
     public static final String ACTION_RESUME = "com.flute.music.RESUME";
     public static final String ACTION_SEEK = "com.flute.music.SEEK";
     public static final String ACTION_STOP = "com.flute.music.STOP";
+    /** Engine switch only (WebView/KeepAlive taking over): the one
+     *  in-process path allowed to tear the session down, because the
+     *  other engine posts its own card. Everything user-facing —
+     *  sleep timer, dismiss, notification swipe, headset stop —
+     *  is ACTION_STOP = pause-and-keep (2026-12-16 requirement:
+     *  controls never turn off while the app is running). */
+    public static final String ACTION_HARD_STOP = "com.flute.music.HARD_STOP";
 
     public static final String EXTRA_URL = "url";
     /** v1.8.5: with a SET_NEXT / SET_PREV intent — drop that slot's
@@ -1671,9 +1678,17 @@ public class FlutePlaybackService extends MediaSessionService {
             // pause or stop cancels a pending advance load, same
             // as the notification toggle / ACTION_PAUSE. The
             // command itself is allowed through unchanged.
-            if (playerCommand == Player.COMMAND_STOP
-                    || (playerCommand == Player.COMMAND_PLAY_PAUSE
-                        && player != null && player.isPlaying())) {
+            if (playerCommand == Player.COMMAND_STOP) {
+                // Never-off rule: a system/controller stop (swiped
+                // card, headset stop) pauses; it does not end the
+                // session. Deny the command so ExoPlayer never
+                // reaches STATE_IDLE with an empty timeline.
+                cancelPendingLoad("session stop -> pause");
+                if (player != null) player.pause();
+                return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+            }
+            if (playerCommand == Player.COMMAND_PLAY_PAUSE
+                    && player != null && player.isPlaying()) {
                 cancelPendingLoad("session pause/stop");
                 return SessionResult.RESULT_SUCCESS;
             }
@@ -1869,6 +1884,14 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public Player.Commands getAvailableCommands() {
             return augmentedPlayerCommands(super.getAvailableCommands());
+        }
+
+        /** A controller/system STOP (notification delete/cancel
+         *  intent, headset stop) must never kill the session while
+         *  the app runs — pause instead, card stays. */
+        @Override
+        public void stop() {
+            pause();
         }
     }
 
@@ -2419,6 +2442,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 // Item 9: pausing cancels a pending advance load.
                 cancelPendingLoad("notification toggle pause");
                 player.pause();
+            } else if (player.getPlaybackState() == Player.STATE_ENDED) {
+                // End of queue: card stays up (never-off rule), so
+                // Play must restart instead of poking an ENDED player.
+                player.seekTo(0);
+                player.play();
             } else player.play();
         } catch (Throwable ignored) {
         }
@@ -2963,6 +2991,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_STOP));
     }
 
+    /** Engine-switch teardown (see ACTION_HARD_STOP). */
+    public static void startHardStop(Context ctx) {
+        if (!sNativePlaying && sPendingAdvanceIndex < 0) return;
+        safeStartService(ctx,
+                new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_HARD_STOP));
+    }
+
     private static void putTrack(Intent i, String url, String title, String artist,
                                  String artworkUrl, String videoId) {
         i.putExtra(EXTRA_URL, url);
@@ -3034,7 +3069,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 || ACTION_PAUSE.equals(action)
                 || ACTION_RESUME.equals(action)
                 || ACTION_SEEK.equals(action)
-                || ACTION_STOP.equals(action);
+                || ACTION_STOP.equals(action)
+                || ACTION_HARD_STOP.equals(action);
     }
 
     @Override
@@ -3360,7 +3396,24 @@ public class FlutePlaybackService extends MediaSessionService {
                     player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     break;
                 case ACTION_STOP:
+                    // 2026-12-16 requirement: controls NEVER turn
+                    // off while the app is running. The web's stop()
+                    // is the sleep timer and the mini-player dismiss
+                    // — both used to land here and tear everything
+                    // down (player.stop + clearMediaItems + stopSelf
+                    // -> session released, card cancelled, lockscreen
+                    // Next dead). Now: pause only. Items, window,
+                    // queue pointer, session and service all stay,
+                    // sNativePlaying stays true so resume/seek/next
+                    // guards pass, and notification/lockscreen/
+                    // headset Play-Prev-Next keep working. Only
+                    // task removal / app kill ends the session.
                     cancelPendingLoad("ACTION_STOP");
+                    player.pause();
+                    DiagnosticsLog.log("STATE", "stop -> paused, session+card kept");
+                    break;
+                case ACTION_HARD_STOP:
+                    cancelPendingLoad("ACTION_HARD_STOP");
                     sNativePlaying = false;
                     player.stop();
                     player.clearMediaItems();
