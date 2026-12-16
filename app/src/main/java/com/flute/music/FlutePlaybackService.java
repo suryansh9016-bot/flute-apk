@@ -2785,6 +2785,7 @@ public class FlutePlaybackService extends MediaSessionService {
             try {
                 mediaSession = new MediaSession.Builder(this, new SessionPlayer(player)).build();
             } catch (Throwable ignored2) {
+                DiagnosticsLog.log("SESSION", "plain fallback also failed, mediaSession null: " + ignored2);
                 mediaSession = null;
             }
         }

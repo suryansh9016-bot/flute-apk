@@ -915,7 +915,7 @@ public class MainActivity extends Activity {
     static boolean isControllerConnected() {
         try {
             MainActivity a = getCurrent();
-            return a != null && a.mediaController != null;
+            return a != null && a.mediaController != null && a.mediaController.isConnected();
         } catch (Throwable ignored) {
             return false;
         }

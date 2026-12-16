@@ -72,7 +72,7 @@ public class NewPipeAudio {
     // requests for one videoId share ONE extraction.
     private static final AtomicLong SEQ = new AtomicLong();
     private static class Task implements Runnable, Comparable<Task> {
-        final int priority; // 0 urgent, 1 background
+        volatile int priority; // 0 urgent, 1 background (promotable, see below)
         final long seq = SEQ.incrementAndGet();
         final Runnable body;
         Task(int priority, Runnable body) { this.priority = priority; this.body = body; }
@@ -84,7 +84,25 @@ public class NewPipeAudio {
     }
     private static final ThreadPoolExecutor executor = new ThreadPoolExecutor(
             3, 3, 30, TimeUnit.SECONDS, new PriorityBlockingQueue<Runnable>());
-    private static final ConcurrentHashMap<String, List<AudioCallback>> IN_FLIGHT =
+    /** One in-flight extraction + its waiters. All fields guarded by
+     *  synchronized(holder). The holder (not a bare waiter list) is
+     *  what closes the join-after-completion race: the old code
+     *  removed the list from IN_FLIGHT, copied it, then notified —
+     *  a joiner on the JS-bridge thread that had already fetched
+     *  the list reference but added itself after the copy was
+     *  orphaned and its callback NEVER fired (stuck loading, no
+     *  error). Now completion marks done+result under the lock
+     *  before removal, so a late joiner either lands in the copy
+     *  or sees done and is handed the result directly. */
+    private static class InFlight {
+        final List<AudioCallback> waiters = new ArrayList<>();
+        Task task;
+        boolean queued;
+        boolean started;
+        boolean done;
+        AudioResult result;
+    }
+    private static final ConcurrentHashMap<String, InFlight> IN_FLIGHT =
             new ConcurrentHashMap<>();
     /** videoIds whose last stream URL 403'd (2004): next extraction
      *  prefers the alternate format (m4a) instead of re-picking the
@@ -176,15 +194,14 @@ public class NewPipeAudio {
 
     public static void extractAudio(final String videoId, final AudioCallback cb,
                                     boolean urgent) {
-        List<AudioCallback> waiters = new ArrayList<>();
-        waiters.add(cb);
-        List<AudioCallback> existing = IN_FLIGHT.putIfAbsent(videoId, waiters);
-        if (existing != null) {
-            synchronized (existing) { existing.add(cb); }
-            return; // joined the in-flight extraction for this videoId
-        }
-        final boolean alternate = ALTERNATE_NEXT.remove(videoId);
-        executor.execute(new Task(urgent ? 0 : 1, () -> {
+        final InFlight mine = new InFlight();
+        mine.waiters.add(cb);
+        Task task = new Task(urgent ? 0 : 1, () -> {
+            synchronized (mine) { mine.started = true; }
+            // Consumed by the WINNING extraction at run time (a
+            // joiner must not eat the flag, and a failure that
+            // lands while this sat queued still alternates).
+            final boolean alternate = ALTERNATE_NEXT.remove(videoId);
             AudioResult out = new AudioResult();
             try {
                 if (!initialized) init();
@@ -254,17 +271,93 @@ public class NewPipeAudio {
                 out.error = e.getMessage() == null ? "unknown error" : e.getMessage();
                 Log.w(TAG, "extractAudio " + videoId + " failed", e);
             }
-            final AudioResult fOut = out;
-            mainHandler.post(() -> {
-                List<AudioCallback> cbs = IN_FLIGHT.remove(videoId);
-                if (cbs == null) { cb.onResult(fOut); return; }
-                List<AudioCallback> copy;
-                synchronized (cbs) { copy = new ArrayList<>(cbs); }
-                for (AudioCallback c : copy) {
-                    try { c.onResult(fOut); } catch (Throwable ignored) {}
+            finishExtraction(videoId, mine, out);
+        });
+        mine.task = task;
+        InFlight existing = IN_FLIGHT.putIfAbsent(videoId, mine);
+        if (existing != null) {
+            // Joined the in-flight extraction for this videoId.
+            AudioResult doneResult = null;
+            AudioResult failedResult = null;
+            synchronized (existing) {
+                if (existing.done) {
+                    doneResult = existing.result;
+                } else {
+                    existing.waiters.add(cb);
+                    // Urgent joiner (tapped song / advance) on a
+                    // still-queued BACKGROUND extraction (neighbour
+                    // pre-resolve): promote it, or the tap waits
+                    // behind every queued background task. Mutating
+                    // priority alone does not re-heapify a
+                    // PriorityBlockingQueue — remove + re-queue.
+                    // remove() false = a worker already dequeued it
+                    // (it runs next; started flips under this lock).
+                    if (urgent && !existing.started && existing.task != null
+                            && existing.task.priority > 0) {
+                        if (!existing.queued) {
+                            // Winner has not queued it yet — it will
+                            // go in at the promoted priority.
+                            existing.task.priority = 0;
+                        } else if (executor.remove(existing.task)) {
+                            existing.task.priority = 0;
+                            try {
+                                executor.execute(existing.task);
+                            } catch (Throwable t) {
+                                failedResult = new AudioResult();
+                                failedResult.error = "extraction queue failed: " + t;
+                            }
+                        }
+                        // else: already dequeued by a worker — runs next.
+                    }
                 }
-            });
-        }));
+            }
+            if (doneResult != null) {
+                final AudioResult r = doneResult;
+                mainHandler.post(() -> {
+                    try { cb.onResult(r); } catch (Throwable ignored) {}
+                });
+            } else if (failedResult != null) {
+                finishExtraction(videoId, existing, failedResult);
+            }
+            return;
+        }
+        try {
+            // queued + execute under the lock: a joiner either sees
+            // !queued (promotes pre-queue) or finds the task really
+            // in the queue (remove + re-queue) — never in between.
+            synchronized (mine) {
+                mine.queued = true;
+                executor.execute(task);
+            }
+        } catch (Throwable t) {
+            // Never leak the IN_FLIGHT entry: every later request
+            // for this videoId would join a task that never runs
+            // and hang on the loading spinner with no error.
+            AudioResult failed = new AudioResult();
+            failed.error = "extraction queue failed: " + t;
+            finishExtraction(videoId, mine, failed);
+        }
+    }
+
+    /** Mark done + snapshot waiters under the holder lock BEFORE
+     *  removing from IN_FLIGHT (see InFlight), then notify on the
+     *  main thread. Idempotent: a second finish is a no-op. */
+    private static void finishExtraction(String videoId, InFlight holder,
+                                         AudioResult out) {
+        List<AudioCallback> copy;
+        synchronized (holder) {
+            if (holder.done) return;
+            holder.done = true;
+            holder.result = out;
+            copy = new ArrayList<>(holder.waiters);
+            holder.waiters.clear();
+        }
+        IN_FLIGHT.remove(videoId, holder);
+        mainHandler.post(() -> {
+            for (AudioCallback c : copy) {
+                try { c.onResult(out); } catch (Throwable ignored) {}
+            }
+        });
     }
 
     private static String mimeOf(AudioStream s) {

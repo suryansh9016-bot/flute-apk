@@ -121,7 +121,20 @@
         </receiver>
 
         <!-- Notification buttons for the keep-alive service. Not exported:
-             only our own notifications can reach it. -->
+             only our own notifications can reach it.
+             Do NOT add android.intent.action.MEDIA_BUTTON here: Media3's
+             MediaSession.Builder.build() requires EXACTLY ONE manifest
+             receiver for that action (the MediaButtonReceiver above) and
+             throws IllegalStateException ("found 2") otherwise — which
+             killed BOTH the custom session and its plain fallback in
+             FlutePlaybackService.buildPlayer, leaving mediaSession null
+             and no media notification card at all (1.8.37, log
+             2026-12-16 18:27:09). KeepAlive headphone buttons do not
+             need the filter action: its setMediaButtonReceiver
+             PendingIntent names FluteActionReceiver explicitly
+             (mb.setClass), and explicit-component intents bypass
+             intent-filter matching — same as ACTION_ADD, which was
+             never in this filter and works via explicit intents. -->
         <receiver
             android:name=".FluteActionReceiver"
             android:exported="false">
@@ -129,10 +142,6 @@
                 <action android:name="com.flute.music.ACTION_TOGGLE" />
                 <action android:name="com.flute.music.ACTION_NEXT" />
                 <action android:name="com.flute.music.ACTION_PREV" />
-                <!-- Headphone/Bluetooth buttons for the KeepAlive
-                     (YT/downloaded) session via its
-                     setMediaButtonReceiver PendingIntent. -->
-                <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>
 
