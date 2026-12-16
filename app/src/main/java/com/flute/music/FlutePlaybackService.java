@@ -11,6 +11,7 @@ import android.os.IBinder;
 import androidx.annotation.Nullable;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.ForwardingPlayer;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
@@ -773,6 +774,13 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             DiagnosticsLog.log("STATE", "native queue synced: " + next.size()
                     + " entries, index " + sNativeQueueIndex);
+            // Window refill (2026-12-16): a sync used to update the
+            // stored queue only, so after a sleep-timer stop +
+            // resume the 13-entry sync left the player at count=1.
+            // Rebuild the neighbours around the loaded item (no-op
+            // when nothing is loaded).
+            FlutePlaybackService svc = sInstance;
+            if (svc != null) svc.refillWindowFromQueue("queue sync");
         } catch (Throwable t) {
             DiagnosticsLog.log("STATE", "syncNativeQueue failed: " + t);
         }
@@ -938,11 +946,12 @@ public class FlutePlaybackService extends MediaSessionService {
      * With no playable entry in that direction nothing plays and
      * nothing is forwarded. The pointer is stored + persisted
      * BEFORE playback starts, so a kill mid-extraction still leaves
-     * the right index behind. The window is deliberately NOT rebuilt
-     * here: the window is a pre-warm hint the web re-sends, and
-     * rebuilding it from a half-synced state is what used to
-     * misplace tracks; the next advance resolves from the cache
-     * instead (see prewarmNextQueueEntry). A stale resolve
+     * the right index behind. (2026-12-16: the window IS rebuilt
+     * from the synced queue when the advance lands — see
+     * refillWindowFromQueue; the old "web re-sends the hints"
+     * assumption broke after sleep-timer stop + resume, where no
+     * TrackChanged/queue mutation ever re-sent them and the
+     * player stayed at count=1.) A stale resolve
      * (generation moved on) or a failed extraction plays nothing
      * and forwards nothing — the web is never asked to rescue a
      * native advance. Must be called on the main thread (the resolve
@@ -1097,7 +1106,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     + entry.optString("title", "") + "\" (" + videoId
                     + ") index=" + playableIndex);
             notifyTrackChangedIfNoController(entry);
-            prewarmNextQueueEntry(playableIndex + 1);
+            // Window refill (2026-12-16): the advance just replaced
+            // the playlist with a singleton — rebuild prev/next/
+            // next2 from the queue so the window never stays
+            // count=1 (this also pre-warms the next URL, subsuming
+            // the old prewarmNextQueueEntry call).
+            refillWindowFromQueue("native advance");
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "native advance failed: " + t);
         }
@@ -1158,6 +1172,168 @@ public class FlutePlaybackService extends MediaSessionService {
             });
         } catch (Throwable ignored) {
         }
+    }
+
+    // ---- Window refill from the synced queue (2026-12-16) ----
+    // ROOT CAUSE of the count=1 collapse (log 2026-12-16 14:38):
+    // sleep-timer stop = FluteNative.stop() -> ACTION_STOP ->
+    // player.stop() + clearMediaItems() + stopSelf(), keepAliveStop
+    // alongside. The queue itself survives (web state + persisted
+    // native queue, index intact), but the next Play reloads ONE
+    // item (ACTION_PLAY / playQueueEntryAt both setMediaItems with
+    // a singleton) and NOTHING rebuilt the [prev, current, next,
+    // next2] window: syncNativeQueue deliberately never touched
+    // the window, and the web only re-sends neighbours on
+    // TrackChanged / queue mutation — a resume of the SAME track
+    // after a stop fires neither. Result: every in-app Next logged
+    // "advance NEXT miss: no next item (count=1, current=0)" and
+    // fell back to web resolve-and-play (dead with the app closed),
+    // ExoPlayer reported no COMMAND_SEEK_TO_NEXT, and gapless /
+    // natural-end window advance had nowhere to go. Boot re-sync
+    // adopted the 13-entry queue the same way — pointer right,
+    // player still count=1.
+    // FIX: native rebuilds the window from its OWN synced queue
+    // around whatever item is loaded — on queue sync, on
+    // ACTION_PLAY, after a native advance lands, and on AUTO/SEEK
+    // transitions (so the window keeps rolling in the background
+    // with the WebView frozen). Neighbour URLs resolve through the
+    // same resolveQueueStream path (download cache -> stream-URL
+    // cache -> NewPipe); inserts/replaces touch only NON-current
+    // slots, so playback never jumps. The web's SET_NEXT/PREV/
+    // NEXT2 hints still work exactly as before — both sides write
+    // the same slots with the same mediaIds and dedupe on match.
+    private static final java.util.Set<String> sWindowRefillInFlight =
+            java.util.Collections.synchronizedSet(new HashSet<>());
+    private static final java.util.Map<String, Long> sWindowRefillFailedAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long WINDOW_REFILL_RETRY_MS = 60000;
+
+    private static String queueEntryMediaId(JSONObject e) {
+        String vid = e.optString("videoId", "");
+        String inst = e.optString("instanceId", "");
+        return inst.isEmpty() ? vid : vid + "#" + inst;
+    }
+
+    /** Rebuild [prev, current, next, next2] around the loaded item
+     *  from the synced queue. Main thread only (all callers are).
+     *  No-op when nothing is loaded (post-stop / pre-play: loading
+     *  items here would resurrect a paused media card the sleep
+     *  timer just dismissed), when the loaded item is not in the
+     *  queue, or while a native advance is still resolving (its
+     *  landing refills). Repeat-all neighbours wrap, mirroring the
+     *  web's preResolveNeighbors. Empty-videoId placeholders get
+     *  no slot — the queue-advance paths skip them at play time. */
+    private void refillWindowFromQueue(String reason) {
+        try {
+            if (player == null) return;
+            MediaItem current = player.getCurrentMediaItem();
+            if (current == null || current.mediaId == null) return;
+            if (player.getPlaybackState() == Player.STATE_ENDED
+                    || player.getPlaybackState() == Player.STATE_IDLE) return;
+            if (sPendingAdvanceIndex >= 0) return;
+            final String currentMediaId = current.mediaId;
+            final JSONObject[] neighbours = new JSONObject[3]; // prev, next, next2
+            synchronized (sNativeQueueLock) {
+                if (!sNativeQueueSynced || sNativeQueue.isEmpty()) return;
+                int idx = indexOfQueueEntryLocked(
+                        videoIdOf(currentMediaId), instanceIdOf(currentMediaId));
+                if (idx < 0) return;
+                int size = sNativeQueue.size();
+                boolean wrap = sRepeatAll && size > 1;
+                int prevIdx = idx - 1 >= 0 ? idx - 1 : (wrap ? size - 1 : -1);
+                int nextIdx = idx + 1 < size ? idx + 1 : (wrap ? 0 : -1);
+                int next2Idx = idx + 2 < size ? idx + 2
+                        : (wrap && size > 2 ? (idx + 2) % size : -1);
+                int[] idxs = {prevIdx, nextIdx, next2Idx};
+                for (int i = 0; i < 3; i++) {
+                    if (idxs[i] < 0 || idxs[i] == idx) continue;
+                    JSONObject e = sNativeQueue.get(idxs[i]);
+                    if (e != null && !e.optString("videoId", "").isEmpty()) {
+                        neighbours[i] = copyQueueEntry(e);
+                    }
+                }
+            }
+            // Trim stale items outside the window (mirrors the
+            // SET_PREV tail trim) so a leftover from an older queue
+            // can never slide into a slot.
+            int cur = player.getCurrentMediaItemIndex();
+            if (cur > 1) player.removeMediaItems(0, cur - 1);
+            cur = player.getCurrentMediaItemIndex();
+            if (cur >= 0 && player.getMediaItemCount() > cur + 3) {
+                player.removeMediaItems(cur + 3, player.getMediaItemCount());
+            }
+            String[] slots = {"prev", "next", "next2"};
+            for (int i = 0; i < 3; i++) {
+                if (neighbours[i] != null) {
+                    refillWindowSlot(slots[i], neighbours[i], currentMediaId, reason);
+                }
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE", "window refill failed (" + reason + "): " + t);
+        }
+    }
+
+    private void refillWindowSlot(final String slot, final JSONObject entry,
+                                  final String currentMediaId, final String reason) {
+        final String expectedId = queueEntryMediaId(entry);
+        final String videoId = entry.optString("videoId", "");
+        // Already correct? (web hint landed first, or a prior refill)
+        int cur = player.getCurrentMediaItemIndex();
+        int target = "prev".equals(slot) ? cur - 1
+                : "next".equals(slot) ? cur + 1 : cur + 2;
+        if (target >= 0 && target < player.getMediaItemCount()) {
+            MediaItem existing = player.getMediaItemAt(target);
+            if (existing != null && expectedId.equals(existing.mediaId)) return;
+        }
+        Long failedAt = sWindowRefillFailedAt.get(expectedId);
+        if (failedAt != null
+                && System.currentTimeMillis() - failedAt < WINDOW_REFILL_RETRY_MS) return;
+        String flightKey = slot + "|" + currentMediaId + "|" + expectedId;
+        if (!sWindowRefillInFlight.add(flightKey)) return;
+        resolveQueueStream(videoId, result -> {
+            sWindowRefillInFlight.remove(flightKey);
+            try {
+                if (result == null || result.url == null || result.url.isEmpty()) {
+                    sWindowRefillFailedAt.put(expectedId, System.currentTimeMillis());
+                    DiagnosticsLog.log("ENGINE", "window refill " + slot
+                            + " resolve failed for \"" + entry.optString("title", "")
+                            + "\" (" + reason + ")");
+                    return;
+                }
+                if (player == null) return;
+                MediaItem nowCurrent = player.getCurrentMediaItem();
+                if (nowCurrent == null || !currentMediaId.equals(nowCurrent.mediaId)) {
+                    return; // pointer moved while resolving — its refill owns the window
+                }
+                MediaItem item = toMediaItem(result.url, entry);
+                if (item == null) return;
+                int c = player.getCurrentMediaItemIndex();
+                if (c < 0) return;
+                int t = "prev".equals(slot) ? c - 1
+                        : "next".equals(slot) ? c + 1 : c + 2;
+                if ("prev".equals(slot) && t < 0) {
+                    player.addMediaItem(0, item);
+                } else if (t >= 0 && t < player.getMediaItemCount()) {
+                    MediaItem existing = player.getMediaItemAt(t);
+                    if (existing != null && expectedId.equals(existing.mediaId)) return;
+                    player.replaceMediaItem(t, item);
+                } else if (t == player.getMediaItemCount()) {
+                    player.addMediaItem(item);
+                } else {
+                    // next2 before next landed — the chain call
+                    // below re-runs once next is in.
+                    return;
+                }
+                DiagnosticsLog.log("ENGINE", "window refill " + slot + " \""
+                        + entry.optString("title", "") + "\" current="
+                        + player.getCurrentMediaItemIndex() + " count="
+                        + player.getMediaItemCount() + " (" + reason + ")");
+                // Chain: filling next may unblock next2.
+                refillWindowFromQueue(reason + "+chain");
+            } catch (Throwable t) {
+                DiagnosticsLog.log("ENGINE", "window refill " + slot + " failed: " + t);
+            }
+        });
     }
 
     /** v1.8.14: tell the web the native pointer moved — but ONLY when
@@ -1415,14 +1591,31 @@ public class FlutePlaybackService extends MediaSessionService {
             // layout is filtered against those same commands — so
             // publish all three commands (plus the default session
             // commands) to every controller.
-            SessionCommands commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                    .add(CMD_PREV)
-                    .add(CMD_TOGGLE)
-                    .add(CMD_NEXT)
-                    .add(CMD_ADD)
-                    .build();
+            SessionCommands commands = allSessionCommands();
+            // Notification/lockscreen Next dead while Prev worked
+            // (log 2026-12-16 14:02-14:20, repeat-two: Prev taps
+            // logged, no Next tap ever arrived). The shade card's
+            // custom Next is ours and always wired, but the SYSTEM
+            // lockscreen / media-center controls do not use the
+            // notification actions — they gate Next/Prev on the
+            // session's available PLAYER commands (legacy
+            // PlaybackState ACTION_SKIP_TO_NEXT is derived from
+            // them). ExoPlayer only reports COMMAND_SEEK_TO_NEXT
+            // when a next item sits in its [prev, current, next,
+            // next2] window, while COMMAND_SEEK_TO_PREVIOUS is
+            // reported for any seekable timeline — so under
+            // repeat-two / a one-item window the system disabled
+            // Next and the tap never reached any handler, while
+            // Prev always arrived. The authoritative queue lives
+            // here, not in the window, and onPlayerCommandRequest
+            // already redirects every seek-next/prev (repeat-two
+            // double-tap, repeat-one restart, repeat-all wrap,
+            // native-queue advance) — so always publish both.
+            Player.Commands playerCommands = augmentedPlayerCommands(
+                    player != null ? player.getAvailableCommands() : null);
             return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(commands)
+                    .setAvailablePlayerCommands(playerCommands)
                     .setCustomLayout(buildCustomLayout(player != null && player.isPlaying()))
                     .build();
         }
@@ -1432,6 +1625,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 MediaSession session, MediaSession.ControllerInfo controller,
                 SessionCommand customCommand, Bundle args) {
             String action = customCommand.customAction;
+            DiagnosticsLog.log("NOTIF", "custom command received: " + action);
             if (CUSTOM_ACTION_NEXT.equals(action)) {
                 onNotificationNext();
             } else if (CUSTOM_ACTION_PREV.equals(action)) {
@@ -1639,11 +1833,79 @@ public class FlutePlaybackService extends MediaSessionService {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    /** Keeps the custom play/pause icon in step with the player. */
+    /** Player commands with seek-next/prev always present (see
+     *  onConnect — the system lockscreen gates Next on these, and
+     *  ExoPlayer drops COMMAND_SEEK_TO_NEXT whenever its window has
+     *  no next item, which killed lockscreen Next under repeat-two
+     *  while Prev kept working). */
+    private static Player.Commands augmentedPlayerCommands(
+            @Nullable Player.Commands base) {
+        return (base != null ? base : new Player.Commands.Builder().build())
+                .buildUpon()
+                .add(Player.COMMAND_SEEK_TO_NEXT)
+                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                .build();
+    }
+
+    /** Session-facing player wrapper: identical to ExoPlayer except
+     *  getAvailableCommands always includes seek-next/prev. This is
+     *  the load-bearing half of the lockscreen-Next fix — Media3
+     *  intersects every controller's available player commands with
+     *  the underlying player's, so publishing COMMAND_SEEK_TO_NEXT
+     *  in onConnect alone is silently intersected away whenever the
+     *  ExoPlayer window has no next item. With the wrapper reporting
+     *  it, the legacy PlaybackState gains ACTION_SKIP_TO_NEXT and
+     *  the system lockscreen/media-center Next stays enabled; the
+     *  tap then lands in onPlayerCommandRequest, which already
+     *  redirects it (repeat-two double-tap / repeat-one restart /
+     *  native-queue advance). Everything else delegates untouched. */
+    private static final class SessionPlayer extends ForwardingPlayer {
+        SessionPlayer(Player player) {
+            super(player);
+        }
+
+        @Override
+        public Player.Commands getAvailableCommands() {
+            return augmentedPlayerCommands(super.getAvailableCommands());
+        }
+    }
+
+    private static SessionCommands allSessionCommands() {
+        return MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(CMD_PREV)
+                .add(CMD_TOGGLE)
+                .add(CMD_NEXT)
+                .add(CMD_ADD)
+                .build();
+    }
+
+    /** Keeps the custom play/pause icon in step with the player, and
+     *  re-publishes the augmented player commands whenever ExoPlayer
+     *  changes its own set (window refill/empty) — otherwise the
+     *  session would push the raw set to controllers and the system
+     *  lockscreen would disable Next again mid-song. */
     private final Player.Listener layoutListener = new Player.Listener() {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             updateCustomLayout(isPlaying);
+        }
+
+        @Override
+        public void onAvailableCommandsChanged(Player.Commands availableCommands) {
+            if (mediaSession == null) return;
+            try {
+                Player.Commands augmented =
+                        augmentedPlayerCommands(availableCommands);
+                for (MediaSession.ControllerInfo controller
+                        : mediaSession.getConnectedControllers()) {
+                    mediaSession.setAvailableCommands(
+                            controller, allSessionCommands(), augmented);
+                }
+            } catch (Throwable ignored) {
+                // A commands refresh must never break playback.
+            }
         }
     };
 
@@ -1762,6 +2024,16 @@ public class FlutePlaybackService extends MediaSessionService {
                                 + match + " on " + reasonName + " transition");
                     }
                 }
+            }
+            // Window refill (2026-12-16): a gapless AUTO/SEEK move
+            // consumed the next slot; with the WebView frozen no
+            // SET_NEXT2 ever refills it and the window shrinks to
+            // count=1 within two songs. Rebuild from the queue
+            // (pointer already aligned above).
+            if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
+                    && mediaItem != null) {
+                refillWindowFromQueue("transition " + reasonName);
             }
             // v1.9.47: heart follows the CURRENT song even with the
             // WebView dead (notification Next / auto-advance).
@@ -2220,6 +2492,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
         }
+        DiagnosticsLog.log("NOTIF", "notification next — advancing to index " + target);
         playQueueEntryAt(target, +1);
     }
 
@@ -2332,6 +2605,7 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     boolean handleNotificationAction(String action) {
+        DiagnosticsLog.log("NOTIF", "notification action received: " + action);
         if (CUSTOM_ACTION_NEXT.equals(action)) {
             onNotificationNext();
             return true;
@@ -2461,7 +2735,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // player build — buildPlayer is also called from onCreate, where
         // a throw would kill the whole process.
         try {
-            mediaSession = new MediaSession.Builder(this, player)
+            mediaSession = new MediaSession.Builder(this, new SessionPlayer(player))
                     .setSessionActivity(sessionActivityPendingIntent())
                     .setCallback(sessionCallback)
                     .build();
@@ -2475,7 +2749,7 @@ public class FlutePlaybackService extends MediaSessionService {
             } catch (Throwable ignored2) {
             }
             try {
-                mediaSession = new MediaSession.Builder(this, player).build();
+                mediaSession = new MediaSession.Builder(this, new SessionPlayer(player)).build();
             } catch (Throwable ignored2) {
                 mediaSession = null;
             }
@@ -2853,6 +3127,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         player.prepare();
                         player.play();
                         DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY \"" + intent.getStringExtra(EXTRA_TITLE) + "\"");
+                        // Window refill (2026-12-16): ACTION_PLAY
+                        // loads a singleton; after a sleep-timer
+                        // stop / boot resume nobody re-sent the
+                        // neighbours, so the window stayed count=1
+                        // and Next fell back to the web. Rebuild
+                        // from the synced queue around this item.
+                        refillWindowFromQueue("ACTION_PLAY");
                     }
                     break;
                 }

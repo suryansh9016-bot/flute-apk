@@ -28,6 +28,10 @@ public class FluteActionReceiver extends BroadcastReceiver {
             case ACTION_ADD: command = "add"; break;
             default: return;
         }
+        // Log parity with the Media3 notification path: a KeepAlive
+        // (YT-fallback/downloaded) Next/Prev tap must be visible in
+        // diagnostics exactly like a native one.
+        DiagnosticsLog.log("NOTIF", "keepalive notification " + command + " tapped");
         if ("add".equals(command)) {
             // v1.8.29: optimistic heart flip, instant feedback;
             // web sync recomputes truthful state behind it.
