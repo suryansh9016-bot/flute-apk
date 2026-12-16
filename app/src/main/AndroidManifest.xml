@@ -129,6 +129,10 @@
                 <action android:name="com.flute.music.ACTION_TOGGLE" />
                 <action android:name="com.flute.music.ACTION_NEXT" />
                 <action android:name="com.flute.music.ACTION_PREV" />
+                <!-- Headphone/Bluetooth buttons for the KeepAlive
+                     (YT/downloaded) session via its
+                     setMediaButtonReceiver PendingIntent. -->
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>
 

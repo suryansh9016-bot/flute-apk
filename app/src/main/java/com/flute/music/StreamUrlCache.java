@@ -31,7 +31,7 @@ import java.util.Map;
 public class StreamUrlCache {
 
     /** Stream URLs stay valid for hours; 15 minutes is safely inside. */
-    public static final long TTL_MS = 15 * 60 * 1000;
+    public static final long TTL_MS = 8 * 60 * 1000;
     private static final int MAX_ENTRIES = 50;
 
     public static class Entry {
@@ -50,7 +50,21 @@ public class StreamUrlCache {
         }
 
         public boolean isExpired(long nowMs) {
-            return nowMs - fetchedAtMs > TTL_MS;
+            if (nowMs - fetchedAtMs > TTL_MS) return true;
+            // googlevideo URLs carry expire=<epoch-seconds>; never hand
+            // out a URL inside its last 90s (2004 source error).
+            try {
+                int i = url.indexOf("expire=");
+                if (i >= 0) {
+                    int j = i + 7, k = j;
+                    while (k < url.length() && Character.isDigit(url.charAt(k))) k++;
+                    if (k > j) {
+                        long expMs = Long.parseLong(url.substring(j, k)) * 1000L;
+                        if (nowMs > expMs - 90_000) return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            return false;
         }
     }
 

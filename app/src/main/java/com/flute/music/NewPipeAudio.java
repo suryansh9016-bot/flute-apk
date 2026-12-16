@@ -28,8 +28,11 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * v1.6: ad-free native audio via NewPipeExtractor.
@@ -56,11 +59,41 @@ public class NewPipeAudio {
     private static final String USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
 
-    private static final int CONNECT_TIMEOUT_MS = 10000;
-    private static final int READ_TIMEOUT_MS = 15000;
+    private static final int CONNECT_TIMEOUT_MS = 6000;
+    private static final int READ_TIMEOUT_MS = 8000;
 
     private static volatile boolean initialized = false;
-    private static final ExecutorService executor = Executors.newCachedThreadPool();
+    // 2026-12-16 load-speed fix: was an unbounded cached pool with NO
+    // in-flight dedupe — window refill + web neighbour hints + prewarm
+    // + the actual play could all extract the SAME videoId in parallel
+    // (and 3 neighbours at once), competing for bandwidth/CPU while the
+    // tapped song waited. Now: 3 threads, urgent (play/advance/retry)
+    // jumps ahead of background (neighbour/prewarm), and concurrent
+    // requests for one videoId share ONE extraction.
+    private static final AtomicLong SEQ = new AtomicLong();
+    private static class Task implements Runnable, Comparable<Task> {
+        final int priority; // 0 urgent, 1 background
+        final long seq = SEQ.incrementAndGet();
+        final Runnable body;
+        Task(int priority, Runnable body) { this.priority = priority; this.body = body; }
+        public void run() { body.run(); }
+        public int compareTo(Task o) {
+            int p = Integer.compare(priority, o.priority);
+            return p != 0 ? p : Long.compare(seq, o.seq);
+        }
+    }
+    private static final ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            3, 3, 30, TimeUnit.SECONDS, new PriorityBlockingQueue<Runnable>());
+    private static final ConcurrentHashMap<String, List<AudioCallback>> IN_FLIGHT =
+            new ConcurrentHashMap<>();
+    /** videoIds whose last stream URL 403'd (2004): next extraction
+     *  prefers the alternate format (m4a) instead of re-picking the
+     *  same opus URL shape that just failed. Consumed on use. */
+    private static final java.util.Set<String> ALTERNATE_NEXT =
+            ConcurrentHashMap.newKeySet();
+    public static void markStreamFailed(String videoId) {
+        if (videoId != null && !videoId.isEmpty()) ALTERNATE_NEXT.add(videoId);
+    }
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public static class AudioResult {
@@ -138,7 +171,20 @@ public class NewPipeAudio {
      * Runs on a background thread; the callback fires on the main thread.
      */
     public static void extractAudio(final String videoId, final AudioCallback cb) {
-        executor.execute(() -> {
+        extractAudio(videoId, cb, true);
+    }
+
+    public static void extractAudio(final String videoId, final AudioCallback cb,
+                                    boolean urgent) {
+        List<AudioCallback> waiters = new ArrayList<>();
+        waiters.add(cb);
+        List<AudioCallback> existing = IN_FLIGHT.putIfAbsent(videoId, waiters);
+        if (existing != null) {
+            synchronized (existing) { existing.add(cb); }
+            return; // joined the in-flight extraction for this videoId
+        }
+        final boolean alternate = ALTERNATE_NEXT.remove(videoId);
+        executor.execute(new Task(urgent ? 0 : 1, () -> {
             AudioResult out = new AudioResult();
             try {
                 if (!initialized) init();
@@ -163,6 +209,12 @@ public class NewPipeAudio {
                                         a.getItag(), mimeOf(a));
                                 int rb = InnerTubeClient.formatRank(
                                         b.getItag(), mimeOf(b));
+                                if (alternate) {
+                                    // 140 (m4a) first, then 251, rest as-is:
+                                    // the opus URL shape just 403'd.
+                                    ra = ra == 1 ? 0 : ra == 0 ? 1 : ra;
+                                    rb = rb == 1 ? 0 : rb == 0 ? 1 : rb;
+                                }
                                 if (ra != rb) return Integer.compare(ra, rb);
                                 return Long.compare(b.getBitrate(), a.getBitrate());
                             }
@@ -203,8 +255,16 @@ public class NewPipeAudio {
                 Log.w(TAG, "extractAudio " + videoId + " failed", e);
             }
             final AudioResult fOut = out;
-            mainHandler.post(() -> cb.onResult(fOut));
-        });
+            mainHandler.post(() -> {
+                List<AudioCallback> cbs = IN_FLIGHT.remove(videoId);
+                if (cbs == null) { cb.onResult(fOut); return; }
+                List<AudioCallback> copy;
+                synchronized (cbs) { copy = new ArrayList<>(cbs); }
+                for (AudioCallback c : copy) {
+                    try { c.onResult(fOut); } catch (Throwable ignored) {}
+                }
+            });
+        }));
     }
 
     private static String mimeOf(AudioStream s) {

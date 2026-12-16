@@ -524,6 +524,15 @@ public class FluteBridge {
      *  always runs on the main thread, exactly like
      *  NewPipeAudio.extractAudio's own contract. */
     private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb) {
+        resolveAudio(videoId, cb, true);
+    }
+
+    private void resolveAudioBg(final String videoId, final NewPipeAudio.AudioCallback cb) {
+        resolveAudio(videoId, cb, false);
+    }
+
+    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
+                              boolean urgent) {
         // Audit fix (item 12): a fully-downloaded track resolves
         // from disk (stored URL + videoId cache key) with no
         // extraction — neighbour pre-resolve / play work offline.
@@ -563,7 +572,7 @@ public class FluteBridge {
                         result.mimeType, result.formatName);
             }
             cb.onResult(result);
-        });
+        }, urgent);
     }
 
     @JavascriptInterface
@@ -723,7 +732,7 @@ public class FluteBridge {
             sCacheWaiters.put(videoId, list);
         }
         DiagnosticsLog.log("CACHE", "download start \"" + title + "\" (" + videoId + ")");
-        resolveAudio(videoId, result -> {
+        resolveAudioBg(videoId, result -> {
             if (result.url == null || result.url.isEmpty()) {
                 String err = result.error == null || result.error.isEmpty()
                         ? "extraction failed" : result.error;
@@ -957,7 +966,7 @@ public class FluteBridge {
     public void setNativeNextTrack(final String videoId, final String title, final String artist,
                                    final String artworkUrl, final long durationMs, final String instanceId) {
         final long gen = nextGen.incrementAndGet();
-        resolveAudio(videoId, result -> {
+        resolveAudioBg(videoId, result -> {
             if (gen != nextGen.get()) {
                 DiagnosticsLog.log("ENGINE", "stale SET_NEXT discarded for \"" + videoId + "\"");
                 return;
@@ -979,7 +988,7 @@ public class FluteBridge {
     public void setNativePrevTrack(final String videoId, final String title, final String artist,
                                    final String artworkUrl, final long durationMs, final String instanceId) {
         final long gen = prevGen.incrementAndGet();
-        resolveAudio(videoId, result -> {
+        resolveAudioBg(videoId, result -> {
             if (gen != prevGen.get()) {
                 DiagnosticsLog.log("ENGINE", "stale SET_PREV discarded for \"" + videoId + "\"");
                 return;
@@ -1000,7 +1009,7 @@ public class FluteBridge {
     public void setNativeNext2Track(final String videoId, final String title, final String artist,
                                     final String artworkUrl, final long durationMs, final String instanceId) {
         final long gen = next2Gen.incrementAndGet();
-        resolveAudio(videoId, result -> {
+        resolveAudioBg(videoId, result -> {
             if (gen != next2Gen.get()) {
                 DiagnosticsLog.log("ENGINE", "stale SET_NEXT2 discarded for \"" + videoId + "\"");
                 return;

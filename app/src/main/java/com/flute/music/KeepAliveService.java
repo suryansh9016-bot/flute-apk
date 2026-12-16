@@ -87,6 +87,9 @@ public class KeepAliveService extends Service {
      *  starting the service just to recolour would post a stray
      *  placeholder notification. */
     private static volatile boolean sRunning = false;
+    /** Mirror of isPlaying for FluteActionReceiver media-button
+     *  PLAY/PAUSE disambiguation (headphone buttons). */
+    static volatile boolean sPlaying = false;
 
     public static void refreshHeart(Context ctx) {
         if (!sRunning) return;
@@ -349,6 +352,8 @@ public class KeepAliveService extends Service {
                     hasActiveCard = true;
                     sRunning = true;
                     isPlaying = true;
+                    sPlaying = true;
+                    startReassert();
                     setSessionMetadata();
                     setSessionPlaybackState();
                     requestAudioFocus();
@@ -420,6 +425,8 @@ public class KeepAliveService extends Service {
         // Item 19: no zombie card / stale running flag after stop.
         hasActiveCard = false;
         sRunning = false;
+        sPlaying = false;
+        stopReassert();
         try {
             releaseWakeLock();
         } catch (Throwable ignored) {
@@ -476,7 +483,36 @@ public class KeepAliveService extends Service {
         if (mediaSession != null) return;
         try {
             mediaSession = new MediaSessionCompat(this, "Flute");
+            // Headphone/Bluetooth buttons (2026-12-16: lockscreen
+            // worked, headphone buttons dead). Lockscreen uses the
+            // notification PendingIntents; headphone buttons go to
+            // the TOP media session — in YT mode the WebView/YT
+            // iframe session (it owns audio focus) wins that spot
+            // and its handlers are dead. Two defences: (1) an
+            // explicit media-button receiver so a button targeted
+            // at this session lands in FluteActionReceiver (same
+            // handler as the lockscreen buttons), (2) periodic
+            // re-assert while playing (see reassertRunnable) so
+            // this session stays most-recent/top.
+            try {
+                Intent mb = new Intent(Intent.ACTION_MEDIA_BUTTON);
+                mb.setClass(this, FluteActionReceiver.class);
+                int mbFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // System fills in EXTRA_KEY_EVENT — must be mutable.
+                    mbFlags |= PendingIntent.FLAG_MUTABLE;
+                }
+                mediaSession.setMediaButtonReceiver(
+                        PendingIntent.getBroadcast(this, 7, mb, mbFlags));
+            } catch (Throwable ignored) {
+            }
             mediaSession.setCallback(new MediaSessionCompat.Callback() {
+                @Override
+                public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
+                    DiagnosticsLog.log("NOTIF", "keepalive session media button event");
+                    return super.onMediaButtonEvent(mediaButtonIntent);
+                }
+
                 @Override
                 public void onPlay() {
                     // Only toggle when we are actually paused — the web
@@ -492,11 +528,13 @@ public class KeepAliveService extends Service {
 
                 @Override
                 public void onSkipToNext() {
+                    DiagnosticsLog.log("NOTIF", "keepalive session next (headphone/system)");
                     sendSessionCommand("next");
                 }
 
                 @Override
                 public void onSkipToPrevious() {
+                    DiagnosticsLog.log("NOTIF", "keepalive session prev (headphone/system)");
                     sendSessionCommand("prev");
                 }
             });
@@ -512,15 +550,53 @@ public class KeepAliveService extends Service {
         }
     }
 
+    /** While YT/downloaded playback runs, re-assert this session
+     *  as active + playing every 15s so headphone/Bluetooth media
+     *  buttons keep targeting it instead of the WebView/YT iframe
+     *  session (which owns audio focus in this mode and swallows
+     *  buttons). Cheap: two binder calls, no notification repost. */
+    private final Runnable reassertRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (mediaSession != null && hasActiveCard && isPlaying) {
+                    mediaSession.setActive(true);
+                    setSessionPlaybackState();
+                    mainHandler.postDelayed(this, 15000);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private void startReassert() {
+        try {
+            mainHandler.removeCallbacks(reassertRunnable);
+            mainHandler.postDelayed(reassertRunnable, 15000);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void stopReassert() {
+        try {
+            mainHandler.removeCallbacks(reassertRunnable);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Pause/resume: session state + wake lock + focus + notification. */
     private void setPlaying(boolean playing) {
         try {
             isPlaying = playing;
+            sPlaying = playing;
             setSessionPlaybackState();
             if (playing) {
+                if (mediaSession != null) mediaSession.setActive(true);
+                startReassert();
                 requestAudioFocus();
                 acquireWakeLock();
             } else {
+                stopReassert();
                 releaseWakeLock();
                 abandonAudioFocus();
             }

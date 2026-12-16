@@ -3,6 +3,7 @@ package com.flute.music;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.view.KeyEvent;
 
 /**
  * Receives the Prev / Play-Pause / Next buttons on the keep-alive
@@ -20,6 +21,38 @@ public class FluteActionReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) return;
+        // Headphone/Bluetooth media buttons targeted at the
+        // KeepAlive session (setMediaButtonReceiver there). Same
+        // commands as the lockscreen/notification buttons below.
+        if (Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
+            KeyEvent key = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+            if (key == null || key.getAction() != KeyEvent.ACTION_DOWN) return;
+            String cmd;
+            switch (key.getKeyCode()) {
+                case KeyEvent.KEYCODE_MEDIA_NEXT: cmd = "next"; break;
+                case KeyEvent.KEYCODE_MEDIA_PREVIOUS: cmd = "prev"; break;
+                case KeyEvent.KEYCODE_MEDIA_PLAY:
+                    if (KeepAliveService.sPlaying) return;
+                    cmd = "toggle"; break;
+                case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                case KeyEvent.KEYCODE_MEDIA_STOP:
+                    if (!KeepAliveService.sPlaying) return;
+                    cmd = "toggle"; break;
+                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                case KeyEvent.KEYCODE_HEADSETHOOK:
+                    cmd = "toggle"; break;
+                default: return;
+            }
+            DiagnosticsLog.log("NOTIF", "headphone media button " + cmd
+                    + " (keycode " + key.getKeyCode() + ")");
+            MainActivity act = MainActivity.getCurrent();
+            if (act != null) {
+                act.onNotificationAction(cmd);
+            } else {
+                FlutePlaybackService.queueWebCommandAndRelaunch(context, cmd);
+            }
+            return;
+        }
         String command;
         switch (intent.getAction()) {
             case ACTION_TOGGLE: command = "toggle"; break;

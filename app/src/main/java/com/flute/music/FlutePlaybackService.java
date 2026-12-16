@@ -878,10 +878,15 @@ public class FlutePlaybackService extends MediaSessionService {
 
     private void resolveQueueStream(final String videoId,
                                     final NewPipeAudio.AudioCallback cb) {
-        resolveQueueStream(videoId, false, cb);
+        resolveQueueStream(videoId, false, true, cb);
     }
 
-    private void resolveQueueStream(final String videoId, boolean forceFresh,
+    private void resolveQueueStreamBg(final String videoId,
+                                      final NewPipeAudio.AudioCallback cb) {
+        resolveQueueStream(videoId, false, false, cb);
+    }
+
+    private void resolveQueueStream(final String videoId, boolean forceFresh, boolean urgent,
                                     final NewPipeAudio.AudioCallback cb) {
         // Item 12: downloaded tracks advance from disk first —
         // before the stream-URL cache (which can hold a stale,
@@ -900,6 +905,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // Item 8 retry: never reuse the cached URL that just
             // failed / went stale — extract fresh.
             StreamUrlCache.invalidate(videoId);
+            NewPipeAudio.markStreamFailed(videoId);
         } else {
             StreamUrlCache.Entry cached = StreamUrlCache.get(videoId);
             if (cached != null) {
@@ -920,7 +926,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         result.mimeType, result.formatName);
             }
             cb.onResult(result);
-        });
+        }, urgent);
     }
 
     /** v1.8.14 fix: first PLAYABLE index at-or-after `start`,
@@ -1060,7 +1066,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (sPendingAdvanceIndex == playableIndex) {
                         sPendingAdvanceAtMs = System.currentTimeMillis();
                     }
-                    resolveQueueStream(videoId, true, retry -> onAdvanceResolved(
+                    resolveQueueStream(videoId, true, true, retry -> onAdvanceResolved(
                             entry, playableIndex, step, skipsLeft, true, gen, retry));
                     return;
                 }
@@ -1176,7 +1182,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     StreamUrlCache.put(videoId, result.url, result.bitrate,
                             result.mimeType, result.formatName);
                 }
-            });
+            }, false);
         } catch (Throwable ignored) {
         }
     }
@@ -1297,7 +1303,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 && System.currentTimeMillis() - failedAt < WINDOW_REFILL_RETRY_MS) return;
         String flightKey = slot + "|" + currentMediaId + "|" + expectedId;
         if (!sWindowRefillInFlight.add(flightKey)) return;
-        resolveQueueStream(videoId, result -> {
+        resolveQueueStreamBg(videoId, result -> {
             sWindowRefillInFlight.remove(flightKey);
             try {
                 if (result == null || result.url == null || result.url.isEmpty()) {
@@ -2738,7 +2744,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // (that is the queued prev item's job — a common
                 // misreading of this API, corrected here).
                 .setLoadControl(new DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(15_000, 180_000, 1_000, 2_000)
+                        .setBufferDurationsMs(15_000, 180_000, 500, 1_000)
                         .setBackBuffer(30_000, true)
                         .build())
                 .setAudioAttributes(
@@ -2803,6 +2809,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 String vid = videoIdOf(player.getCurrentMediaItem().mediaId);
                 if (vid != null && !vid.isEmpty()) {
                     StreamUrlCache.invalidate(vid);
+                    NewPipeAudio.markStreamFailed(vid);
                     long now = System.currentTimeMillis();
                     Long last = sErrorRetryAt.get(vid);
                     if (last == null || now - last > 120_000) {
