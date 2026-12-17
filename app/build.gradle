@@ -38,8 +38,8 @@ android {
         // v1.6: native audio engine switches to NewPipeExtractor +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 58
-        versionName "1.8.40"
+        versionCode 59
+        versionName "1.8.41"
     }
 
     signingConfigs {
@@ -118,4 +118,10 @@ dependencies {
     // ExoPlayer, so there are no pre-roll ads and no 1-second
     // YT.Player auto-pause. JitPack repo is in settings.gradle.
     implementation 'com.github.TeamNewPipe:NewPipeExtractor:v0.27.1'
+    // Broadcast notifications (2026-12-17): FCM topic flute_all.
+    // 24.0.3 pairs with compileSdk 34. No google-services plugin
+    // yet — FluteApplication inits Firebase manually, guarded;
+    // add google-services.json + plugin when the Android app is
+    // registered in Firebase console (checklist).
+    implementation 'com.google.firebase:firebase-messaging:24.0.3'
 }

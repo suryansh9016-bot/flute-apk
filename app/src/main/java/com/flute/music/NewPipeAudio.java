@@ -272,6 +272,9 @@ public class NewPipeAudio {
          *  and its itag — logged with the choice reason. */
         public String formatClass = "";
         public int itag = 0;
+        /** Extractor-known song duration (GMFU 000 fix): metadata
+         *  duration is often 0 for radio picks, extraction knows. */
+        public long durationSec = 0;
         public String error = "";
     }
 
@@ -434,6 +437,7 @@ public class NewPipeAudio {
                         Object dur = info.getClass().getMethod("getDuration").invoke(info);
                         Object up = info.getClass().getMethod("getUploaderName").invoke(info);
                         long durSec = dur instanceof Number ? ((Number) dur).longValue() : 0;
+                        if (durSec > 0) out.durationSec = durSec;
                         DiagnosticsLog.log("ADGUARD", "extraction identity \"" + videoId
                                 + "\": \"" + name + "\" by " + up + " (" + durSec + "s)");
                         if (durSec > 0 && durSec < 50) {

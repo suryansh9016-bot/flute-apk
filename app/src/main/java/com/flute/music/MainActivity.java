@@ -3,6 +3,7 @@ package com.flute.music;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -243,6 +244,7 @@ public class MainActivity extends Activity {
      *  through FluteBridge.getLastCrash(). */
     static final String CRASH_PREFS = "flute_crash";
     static final String CRASH_KEY = "flute_last_crash";
+    private static boolean crashCatcherInstalled = false;
 
     /**
      * Crash catcher (2026-12-04): the app kept dying on song tap on the
@@ -254,8 +256,17 @@ public class MainActivity extends Activity {
      * default handler so the app still dies visibly. It must never
      * itself throw: everything is wrapped, and a failed save just means
      * no report, never a second crash.
+     *
+     * Static + idempotent (2026-12-17): FluteApplication installs it
+     * at process start so cold starts that never create MainActivity
+     * (FCM wake, media-button resumption, playback service) still
+     * leave a crash report; MainActivity.onCreate calls it again as
+     * a no-op. The guard stops handler-chaining onto itself.
      */
-    private void installCrashCatcher() {
+    static synchronized void installCrashCatcher(Context context) {
+        if (crashCatcherInstalled || context == null) return;
+        crashCatcherInstalled = true;
+        final Context appContext = context.getApplicationContext();
         try {
             final Thread.UncaughtExceptionHandler prev =
                     Thread.getDefaultUncaughtExceptionHandler();
@@ -281,7 +292,7 @@ public class MainActivity extends Activity {
                             + sw.toString();
                     if (trace.length() > 12000) trace = trace.substring(0, 12000);
                     try {
-                        getSharedPreferences(CRASH_PREFS, MODE_PRIVATE)
+                        appContext.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
                                 .edit().putString(CRASH_KEY, trace).commit();
                     } catch (Throwable ignored) {
                     }
@@ -440,7 +451,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        installCrashCatcher();
+        installCrashCatcher(this);
         // v1.6: NewPipeExtractor for ad-free native audio. Guarded — a
         // failed init must never block launch; extraction just reports
         // failure later and the web falls back to the YT.Player path.
@@ -582,6 +593,26 @@ public class MainActivity extends Activity {
         // plays through <audio> as before.
         fluteBridge = new FluteBridge(this);
         webView.addJavascriptInterface(fluteBridge, "FluteNative");
+
+        // Direct-download escape hatch (2026-12-17): the update
+        // banner's Direct download link bypasses the bridge
+        // updater; hand .apk downloads to DownloadManager so the
+        // WebView does not navigate to a blank page. User taps
+        // the downloaded file to install.
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            try {
+                android.app.DownloadManager.Request req =
+                        new android.app.DownloadManager.Request(android.net.Uri.parse(url));
+                req.setMimeType("application/vnd.android.package-archive");
+                req.setNotificationVisibility(
+                        android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(
+                        android.os.Environment.DIRECTORY_DOWNLOADS, "flute-latest.apk");
+                android.app.DownloadManager dm = (android.app.DownloadManager)
+                        getSystemService(android.content.Context.DOWNLOAD_SERVICE);
+                if (dm != null) dm.enqueue(req);
+            } catch (Throwable ignored) {}
+        });
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -1162,10 +1193,17 @@ public class MainActivity extends Activity {
         // progress loop — a dead controller throws here, and a throw in
         // the Runnable kills the main thread. Never throw.
         try {
-            if (mediaController == null || !mediaController.isPlaying()) return;
-            long pos = mediaController.getCurrentPosition();
+            if (mediaController == null) return;
             long dur = mediaController.getDuration();
             if (dur == C.TIME_UNSET) dur = 0;
+            if (!mediaController.isPlaying()) {
+                // GMFU 000: duration must land while buffering/paused
+                // too — progress ticks only ran while playing, so a
+                // metadata-duration-0 song sat at 0:00/0:00.
+                if (dur > 0) callJs("window.__fluteNativeDuration && window.__fluteNativeDuration(" + dur + ")");
+                return;
+            }
+            long pos = mediaController.getCurrentPosition();
             callJs("window.__fluteNativeProgress && window.__fluteNativeProgress("
                     + pos + "," + dur + ")");
         } catch (Exception ignored) {

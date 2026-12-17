@@ -41,6 +41,7 @@
     </queries>
 
     <application
+        android:name=".FluteApplication"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -167,6 +168,30 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Broadcast notifications via FCM topic flute_all
+             (2026-12-17). Not exported; Firebase delivers here
+             even when the app is killed. This is NOT a media
+             button receiver — MEDIA_BUTTON count stays 1. -->
+        <service
+            android:name=".FluteMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Killed-app FCM notification payloads are posted by the
+             system, not FluteMessagingService: point them at the
+             announcements channel (created in FluteApplication) and
+             the note icon, instead of FCM's fallback channel/icon.
+             Media card channels/design untouched. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="flute_broadcast_v1" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_note" />
 
     </application>
 

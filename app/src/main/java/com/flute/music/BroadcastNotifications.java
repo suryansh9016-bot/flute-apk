@@ -1,0 +1,105 @@
+package com.flute.music;
+
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+
+/**
+ * Broadcast notifications (owner -> all Flute users, 2026-12-17).
+ * One helper for both delivery paths: the Firestore listener in
+ * the WebView (FluteBridge.showBroadcastNotification, app alive)
+ * and FCM topic flute_all (FluteMessagingService, app killed).
+ * Separate channel from the media card (flute_media_playback_v2 /
+ * flute_media_silent_v3) — media notification design, buttons and
+ * channels are untouched. Tap opens Flute.
+ */
+final class BroadcastNotifications {
+
+    static final String CHANNEL_ID = "flute_broadcast_v1";
+    static final String TOPIC = "flute_all";
+
+    private BroadcastNotifications() {}
+
+    /**
+     * Create the announcements channel up front (FluteApplication).
+     * The manifest points FCM's default_notification_channel_id at
+     * this channel, but FCM only honours that if the channel already
+     * exists when a killed-app notification lands — otherwise it
+     * falls back to FCM's own "Miscellaneous" channel, which the
+     * user cannot control from Flute's announcement toggle.
+     */
+    static void ensureChannel(Context ctx) {
+        try {
+            if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            NotificationManager nm = (NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null || nm.getNotificationChannel(CHANNEL_ID) != null) return;
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "Flute announcements",
+                    NotificationManager.IMPORTANCE_DEFAULT);
+            ch.setDescription("Updates and announcements from Flute");
+            nm.createNotificationChannel(ch);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void show(Context ctx, String title, String body) {
+        try {
+            if (ctx == null) return;
+            String t = (title == null || title.trim().isEmpty()) ? "Flute" : title.trim();
+            String b = body == null ? "" : body.trim();
+            NotificationManager nm = (NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            ensureChannel(ctx);
+            // Honest diagnostics: notify() silently no-ops when the
+            // user denied POST_NOTIFICATIONS or turned the channel
+            // off — log that instead of a fake "notification shown".
+            if (!NotificationManagerCompat.from(ctx).areNotificationsEnabled()) {
+                DiagnosticsLog.log("BROADCAST",
+                        "notification NOT shown (notifications off for Flute): \"" + t + "\"");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = nm.getNotificationChannel(CHANNEL_ID);
+                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    DiagnosticsLog.log("BROADCAST",
+                            "notification NOT shown (announcements channel off): \"" + t + "\"");
+                    return;
+                }
+            }
+            Intent open = new Intent(ctx, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent pi = PendingIntent.getActivity(
+                    ctx, 9101, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_note)
+                    .setContentTitle(t)
+                    .setContentText(b)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(b))
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT);
+            // Stable id per message so a re-delivery replaces, not
+            // stacks. Wide range: % 500 collided different broadcasts
+            // into each other (unread one silently replaced) far too
+            // often; media card id 1001 stays far away either way.
+            int id = 9200 + Math.abs((t + "|" + b).hashCode() % 100000);
+            nm.notify(id, builder.build());
+            DiagnosticsLog.log("BROADCAST", "notification shown: \"" + t + "\"");
+        } catch (Throwable e) {
+            try {
+                DiagnosticsLog.log("BROADCAST", "notification failed: " + e);
+            } catch (Throwable ignored) {}
+        }
+    }
+}

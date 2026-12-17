@@ -138,9 +138,9 @@ public class FluteBridge {
     @JavascriptInterface
     public String getLastCrash() {
         try {
-            MainActivity a = activityRef.get();
-            if (a == null) return "";
-            return a.getSharedPreferences(MainActivity.CRASH_PREFS,
+            // appContext, not activityRef: a GC'd activity must not
+            // make a real crash report read as "no crash recorded".
+            return appContext.getSharedPreferences(MainActivity.CRASH_PREFS,
                     android.content.Context.MODE_PRIVATE)
                     .getString(MainActivity.CRASH_KEY, "");
         } catch (Exception ignored) {
@@ -152,11 +152,29 @@ public class FluteBridge {
     @JavascriptInterface
     public void clearLastCrash() {
         try {
-            MainActivity a = activityRef.get();
-            if (a == null) return;
-            a.getSharedPreferences(MainActivity.CRASH_PREFS,
+            // appContext, not activityRef: Clear must stick even if
+            // the activity was GC'd (else the report resurrects).
+            appContext.getSharedPreferences(MainActivity.CRASH_PREFS,
                     android.content.Context.MODE_PRIVATE)
                     .edit().remove(MainActivity.CRASH_KEY).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Broadcast notification from the web Firestore listener
+     * (2026-12-17): owner sends, every app-alive user gets a real
+     * Android notification on the flute_broadcast_v1 channel.
+     * Media card/channels untouched. Old APKs lack this method;
+     * the web listener falls back to the in-app banner there.
+     */
+    @JavascriptInterface
+    public void showBroadcastNotification(String title, String body) {
+        try {
+            // appContext, not activityRef: the broadcast must land
+            // even when the activity is gone but the WebView/process
+            // (and its Firestore listener) is still alive.
+            BroadcastNotifications.show(appContext, title, body);
         } catch (Exception ignored) {
         }
     }
@@ -842,6 +860,9 @@ public class FluteBridge {
                     // from Diagnostics that the original voice won.
                     out.put("audioTrack", result.audioTrackName == null ? "" : result.audioTrackName);
                     out.put("audioTrackType", result.audioTrackType == null ? "" : result.audioTrackType);
+                    long knownDurationMs = durationMs > 0 ? durationMs
+                            : (result.durationSec > 0 ? result.durationSec * 1000 : 0);
+                    out.put("durationMs", knownDurationMs);
                     DiagnosticsLog.log("ENGINE", "NewPipe OK: " + (result.formatName == null ? "" : result.formatName)
                             + " bitrate=" + result.bitrate
                             + " track=" + (result.audioTrackName == null ? "" : result.audioTrackName)
@@ -852,7 +873,7 @@ public class FluteBridge {
                     MainActivity a = activityRef.get();
                     if (a != null) {
                         a.playNative(result.url, title, artist, artworkUrl,
-                                durationMs, videoId);
+                                knownDurationMs, videoId);
                     }
                 } else {
                     out.put("ok", false);
@@ -2309,7 +2330,19 @@ public class FluteBridge {
         sUpdateExecutor.execute(() -> {
             File apk = downloadedApkFile(appContext);
             if (apk == null || !apk.exists()) {
-                sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
+                // Old APKs (<=1.8.30) could delete the partial file
+                // via progress poll; never dead-end: re-download fresh
+                // from stored URL automatically.
+                String url = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                        .getString(KEY_UPDATE_URL, null);
+                DiagnosticsLog.log("UPDATE", "install tapped but downloaded APK missing — auto re-download");
+                if (url != null && !sUpdateDownloadInFlight) {
+                    updateDownloadUrl = url;
+                    sendUpdateResult("downloading", null);
+                    mainHandler.post(() -> startApkDownload(appContext, url));
+                } else {
+                    sendUpdateResult("failed", "The downloaded update is gone. Tap Install now to download it again.");
+                }
                 return;
             }
             if (!isValidUpdateApk(appContext, apk)) {
