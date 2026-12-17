@@ -114,6 +114,15 @@ public class MainActivity extends Activity {
     private String pendingSpotifyUrl = null;
     private String pendingSpotifyTracksJson = null;
 
+    /** Engagement notifications: true while the activity is started
+     *  (on screen / unlocked). An alarm due while Flute is on screen
+     *  defers instead of interrupting (EngagementNotifications). */
+    private static volatile boolean sForeground = false;
+
+    static boolean isForeground() {
+        return sForeground;
+    }
+
     /** Android 13+ (targetSdk 34): notifications are off by default for a
      *  fresh install until the user grants POST_NOTIFICATIONS. Without it
      *  the KeepAlive foreground service still runs, but its notification
@@ -646,6 +655,7 @@ public class MainActivity extends Activity {
                     hideOfflineView();
                 }
                 deliverPendingSpotifyImports();
+                deliverPendingEngagementTap();
                 // v1.8.13 (BUG 1): a lockscreen command that arrived
                 // while the activity was gone was queued in the
                 // service — deliver it now that the web handlers
@@ -1200,7 +1210,18 @@ public class MainActivity extends Activity {
                 // GMFU 000: duration must land while buffering/paused
                 // too — progress ticks only ran while playing, so a
                 // metadata-duration-0 song sat at 0:00/0:00.
-                if (dur > 0) callJs("window.__fluteNativeDuration && window.__fluteNativeDuration(" + dur + ")");
+                // Duration WITH its videoId (2026-12-17 Some
+                // Nights): the bare duration of the PREVIOUS song
+                // (Let Me Go 220s) was adopted by the tapped song
+                // whose metadata duration was 0. Web now only
+                // accepts a duration naming its current song.
+                if (dur > 0) {
+                    MediaItem item = mediaController.getCurrentMediaItem();
+                    String vid = item != null && item.mediaId != null
+                            ? FlutePlaybackService.videoIdOf(item.mediaId) : "";
+                    callJs("window.__fluteNativeDuration && window.__fluteNativeDuration("
+                            + dur + ", '" + vid + "')");
+                }
                 return;
             }
             long pos = mediaController.getCurrentPosition();
@@ -1296,6 +1317,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Nudge the web manager to consume a stored engagement tap.
+     *  Safe before the page is ready: the payload stays in prefs
+     *  and onPageFinished nudges again. */
+    private void deliverPendingEngagementTap() {
+        try {
+            if (!pageReady) return;
+            if (EngagementNotifications.hasPendingTap(this)) {
+                callJs("window.__fluteEngagementTap && window.__fluteEngagementTap()");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static String jsSingleQuoted(String s) {
         if (s == null) return "''";
         return "'" + s.replace("\\", "\\\\").replace("'", "\\'")
@@ -1310,6 +1344,19 @@ public class MainActivity extends Activity {
     private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
         try {
+            // Engagement notification tap: store the payload where
+            // the web manager can consume it once the page exists
+            // (cold start) or immediately (warm, via callJs). The
+            // extra is removed so a recreate cannot replay it.
+            String engagementPayload =
+                    intent.getStringExtra(EngagementNotifications.EXTRA_PAYLOAD);
+            if (engagementPayload != null && !engagementPayload.isEmpty()) {
+                intent.removeExtra(EngagementNotifications.EXTRA_PAYLOAD);
+                EngagementNotifications.storePendingTap(this, engagementPayload);
+                DiagnosticsLog.log("ENGAGE", "notification tap received");
+                deliverPendingEngagementTap();
+                return;
+            }
             String action = intent.getAction();
             if (Intent.ACTION_SEND.equals(action)
                     && "text/plain".equals(intent.getType())) {
@@ -1384,6 +1431,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        sForeground = true;
         // Reconnect after the app was stopped (e.g. screen locked and then
         // unlocked): v1.8.13 onStop no longer disconnects the controller
         // at all, but a destroyed activity still needs a fresh bind here.
@@ -1415,6 +1463,7 @@ public class MainActivity extends Activity {
         // drain any queued lockscreen command here too (pageReady
         // guards it: the page must already be loaded).
         drainPendingNativeCommand();
+        deliverPendingEngagementTap();
         // v1.8.15 (BUG 3): returning from the installer (cancelled)
         // or from a backgrounded download — offer Install again
         // instead of leaving the update card stuck on "Opening
@@ -1431,6 +1480,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        sForeground = false;
         // v1.8.13 (BUG 1): NEVER disconnect the controller on lock.
         // The v1.8.3 rule kept it only while sNativePlaying was true,
         // but that flag is false during the ~1s extraction window, so

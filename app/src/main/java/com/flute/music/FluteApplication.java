@@ -35,6 +35,11 @@ public class FluteApplication extends Application {
         // Announcements channel must exist before any killed-app
         // FCM notification lands (manifest default channel id).
         BroadcastNotifications.ensureChannel(this);
+        // Engagement reminders: channel up front + re-arm any stored
+        // alarms (covers update/reinstall paths BOOT_COMPLETED
+        // misses). Guarded inside; never blocks app start.
+        EngagementNotifications.ensureChannel(this);
+        EngagementNotifications.rearm(this);
         try {
             if (FirebaseApp.getApps(this).isEmpty()) {
                 FirebaseOptions options = new FirebaseOptions.Builder()

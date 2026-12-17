@@ -99,6 +99,13 @@ public class NewPipeAudio {
         Task task;
         boolean queued;
         boolean started;
+        /** Audit Part B: an urgent joiner upgrades a queued
+         *  background extraction — format preference is decided
+         *  at run time from this, not the creator's captured
+         *  urgent flag (a tap joining a neighbour pre-resolve
+         *  otherwise got background global-dead avoidance and
+         *  no both-dead alternation). */
+        volatile boolean urgentRequested;
         boolean done;
         AudioResult result;
         Runnable watchdog;
@@ -256,6 +263,18 @@ public class NewPipeAudio {
     public static void markStreamFailed(String videoId) {
         markStreamFailed(videoId, "", false);
     }
+
+    /** Audit Part B: record the format actually PLAYED after an
+     *  instant-alternate swap — extraction had stamped the
+     *  pre-swap class, so the next both-dead retry alternated
+     *  away from the wrong class and re-picked the just-failed
+     *  alternate. */
+    public static void noteChosenFormat(String videoId, String formatClass) {
+        if (videoId == null || videoId.isEmpty()
+                || formatClass == null || formatClass.isEmpty()) return;
+        if (LAST_CHOSEN_FORMAT.size() > 256) LAST_CHOSEN_FORMAT.clear();
+        LAST_CHOSEN_FORMAT.put(videoId, formatClass);
+    }
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public static class AudioResult {
@@ -275,6 +294,16 @@ public class NewPipeAudio {
         /** Extractor-known song duration (GMFU 000 fix): metadata
          *  duration is often 0 for radio picks, extraction knows. */
         public long durationSec = 0;
+        /** Best stream of the OTHER format class from the SAME
+         *  extraction (2026-12-17 Some Nights 15s loop): a 2004
+         *  retry can play this instantly instead of paying a
+         *  second ~2s extraction for the alternate format. */
+        public String alternateUrl = "";
+        public long alternateBitrate = 0;
+        public String alternateMimeType = "";
+        public String alternateFormatName = "";
+        public String alternateFormatClass = "";
+        public int alternateItag = 0;
         public String error = "";
     }
 
@@ -366,12 +395,14 @@ public class NewPipeAudio {
             return;
         }
         final InFlight mine = new InFlight();
+        mine.urgentRequested = urgent;
         mine.waiters.add(cb);
         Task task = new Task(urgent ? 0 : 1, () -> {
             synchronized (mine) {
                 if (mine.done) return; // watchdog already answered
                 mine.started = true;
             }
+            final boolean effectiveUrgent = mine.urgentRequested;
             // Format preference decided at RUN time (not queue
             // time): a 2004 that lands while this sat queued still
             // flips the choice. Health is remembered, not consumed
@@ -391,8 +422,19 @@ public class NewPipeAudio {
             // m4a 2004) fell through to background-prefer-m4a and
             // picked a format the cache then refused as dead —
             // every neighbour refill re-extracted it forever.
-            final boolean opusDead = opusDeadVideo || opusDeadGlobal;
-            final boolean m4aDead = m4aDeadVideo || m4aDeadGlobal;
+            // 2026-12-17 Some Nights: global dead windows trapped
+            // fresh songs — one opus 2004 (Let Me Go) forced m4a
+            // everywhere, that m4a 2004'd, then BOTH formats read
+            // dead and ranking defaulted to opus again and again
+            // (15s to play). A fresh URGENT extraction mints a
+            // brand-new URL, so only PER-VIDEO death counts for
+            // it; the global window still governs background
+            // pre-resolve + cache serving (aged URLs, the shape
+            // that actually 2004s).
+            final boolean opusDead = effectiveUrgent ? opusDeadVideo
+                    : (opusDeadVideo || opusDeadGlobal);
+            final boolean m4aDead = effectiveUrgent ? m4aDeadVideo
+                    : (m4aDeadVideo || m4aDeadGlobal);
             final String preferClass;
             final String preferReason;
             if (opusDead && !m4aDead) {
@@ -400,11 +442,24 @@ public class NewPipeAudio {
             } else if (m4aDead && !opusDead) {
                 preferClass = FORMAT_OPUS; preferReason = "m4a dead (video/global)";
             } else if (opusDead && m4aDead) {
-                // Urgent play still gets a fresh URL (last retry);
-                // background neighbour callers back off on the
-                // dead-format result instead of looping (service).
-                preferClass = ""; preferReason = "both formats dead, default ranking";
-            } else if (!urgent) {
+                // Both dead for this video: fresh URL either way,
+                // but ALTERNATE away from the format chosen last
+                // time — default ranking re-picked opus on every
+                // retry (Some Nights: m4a fail, opus fail, opus
+                // again). Background neighbour callers back off
+                // on the dead-format result instead of looping.
+                String last = LAST_CHOSEN_FORMAT.get(videoId);
+                if (effectiveUrgent && FORMAT_OPUS.equals(last)) {
+                    preferClass = FORMAT_M4A;
+                    preferReason = "both formats dead, alternating to m4a";
+                } else if (effectiveUrgent && FORMAT_M4A.equals(last)) {
+                    preferClass = FORMAT_OPUS;
+                    preferReason = "both formats dead, alternating to opus";
+                } else {
+                    preferClass = "";
+                    preferReason = "both formats dead, default ranking";
+                }
+            } else if (!effectiveUrgent) {
                 // Neighbour/pre-resolve/download: the URL will sit
                 // cached and be played later — the exact shape
                 // that 2004s as opus. m4a first; an urgent tap on
@@ -504,11 +559,31 @@ public class NewPipeAudio {
                             }
                             LAST_CHOSEN_FORMAT.put(videoId, out.formatClass);
                         }
+                        // Alternate format from the same extraction:
+                        // first sorted stream of the other known
+                        // class, same audio-track tier as best.
+                        for (AudioStream s : sorted) {
+                            String cls = formatClassOf(s.getItag(), mimeOf(s), "");
+                            if (cls.isEmpty() || cls.equals(out.formatClass)) continue;
+                            if (audioTrackTier(s) != audioTrackTier(best)) continue;
+                            out.alternateUrl = s.getUrl() == null ? "" : s.getUrl();
+                            out.alternateBitrate = s.getBitrate();
+                            out.alternateMimeType = mimeOf(s);
+                            try {
+                                out.alternateFormatName = s.getFormat() == null
+                                        ? "" : s.getFormat().getName();
+                            } catch (Throwable ignored) {
+                                out.alternateFormatName = "";
+                            }
+                            out.alternateFormatClass = cls;
+                            out.alternateItag = s.getItag();
+                            break;
+                        }
                         DiagnosticsLog.log("ENGINE", "format choice \""
                                 + videoId + "\": "
                                 + (out.formatClass.isEmpty() ? "other" : out.formatClass)
                                 + " itag=" + out.itag
-                                + (urgent ? " urgent" : " background")
+                                + (effectiveUrgent ? " urgent" : " background")
                                 + " (" + preferReason + ")");
                         if (out.url.isEmpty()) out.error = "empty stream url";
                     }
@@ -536,6 +611,7 @@ public class NewPipeAudio {
                     doneResult = existing.result;
                 } else {
                     existing.waiters.add(cb);
+                    if (urgent) existing.urgentRequested = true;
                     // Urgent joiner (tapped song / advance) on a
                     // still-queued BACKGROUND extraction (neighbour
                     // pre-resolve): promote it, or the tap waits

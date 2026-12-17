@@ -29,9 +29,12 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 import androidx.media3.session.CommandButton;
 import androidx.media3.session.DefaultMediaNotificationProvider;
 import androidx.media3.session.MediaSession;
@@ -693,6 +696,16 @@ public class FlutePlaybackService extends MediaSessionService {
      *  pre-queued next item happens inside ExoPlayer and never asks the
      *  web, so the song always moved on. */
     private static volatile int sRepeatMode = Player.REPEAT_MODE_OFF;
+    /** Playback speed requested by the web (0.5x–3x, player
+     *  three-dots menu). Stored statically so it survives player
+     *  rebuilds and is applied in buildPlayer; the bridge applies
+     *  it through setPlaybackSpeed(). ExoPlayer keeps the speed
+     *  across media items, so Next/auto-advance inherit it with
+     *  no per-track work. Persisted in NATIVE_QUEUE_PREFS (like
+     *  the repeat name) so a notification play after process
+     *  death keeps the speed before the web re-sends it. */
+    private static volatile float sPlaybackSpeed = 1f;
+    private static volatile boolean sPlaybackSpeedSetThisProcess = false;
     /** 2004 retry incident per videoId: [retriesUsed, lastErrorAtMs].
      *  Replaces the old one-retry-per-video-per-2-min gate, which
      *  stranded the seek-back 2004 (Company, 20:28) with no native
@@ -731,6 +744,9 @@ public class FlutePlaybackService extends MediaSessionService {
      *  service restart — the web re-sends it via setRepeatMode on
      *  resume, but the persisted copy covers the gap before that. */
     public static final String NATIVE_QUEUE_KEY_REPEAT = "repeat_mode";
+    /** Extra key in the same prefs file (NOT part of the web
+     *  contract): playback speed float (0.5–3). */
+    public static final String NATIVE_QUEUE_KEY_SPEED = "playback_speed";
 
     /** The authoritative native queue: one JSONObject per entry with
      *  videoId / instanceId / title / artist / artworkUrl /
@@ -932,6 +948,15 @@ public class FlutePlaybackService extends MediaSessionService {
      *  its desired refill still happens. Persisted with the queue. */
     private static volatile boolean sQueueIsPlaylist = false;
     public static final String NATIVE_QUEUE_KEY_IS_PLAYLIST = "is_playlist";
+    /** Audit Part B (2026-12-17): artist-page / Recently Played
+     *  bundle session (Smart Shuffle off) — queue end STOPS, never
+     *  radio-refills, on every native surface (ENDED, notification
+     *  Next, headphone/session Next, terminal-error skip). A
+     *  playlist end refill stays allowed, so this is separate
+     *  from sQueueIsPlaylist, which conflated the two and leaked
+     *  similar songs into artist/bundle queues natively. */
+    private static volatile boolean sQueueNoRefillAtEnd = false;
+    public static final String NATIVE_QUEUE_KEY_NO_REFILL = "no_refill_at_end";
 
     /** Audit fix (item 7): single-delivery claims. The service
      *  listener and the MainActivity MediaController both observe
@@ -1028,9 +1053,38 @@ public class FlutePlaybackService extends MediaSessionService {
      *  ENDED/radio auto-advance deliberately do NOT stamp it — a
      *  user tap still extracting when the old song ends should win. */
     private static volatile long sExplicitPlaySupersededAtMs = 0;
+    private static volatile String sExplicitPlaySupersededReason = "";
 
     public static void noteExplicitPlaySuperseded() {
+        noteExplicitPlaySuperseded("unknown");
+    }
+
+    public static void noteExplicitPlaySuperseded(String reason) {
         sExplicitPlaySupersededAtMs = System.currentTimeMillis();
+        sExplicitPlaySupersededReason = reason == null ? "" : reason;
+    }
+
+    public static String explicitPlaySupersededReason() {
+        return sExplicitPlaySupersededReason;
+    }
+
+    /** Tap-silence: pause whatever is sounding WITHOUT stamping
+     *  superseded / cancelling pending loads (see FluteBridge
+     *  pauseForTap — the tap's own pause must never cancel the
+     *  tapped song). Card/session stay via paused hold. */
+    public static void pauseForTapSilence() {
+        FlutePlaybackService s = sInstance;
+        if (s == null) return;
+        s.mainHandler.post(() -> {
+            try {
+                if (s.player != null && s.player.getPlayWhenReady()) {
+                    s.player.pause();
+                    s.persistPlaybackIntentFromPlayer();
+                    s.schedulePausedForegroundHold(false);
+                }
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     public static boolean explicitPlaySupersededSince(long startedAtMs) {
@@ -1123,6 +1177,40 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** Playback speed (0.5x–3x from the web menu; clamped here so
+     *  a bad value can never stall or chipmunk playback). Safe
+     *  before the player exists — stored and applied in
+     *  buildPlayer. Must be called on the main thread (ExoPlayer
+     *  verifies the application thread); the bridge posts here. */
+    public static void setPlaybackSpeed(float speed) {
+        try {
+            float clamped = Float.isNaN(speed) ? 1f
+                    : Math.max(0.5f, Math.min(3f, speed));
+            sPlaybackSpeedSetThisProcess = true;
+            if (clamped == sPlaybackSpeed && sInstance != null
+                    && sInstance.player != null
+                    && sInstance.player.getPlaybackParameters().speed == clamped) {
+                // Already applied — the web re-sends on every track
+                // change / play start; don't spam the player or log.
+                // Verify the PLAYER's actual speed, not just the
+                // stored value: if buildPlayer's apply ever failed
+                // silently, the stored-only check would early-return
+                // forever and the menu speed would never land.
+                return;
+            }
+            sPlaybackSpeed = clamped;
+            FlutePlaybackService s = sInstance;
+            if (s != null && s.player != null) {
+                s.player.setPlaybackSpeed(clamped);
+                DiagnosticsLog.log("STATE", "native playback speed: " + clamped + "x");
+            }
+            if (s != null) {
+                persistNativeQueue(s.getApplicationContext());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     // ---- v1.8.14: native queue store / sync / persist ----
 
     /** One queue entry, copied into the canonical shape (missing
@@ -1188,7 +1276,9 @@ public class FlutePlaybackService extends MediaSessionService {
             ed.putString(NATIVE_QUEUE_KEY_JSON, nativeQueueJsonLocked().toString());
             ed.putInt(NATIVE_QUEUE_KEY_INDEX, sNativeQueueIndex);
             ed.putString(NATIVE_QUEUE_KEY_REPEAT, sRepeatModeName);
+            ed.putFloat(NATIVE_QUEUE_KEY_SPEED, sPlaybackSpeed);
             ed.putBoolean(NATIVE_QUEUE_KEY_IS_PLAYLIST, sQueueIsPlaylist);
+            ed.putBoolean(NATIVE_QUEUE_KEY_NO_REFILL, sQueueNoRefillAtEnd);
             ed.apply();
         } catch (Throwable ignored) {
         }
@@ -1251,11 +1341,13 @@ public class FlutePlaybackService extends MediaSessionService {
             // Audit fix (item 25): optional playlist context — see
             // sQueueIsPlaylist. Absent in current payloads.
             boolean heartBeforeSync = isNotificationHeartRed();
+            boolean payloadNoRefill = payload.optBoolean("noRefillAtEnd", false);
             boolean payloadIsPlaylist = payload.optBoolean("isPlaylist", false)
                     || "playlist".equals(payload.optString("queueContext", ""))
                     || "playlist".equals(payload.optString("source", ""));
             synchronized (sNativeQueueLock) {
                 sQueueIsPlaylist = payloadIsPlaylist;
+                sQueueNoRefillAtEnd = payloadNoRefill;
                 // v1.8.29: stale-sync guard (see sPendingAdvanceIndex).
                 // Audit fix (item 1): entries must match on
                 // instanceId too when both sides carry one — stacked
@@ -1412,7 +1504,9 @@ public class FlutePlaybackService extends MediaSessionService {
             String json = prefs.getString(NATIVE_QUEUE_KEY_JSON, null);
             int index = prefs.getInt(NATIVE_QUEUE_KEY_INDEX, 0);
             String repeat = prefs.getString(NATIVE_QUEUE_KEY_REPEAT, "off");
+            float speed = prefs.getFloat(NATIVE_QUEUE_KEY_SPEED, 1f);
             boolean isPlaylist = prefs.getBoolean(NATIVE_QUEUE_KEY_IS_PLAYLIST, false);
+            boolean noRefill = prefs.getBoolean(NATIVE_QUEUE_KEY_NO_REFILL, false);
             List<JSONObject> restored = new ArrayList<>();
             if (json != null && !json.isEmpty()) {
                 JSONArray arr = new JSONArray(json);
@@ -1443,6 +1537,11 @@ public class FlutePlaybackService extends MediaSessionService {
                             ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
                 }
                 sQueueIsPlaylist = isPlaylist;
+                sQueueNoRefillAtEnd = noRefill;
+                if (!sPlaybackSpeedSetThisProcess) {
+                    sPlaybackSpeed = Float.isNaN(speed) ? 1f
+                            : Math.max(0.5f, Math.min(3f, speed));
+                }
             }
             if (!restored.isEmpty()) {
                 DiagnosticsLog.log("STATE", "native queue restored: "
@@ -1676,7 +1775,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *  double-tap) goes through here so they all get the gapless
      *  path; ENDED/radio/restart keep playQueueEntryAt directly. */
     private void advanceToQueueIndex(int targetIndex, int step) {
-        noteExplicitPlaySuperseded();
+        noteExplicitPlaySuperseded(step > 0 ? "next" : "prev");
         if (tryWindowSeekToQueueIndex(targetIndex, step)) return;
         playQueueEntryAt(targetIndex, step);
     }
@@ -1883,7 +1982,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private void cancelPendingLoad(String reason) {
         // Pause/stop/restart/window-seek also supersede a bridge tap
         // extraction still in flight (see sExplicitPlaySupersededAtMs).
-        noteExplicitPlaySuperseded();
+        noteExplicitPlaySuperseded(reason);
         boolean hadPending = sPendingAdvanceIndex >= 0;
         sNativeAdvanceGen.incrementAndGet();
         clearPendingAdvance();
@@ -2518,6 +2617,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     out.put("queue", nativeQueueJson());
                     out.put("index", stateIndex);
+                    // Audit Part B: let the web loading watchdog tell
+                    // a user pause/Next during load (stamp) apart
+                    // from a discarded extraction (no stamp) — the
+                    // former must never be auto-retried over.
+                    out.put("supersededAtMs", sExplicitPlaySupersededAtMs);
+                    out.put("supersededReason", sExplicitPlaySupersededReason);
                     return out;
                 }
             }
@@ -2546,6 +2651,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 out.put("positionMs", 0);
                 out.put("queue", nativeQueueJsonLocked());
                 out.put("index", idx);
+                out.put("supersededAtMs", sExplicitPlaySupersededAtMs);
+                out.put("supersededReason", sExplicitPlaySupersededReason);
                 return out;
             }
         } catch (Throwable ignored) {
@@ -3642,6 +3749,13 @@ public class FlutePlaybackService extends MediaSessionService {
         final int seedIndex;
         final long gen;
         synchronized (sNativeQueueLock) {
+            // Audit Part B: artist/bundle session end stops here —
+            // every caller (ENDED, notification/session Next,
+            // terminal error, Repeat-2) funnels through this gate.
+            if (sQueueNoRefillAtEnd) {
+                DiagnosticsLog.log("STATE", "native radio refill refused — artist/bundle queue ended, stopping");
+                return false;
+            }
             if (sRepeatAll && (countPlayableLocked() > 1 || sQueueIsPlaylist)) return false; // item 25: playlist context wraps, lone tap refills
             seedIndex = findPlayableIndexLocked(sNativeQueueIndex, -1);
             if (seedIndex < 0) return false;
@@ -3684,6 +3798,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 final int[] out = new int[]{-1, 0}; // firstNewIndex, appended
                 synchronized (sNativeQueueLock) {
+                    // Audit Part B: entered an artist/bundle session
+                    // (Smart Shuffle off) while fetching — discard.
+                    if (sQueueNoRefillAtEnd) {
+                        DiagnosticsLog.log("ENGINE", "radio batch discarded — artist/bundle session, no refill at end");
+                        return;
+                    }
                     // v1.9.46: repeat-all switched on while fetching —
                     // never append radio into a loopable queue.
                     if (sRepeatAll && (countPlayableLocked() > 1 || sQueueIsPlaylist)) {
@@ -4183,8 +4303,44 @@ public class FlutePlaybackService extends MediaSessionService {
         // (DefaultMediaSourceFactory.java:162-163).
         DataSource.Factory cacheFactory =
                 FluteAudioCache.newCacheDataSourceFactory(this, httpFactory);
+        // Fail-fast on dead stream URLs (2026-12-17 Some Nights
+        // 15s): the default policy retries a 403 googlevideo URL
+        // 3x with 0/1/2s delays before onPlayerError, so every
+        // dead format burned ~4-5s of 000/spinner before the
+        // 2004 handler could swap formats. A 403/404/410/416
+        // stream URL never heals by retrying the same URL —
+        // fatal immediately, handler extracts the alternate.
+        // Transient network errors keep default retries.
+        DefaultMediaSourceFactory mediaSourceFactory =
+                new DefaultMediaSourceFactory(cacheFactory);
+        mediaSourceFactory.setLoadErrorHandlingPolicy(
+                new DefaultLoadErrorHandlingPolicy() {
+                    @Override
+                    public long getRetryDelayMsFor(
+                            LoadErrorHandlingPolicy.LoadErrorInfo info) {
+                        Throwable t = info.exception;
+                        while (t != null) {
+                            if (t instanceof HttpDataSource
+                                    .InvalidResponseCodeException) {
+                                int code = ((HttpDataSource
+                                        .InvalidResponseCodeException) t)
+                                        .responseCode;
+                                if (code == 403 || code == 404
+                                        || code == 410 || code == 416) {
+                                    DiagnosticsLog.log("RECONNECT",
+                                            "stream HTTP " + code
+                                                    + " — fail-fast, no same-URL retry");
+                                    return C.TIME_UNSET;
+                                }
+                                break;
+                            }
+                            t = t.getCause();
+                        }
+                        return super.getRetryDelayMsFor(info);
+                    }
+                });
         player = new ExoPlayer.Builder(this)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
+                .setMediaSourceFactory(mediaSourceFactory)
                 // v1.8.7: LoadControl tuned for music, not video.
                 // The defaults (DefaultLoadControl.java 1.4.1:48-80:
                 // min/max 50s, bufferForPlayback 2.5s, after-rebuffer
@@ -4233,6 +4389,9 @@ public class FlutePlaybackService extends MediaSessionService {
         // the service was recreated after a swipe-away stop — the web
         // re-applies it on the next native play via tryPlayNative).
         try { player.setRepeatMode(sRepeatMode); } catch (Throwable ignored) {}
+        // Playback speed the web asked for (or the persisted copy
+        // after a service recreate — the web also re-sends it).
+        try { player.setPlaybackSpeed(sPlaybackSpeed); } catch (Throwable ignored) {}
         buildSession();
     }
 
@@ -4371,7 +4530,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     + DiagnosticsLog.count("stream-reconnect") + "), fresh alternate format, pos="
                     + resumePosMs + "ms (purged cache=" + purgedCache
                     + " window=" + purgedWindow + ")");
-            startErrorRetryExtraction(vid, failedMediaId, resumePosMs, false);
+            startErrorRetryExtraction(vid, failedMediaId, resumePosMs, false, marked);
             return true;
         } catch (Throwable t) {
             DiagnosticsLog.log("ERROR", "2004 handler failed: " + t);
@@ -4385,7 +4544,8 @@ public class FlutePlaybackService extends MediaSessionService {
     private void startErrorRetryExtraction(final String vid,
                                            final String failedMediaId,
                                            final long resumePosMs,
-                                           final boolean reextracted) {
+                                           final boolean reextracted,
+                                           final String failedClass) {
             // Fresh extraction, urgent: bypasses the stream-URL
             // cache entirely; format health picks the alternate.
             // The error left the player IDLE and Media3 demoted /
@@ -4417,6 +4577,29 @@ public class FlutePlaybackService extends MediaSessionService {
                                 "ExoPlayer: retry extraction failed (code 2004)");
                         return;
                     }
+                    // Instant alternate (2026-12-17): the retry
+                    // extraction handed back the SAME format class
+                    // that just 2004'd (joined a pre-mark
+                    // extraction, or both-dead ranking) — play the
+                    // other format from the SAME extraction now
+                    // instead of a second ~2s extraction.
+                    if (failedClass != null && !failedClass.isEmpty()
+                            && failedClass.equals(result.formatClass)
+                            && result.alternateUrl != null
+                            && !result.alternateUrl.isEmpty()
+                            && !failedClass.equals(result.alternateFormatClass)) {
+                        DiagnosticsLog.log("RECONNECT", "2004 retry instant alternate for \""
+                                + vid + "\": " + result.formatClass + " -> "
+                                + result.alternateFormatClass + " itag="
+                                + result.alternateItag + " (same extraction, no re-extract)");
+                        result.url = result.alternateUrl;
+                        result.bitrate = result.alternateBitrate;
+                        result.mimeType = result.alternateMimeType;
+                        result.formatName = result.alternateFormatName;
+                        result.formatClass = result.alternateFormatClass;
+                        result.itag = result.alternateItag;
+                        NewPipeAudio.noteChosenFormat(vid, result.formatClass);
+                    }
                     if (!reextracted && result.formatClass != null
                             && !result.formatClass.isEmpty()
                             && NewPipeAudio.isFormatDead(vid, result.formatClass)
@@ -4435,8 +4618,16 @@ public class FlutePlaybackService extends MediaSessionService {
                                 + result.formatClass + " extraction for \"" + vid
                                 + "\" — re-extracting alternate (no budget burn)");
                         startErrorRetryExtraction(vid, failedMediaId,
-                                resumePosMs, true);
+                                resumePosMs, true, failedClass);
                         return;
+                    }
+                    if (result.durationSec > 0) {
+                        MainActivity act = MainActivity.getCurrent();
+                        if (act != null) {
+                            act.callJs("window.__fluteNativeDuration && "
+                                    + "window.__fluteNativeDuration("
+                                    + (result.durationSec * 1000) + ", '" + vid + "')");
+                        }
                     }
                     StreamUrlCache.put(vid, result.url, result.bitrate,
                             result.mimeType, result.formatName);

@@ -14,6 +14,12 @@
          still runs but its notification is silently hidden from the
          drawer. Requested at runtime in MainActivity. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Engagement notifications: re-arm the taste-reminder alarms
+         after reboot / app update (EngagementAlarmReceiver). Normal
+         permission, no runtime prompt. Force-stop still cancels
+         alarms until next open — Android rule, documented in
+         EngagementNotifications. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Lets Flute ASK (never force) for battery-optimisation exemption
@@ -168,6 +174,22 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Engagement notification alarms (taste reminders planned
+             by the web app, fired by AlarmManager even when the app
+             is killed) + boot re-arm. Exported for the system
+             BOOT_COMPLETED broadcast; fire intents are explicit-
+             component from our own PendingIntents. NOT a media
+             button receiver — MEDIA_BUTTON count stays 1. -->
+        <receiver
+            android:name=".EngagementAlarmReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.flute.music.ENGAGEMENT_FIRE" />
+            </intent-filter>
+        </receiver>
 
         <!-- Broadcast notifications via FCM topic flute_all
              (2026-12-17). Not exported; Firebase delivers here

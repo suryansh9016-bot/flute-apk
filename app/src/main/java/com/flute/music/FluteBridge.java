@@ -180,6 +180,62 @@ public class FluteBridge {
     }
 
     // ------------------------------------------------------------------
+    // Engagement notifications (taste reminders, 2026-12-17). The web
+    // app computes a 3-day plan from this phone's taste data and the
+    // owner cap (Firestore fluteConfig/engagement); native persists
+    // it and fires AlarmManager alarms even when the app is killed.
+    // Media card/channels untouched. Old APKs lack these methods;
+    // the web side falls back to alive-only timers there.
+    // ------------------------------------------------------------------
+
+    @JavascriptInterface
+    public void scheduleEngagementNotifications(String planJson, boolean enabled, int perDay) {
+        try {
+            EngagementNotifications.schedule(appContext, planJson, enabled, perDay);
+        } catch (Exception ignored) {
+        }
+    }
+
+    @JavascriptInterface
+    public void cancelEngagementNotifications() {
+        try {
+            EngagementNotifications.cancelAll(appContext);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** JSON: {enabled, perDay, scheduled, sentToday, nextAt, notifiedAt}. */
+    @JavascriptInterface
+    public String getEngagementStatus() {
+        try {
+            return EngagementNotifications.statusJson(appContext);
+        } catch (Exception ignored) {
+            return "{}";
+        }
+    }
+
+    /** Owner test button (Diagnostics): immediate, uncounted. */
+    @JavascriptInterface
+    public boolean showEngagementTestNotification() {
+        try {
+            return EngagementNotifications.showTest(appContext);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** Notification-tap payload stored by MainActivity; consumed
+     *  once by the web manager, which plays the promised song. */
+    @JavascriptInterface
+    public String consumePendingEngagementTap() {
+        try {
+            return EngagementNotifications.consumePendingTap(appContext);
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Permissions (Settings section + first-launch gentle prompt).
     // Flute never asked for battery exemption before, so OEM battery
     // savers could kill playback/notification controls on long locks
@@ -844,7 +900,7 @@ public class FluteBridge {
                     // ACTION_PLAY started the tapped song anyway.
                     // The newer action wins. No failure report —
                     // ok:false would make the web YT-fallback-play.
-                    DiagnosticsLog.log("ENGINE", "native play superseded by pause/next for \"" + title + "\" (" + videoId + ")");
+                    DiagnosticsLog.log("ENGINE", "native play superseded by pause/next (" + FlutePlaybackService.explicitPlaySupersededReason() + ") for \"" + title + "\" (" + videoId + ")");
                     return;
                 }
                 JSONObject out = new JSONObject();
@@ -860,8 +916,13 @@ public class FluteBridge {
                     // from Diagnostics that the original voice won.
                     out.put("audioTrack", result.audioTrackName == null ? "" : result.audioTrackName);
                     out.put("audioTrackType", result.audioTrackType == null ? "" : result.audioTrackType);
-                    long knownDurationMs = durationMs > 0 ? durationMs
-                            : (result.durationSec > 0 ? result.durationSec * 1000 : 0);
+                    // Audit Part B: extraction duration is truth —
+                    // it must WIN over metadata, not only fill a
+                    // metadata 0 (a wrong non-zero metadata duration
+                    // otherwise rode into PlayResult + media card).
+                    long knownDurationMs = result.durationSec > 0
+                            ? result.durationSec * 1000
+                            : Math.max(0, durationMs);
                     out.put("durationMs", knownDurationMs);
                     DiagnosticsLog.log("ENGINE", "NewPipe OK: " + (result.formatName == null ? "" : result.formatName)
                             + " bitrate=" + result.bitrate
@@ -1532,6 +1593,8 @@ public class FluteBridge {
                     // never reach the web.
                     if (state.has("queue")) out.put("queue", state.optJSONArray("queue"));
                     out.put("index", state.optInt("index", 0));
+                    out.put("supersededAtMs", state.optLong("supersededAtMs", 0));
+                    out.put("supersededReason", state.optString("supersededReason", ""));
                 } else {
                     out.put("playing", false);
                     out.put("videoId", "");
@@ -1740,6 +1803,17 @@ public class FluteBridge {
     @JavascriptInterface
     public void setRepeatMode(final String mode) {
         mainHandler.post(() -> FlutePlaybackService.setRepeatMode(mode));
+    }
+
+    /** Playback speed for native playback (0.5x–3x, player
+     *  three-dots menu). The web persists the choice and re-sends
+     *  it on mount / track change / play start; the service also
+     *  persists it so a notification play after process death
+     *  keeps the speed. Bridge runs off the main thread — the
+     *  service applies it there. Older web builds never call this. */
+    @JavascriptInterface
+    public void setPlaybackSpeed(final float speed) {
+        mainHandler.post(() -> FlutePlaybackService.setPlaybackSpeed(speed));
     }
 
     // ------------------------------------------------------------------
@@ -2615,6 +2689,23 @@ public class FluteBridge {
         MainActivity a = activityRef.get();
         if (a != null) a.runOnUiThread(a::pauseNative);
         else FlutePlaybackService.startPause(appContext);
+    }
+
+    /** Tap-silence pause (2026-12-17 Love You Right 45s bug):
+     *  the web pauses the OLD song the instant a new song is
+     *  tapped, then starts the new extraction. Routing that
+     *  through pause() -> ACTION_PAUSE -> cancelPendingLoad
+     *  stamped explicitPlaySuperseded AFTER the new extraction
+     *  had started (intent processed late on a busy main
+     *  thread), so the tapped song's own extraction was
+     *  discarded as "superseded by pause/next" and the UI sat
+     *  loading until the 45s watchdog. This pauses the player
+     *  directly: no request-id clear, no superseded stamp, no
+     *  pending-load cancel. A real user pause still uses
+     *  pause() and still wins. */
+    @JavascriptInterface
+    public void pauseForTap() {
+        FlutePlaybackService.pauseForTapSilence();
     }
 
     @JavascriptInterface
