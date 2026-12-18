@@ -193,23 +193,36 @@ public final class FluteAudioCache {
         }
     }
 
-    /**
-     * The CacheDataSource.Factory the player (and the downloader) use.
-     * Wraps the given upstream factory — the player's per-request-UA
-     * httpFactory, or the downloader's DEFAULT_UA factory — so reads
-     * hit disk first and only go to the network for missing spans, and
-     * writes go to the shared SimpleCache. FLAG_IGNORE_CACHE_ON_ERROR
-     * means a corrupt cache entry degrades to a plain network stream
-     * instead of failing playback.
-     */
-    public static CacheDataSource.Factory newCacheDataSourceFactory(
-            Context ctx, DataSource.Factory upstreamFactory) {
-        SimpleCache cache = getCache(ctx);
-        if (cache == null) return upstreamFactory;
+    /** The CacheDataSource.Factory over a known-live cache. */
+    private static CacheDataSource.Factory cacheFactory(
+            SimpleCache cache, DataSource.Factory upstreamFactory) {
         return new CacheDataSource.Factory()
                 .setCache(cache)
                 .setUpstreamDataSourceFactory(upstreamFactory)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+    }
+
+    /**
+     * The DataSource.Factory the player uses: a CacheDataSource.Factory
+     * wrapping the given upstream factory — the player's per-request-UA
+     * httpFactory — so reads hit disk first and only go to the network
+     * for missing spans, and writes go to the shared SimpleCache.
+     * FLAG_IGNORE_CACHE_ON_ERROR means a corrupt cache entry degrades
+     * to a plain network stream instead of failing playback. If the
+     * cache itself is unavailable (getCache null, night hunt
+     * 2026-12-18) the plain upstream factory is returned instead —
+     * playback streams uncached rather than crashing — which is why
+     * the return type is the DataSource.Factory supertype, not
+     * CacheDataSource.Factory (1.8.43 compile fix: returning the
+     * upstream lambda as CacheDataSource.Factory did not compile,
+     * and wrapping it cache-less would NPE in Media3's
+     * createDataSourceInternal checkNotNull(cache)).
+     */
+    public static DataSource.Factory newCacheDataSourceFactory(
+            Context ctx, DataSource.Factory upstreamFactory) {
+        SimpleCache cache = getCache(ctx);
+        if (cache == null) return upstreamFactory;
+        return cacheFactory(cache, upstreamFactory);
     }
 
     /** A CacheDataSource ready for CacheWriter: same cache and UA as
@@ -219,7 +232,8 @@ public final class FluteAudioCache {
      *  with NewPipe's Chrome UA, which is that same string
      *  (StreamUrlCache), and YouTube's CDN 403s a mismatched UA. */
     public static CacheDataSource buildCacheDataSourceForDownload(Context ctx, String userAgent) {
-        if (getCache(ctx) == null) {
+        SimpleCache cache = getCache(ctx);
+        if (cache == null) {
             // CacheWriter needs a real cache; fail honestly (the
             // bridge catches Exception and reports the download
             // failed) instead of crashing on a null cache.
@@ -231,7 +245,10 @@ public final class FluteAudioCache {
                 .setConnectTimeoutMs(15000)
                 .setReadTimeoutMs(15000)
                 .createDataSource();
-        return newCacheDataSourceFactory(ctx, upstream).createDataSourceForDownloading();
+        // cacheFactory directly (not newCacheDataSourceFactory, whose
+        // widened DataSource.Factory return has no
+        // createDataSourceForDownloading) — same cache/flags config.
+        return cacheFactory(cache, upstream).createDataSourceForDownloading();
     }
 
     /**
