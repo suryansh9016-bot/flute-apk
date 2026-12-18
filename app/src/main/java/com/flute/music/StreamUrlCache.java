@@ -37,6 +37,23 @@ public class StreamUrlCache {
      *  on seek-back/neighbour play (fresh opus plays fine), so opus
      *  entries age out much faster; m4a keeps the full TTL. */
     public static final long OPUS_TTL_MS = 3 * 60 * 1000;
+    /** Fresh-link prefetch (2026-12-18 evening): a neighbour item
+     *  already inserted in the player window is NOT re-checked
+     *  against this cache, so its URL ages for the whole current
+     *  song and 403s on advance (Brothers of Blood prev-seek,
+     *  As the World Caves In opus 403 -> m4a ~10s). The service's
+     *  periodic refresh re-extracts a neighbour whose cached link
+     *  is older than these (well inside the TTLs above, so the
+     *  replacement lands long before the old link can die). */
+    public static final long PREFETCH_OPUS_STALE_MS = 100 * 1000;
+    public static final long PREFETCH_M4A_STALE_MS = 240 * 1000;
+    /** Urgent play/advance must not gamble on an aged cached link:
+     *  past these ages it extracts fresh instead of serving the
+     *  cache. The entry is KEPT (background neighbour resolve may
+     *  still use it inside the full TTL, and it is the last-resort
+     *  fallback if the fresh extraction fails). */
+    public static final long URGENT_OPUS_MAX_AGE_MS = 120 * 1000;
+    public static final long URGENT_M4A_MAX_AGE_MS = 300 * 1000;
     private static final int MAX_ENTRIES = 50;
 
     public static class Entry {
@@ -82,6 +99,27 @@ public class StreamUrlCache {
             } catch (Throwable ignored) {}
             return false;
         }
+
+        public long ageMs(long nowMs) {
+            return Math.max(0, nowMs - fetchedAtMs);
+        }
+
+        /** Too old to hand to an urgent play/advance (see
+         *  URGENT_*_MAX_AGE_MS) — still inside the full TTL. */
+        public boolean isTooOldForUrgent(long nowMs) {
+            long max = NewPipeAudio.FORMAT_OPUS.equals(formatClass)
+                    ? URGENT_OPUS_MAX_AGE_MS : URGENT_M4A_MAX_AGE_MS;
+            return ageMs(nowMs) > max;
+        }
+
+        /** Old enough that the fresh-link prefetch should replace
+         *  the neighbour item carrying this link (see
+         *  PREFETCH_*_STALE_MS). */
+        public boolean isStaleForPrefetch(long nowMs) {
+            long max = NewPipeAudio.FORMAT_OPUS.equals(formatClass)
+                    ? PREFETCH_OPUS_STALE_MS : PREFETCH_M4A_STALE_MS;
+            return ageMs(nowMs) > max;
+        }
     }
 
     private static final Map<String, Entry> CACHE =
@@ -108,6 +146,27 @@ public class StreamUrlCache {
             CACHE.remove(videoId);
             DiagnosticsLog.log("ENGINE", "stream URL cache dropped dead "
                     + e.formatClass + " entry for \"" + videoId + "\"");
+            return null;
+        }
+        return e;
+    }
+
+    /** Urgent-path read: like get(), but an entry older than the
+     *  urgent max age (opus 120s / m4a 300s) is NOT served — the
+     *  caller extracts fresh instead of gambling the tap/advance
+     *  on a link that may 403. The entry stays cached: background
+     *  resolve keeps the full TTL, and peek() still finds it as a
+     *  last-resort fallback if the fresh extraction fails. */
+    public static synchronized Entry getForUrgent(String videoId) {
+        Entry e = get(videoId);
+        if (e == null) return null;
+        long now = System.currentTimeMillis();
+        if (e.isTooOldForUrgent(now)) {
+            DiagnosticsLog.log("ENGINE", "stream URL cache entry for \""
+                    + videoId + "\" is " + (e.ageMs(now) / 1000)
+                    + "s old (" + e.formatClass
+                    + ") — too old for urgent play, extracting fresh"
+                    + " (entry kept for background/fallback)");
             return null;
         }
         return e;

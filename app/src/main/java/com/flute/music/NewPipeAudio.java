@@ -351,7 +351,21 @@ public class NewPipeAudio {
             }
             if (failedClass != null && !failedClass.isEmpty()
                     && failedClass.equals(s.formatClass)) return null;
-            if (isFormatDead(videoId, s.formatClass)) return null;
+            // E58 (evening hunt Run 7): per-video death only. The
+            // stash is a FRESH url minted seconds ago by the same
+            // extraction as the primary — the global window governs
+            // aged/cached urls and background choice, and a fresh
+            // urgent extraction deliberately ignores it (Some
+            // Nights). Rejecting on global death (another song's
+            // 2004 in the last 10m) destroyed the one-shot stash
+            // and paid the full re-extraction E9 exists to avoid,
+            // for a url the re-extraction would happily re-mint.
+            long nowMs = System.currentTimeMillis();
+            boolean altDeadForVideo = FORMAT_OPUS.equals(s.formatClass)
+                    ? deadUntil(VIDEO_OPUS_DEAD_UNTIL.get(videoId), nowMs)
+                    : FORMAT_M4A.equals(s.formatClass)
+                            && deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), nowMs);
+            if (altDeadForVideo) return null;
             AudioResult r = new AudioResult();
             r.url = s.url; r.bitrate = s.bitrate; r.mimeType = s.mimeType;
             r.formatName = s.formatName; r.formatClass = s.formatClass;
@@ -491,11 +505,15 @@ public class NewPipeAudio {
         mine.urgentRequested = urgent;
         mine.waiters.add(cb);
         Task task = new Task(urgent ? 0 : 1, () -> {
+            final boolean effectiveUrgent;
             synchronized (mine) {
                 if (mine.done) return; // watchdog already answered
                 mine.started = true;
+                // Read under the lock with started: an urgent
+                // joiner either lands before this (seen here) or
+                // after started flips (extraction already running).
+                effectiveUrgent = mine.urgentRequested;
             }
-            final boolean effectiveUrgent = mine.urgentRequested;
             // Format preference decided at RUN time (not queue
             // time): a 2004 that lands while this sat queued still
             // flips the choice. Health is remembered, not consumed
@@ -767,7 +785,17 @@ public class NewPipeAudio {
                     finishExtraction(videoId, mine, timedOut);
                 };
                 mainHandler.postDelayed(mine.watchdog, EXTRACTION_WATCHDOG_MS);
-                (urgent ? urgentExecutor : executor).execute(task);
+                // E59 (evening hunt Run 7): executor choice must
+                // honour a promotion that landed between
+                // putIfAbsent and this lock. The joiner set
+                // task.priority=0 + urgentRequested, but the old
+                // code chose by the creator's captured urgent
+                // flag — a tap joining in that window still queued
+                // on the background pool behind 3 running
+                // neighbour extractions (the E10 hole, narrow race).
+                boolean runUrgent = urgent || mine.urgentRequested
+                        || task.priority == 0;
+                (runUrgent ? urgentExecutor : executor).execute(task);
             }
         } catch (Throwable t) {
             // Never leak the IN_FLIGHT entry: every later request

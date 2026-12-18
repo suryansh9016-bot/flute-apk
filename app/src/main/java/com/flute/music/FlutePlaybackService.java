@@ -1616,13 +1616,23 @@ public class FlutePlaybackService extends MediaSessionService {
                     .post(() -> cb.onResult(hit));
             return;
         }
+        // Fresh-link guard (2026-12-18 evening): an URGENT advance
+        // must not gamble on an aged cached link (opus >120s /
+        // m4a >300s — the 403-on-advance shape). It extracts
+        // fresh; the aged entry stays cached for background
+        // resolve (full TTL) and as a last-resort fallback below
+        // if the fresh extraction fails. Background neighbour
+        // refill keeps the full TTL exactly as before.
+        StreamUrlCache.Entry agedFallback = null;
         if (forceFresh) {
             // Item 8 retry: never reuse the cached URL that just
             // failed / went stale — extract fresh.
             StreamUrlCache.invalidate(videoId);
             NewPipeAudio.markStreamFailed(videoId);
         } else {
-            StreamUrlCache.Entry cached = StreamUrlCache.get(videoId);
+            StreamUrlCache.Entry cached = urgent
+                    ? StreamUrlCache.getForUrgent(videoId)
+                    : StreamUrlCache.get(videoId);
             if (cached != null) {
                 DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
                 final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
@@ -1634,14 +1644,53 @@ public class FlutePlaybackService extends MediaSessionService {
                         .post(() -> cb.onResult(hit));
                 return;
             }
+            if (urgent) agedFallback = StreamUrlCache.peek(videoId);
         }
+        final StreamUrlCache.Entry fallback = agedFallback;
+        NewPipeAudio.extractAudio(videoId, result -> {
+            if (result.url != null && !result.url.isEmpty()) {
+                StreamUrlCache.put(videoId, result.url, result.bitrate,
+                        result.mimeType, result.formatName);
+                cb.onResult(result);
+                return;
+            }
+            // Fresh extraction failed: aged cached link as last
+            // resort beats skipping the song (a 403 on it still
+            // lands in the 2004 in-place retry). Never first.
+            if (fallback != null
+                    && !fallback.isExpired(System.currentTimeMillis())
+                    && !NewPipeAudio.isFormatDead(videoId,
+                            fallback.formatClass)) {
+                DiagnosticsLog.log("ENGINE", "fresh extraction failed for \""
+                        + videoId + "\" — aged cached link as last resort");
+                final NewPipeAudio.AudioResult hit =
+                        new NewPipeAudio.AudioResult();
+                hit.url = fallback.url;
+                hit.bitrate = fallback.bitrate;
+                hit.mimeType = fallback.mimeType;
+                hit.formatName = fallback.formatName;
+                cb.onResult(hit);
+                return;
+            }
+            cb.onResult(result);
+        }, urgent);
+    }
+
+    /** Fresh-link prefetch extraction: bypasses the stream-URL
+     *  cache WITHOUT invalidating it or marking the format failed
+     *  (the neighbour's link merely aged — it is not dead, and it
+     *  stays in the slot + cache until a fresh link actually
+     *  lands). Background priority: never competes with a tap.
+     *  Success is cached like every other extraction. */
+    private void resolveQueueStreamFreshPrefetch(
+            final String videoId, final NewPipeAudio.AudioCallback cb) {
         NewPipeAudio.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
                 StreamUrlCache.put(videoId, result.url, result.bitrate,
                         result.mimeType, result.formatName);
             }
             cb.onResult(result);
-        }, urgent);
+        }, false);
     }
 
     /** v1.8.14 fix: first PLAYABLE index at-or-after `start`,
@@ -2234,27 +2283,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 return;
             }
-            final JSONObject[] neighbours = new JSONObject[3]; // prev, next, next2
-            synchronized (sNativeQueueLock) {
-                if (!sNativeQueueSynced || sNativeQueue.isEmpty()) return;
-                int idx = indexOfQueueEntryLocked(
-                        videoIdOf(currentMediaId), instanceIdOf(currentMediaId));
-                if (idx < 0) return;
-                int size = sNativeQueue.size();
-                boolean wrap = sRepeatAll && size > 1;
-                int prevIdx = idx - 1 >= 0 ? idx - 1 : (wrap ? size - 1 : -1);
-                int nextIdx = idx + 1 < size ? idx + 1 : (wrap ? 0 : -1);
-                int next2Idx = idx + 2 < size ? idx + 2
-                        : (wrap && size > 2 ? (idx + 2) % size : -1);
-                int[] idxs = {prevIdx, nextIdx, next2Idx};
-                for (int i = 0; i < 3; i++) {
-                    if (idxs[i] < 0 || idxs[i] == idx) continue;
-                    JSONObject e = sNativeQueue.get(idxs[i]);
-                    if (e != null && !e.optString("videoId", "").isEmpty()) {
-                        neighbours[i] = copyQueueEntry(e);
-                    }
-                }
-            }
+            final JSONObject[] neighbours =
+                    windowNeighbours(currentMediaId); // prev, next, next2
+            if (neighbours == null) return;
             // Only a refill that actually reached the window work
             // starts the coalesce clock — an early return above
             // (queue not synced yet) must not swallow the sync's
@@ -2328,6 +2359,287 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "window refill failed (" + reason + "): " + t);
+        }
+    }
+
+    /** [prev, next, next2] queue entries around the loaded item
+     *  (repeat-all wraps), or null when the queue is not synced /
+     *  the loaded item is not in it. Shared by the window refill
+     *  and the fresh-link prefetch so both agree on the slots. */
+    private JSONObject[] windowNeighbours(String currentMediaId) {
+        JSONObject[] neighbours = new JSONObject[3];
+        synchronized (sNativeQueueLock) {
+            if (!sNativeQueueSynced || sNativeQueue.isEmpty()) return null;
+            int idx = indexOfQueueEntryLocked(
+                    videoIdOf(currentMediaId), instanceIdOf(currentMediaId));
+            if (idx < 0) return null;
+            int size = sNativeQueue.size();
+            boolean wrap = sRepeatAll && size > 1;
+            int prevIdx = idx - 1 >= 0 ? idx - 1 : (wrap ? size - 1 : -1);
+            int nextIdx = idx + 1 < size ? idx + 1 : (wrap ? 0 : -1);
+            int next2Idx = idx + 2 < size ? idx + 2
+                    : (wrap && size > 2 ? (idx + 2) % size : -1);
+            int[] idxs = {prevIdx, nextIdx, next2Idx};
+            for (int i = 0; i < 3; i++) {
+                if (idxs[i] < 0 || idxs[i] == idx) continue;
+                JSONObject e = sNativeQueue.get(idxs[i]);
+                if (e != null && !e.optString("videoId", "").isEmpty()) {
+                    neighbours[i] = copyQueueEntry(e);
+                }
+            }
+        }
+        return neighbours;
+    }
+
+    // ---- Fresh-link prefetch (2026-12-18 evening) ----
+    // ROOT CAUSE: a neighbour item inserted once was considered
+    // correct forever (windowSlotMatches checks mediaId + dead
+    // format only). StreamUrlCache TTL never applied to the URL
+    // already sitting in the player, so during a long song the
+    // next/prev link aged and 403'd on advance (Brothers of
+    // Blood prev-seek -> 403 -> READY after 4620ms; As the World
+    // Caves In opus 403 -> m4a ~10s).
+    // FIX: while the current song is READY + playing, a 45s tick
+    // checks next -> prev -> next2 (next first) and re-extracts
+    // ONE stale slot per tick in the background, replacing only
+    // that non-current slot. Stale = no cache entry, entry
+    // expired/dead-format, opus older than 100s, m4a older than
+    // 240s, or the slot URL no longer matches the cache URL.
+    // Downloaded neighbours are exempt (bytes from disk). On
+    // failure / dead-format result the OLD item stays exactly as
+    // it was (slot never cleared) and the slot backs off 60s via
+    // sWindowRefillFailedAt. No extraction while the current
+    // song is BUFFERING; disarmed on ENDED/IDLE/onDestroy. First
+    // check ~4s after READY / resume so a long pause's aged
+    // neighbours refresh before the next tap, not 45s later.
+    private static final long FRESH_LINK_TICK_MS = 45_000;
+    private static final long FRESH_LINK_FIRST_CHECK_MS = 4_000;
+    private static final Set<String> sFreshLinkInFlight =
+            Collections.synchronizedSet(new HashSet<>());
+
+    private final Runnable freshLinkRunnable = new Runnable() {
+        @Override public void run() {
+        try {
+            if (sInstance != FlutePlaybackService.this || player == null) return;
+            int state = player.getPlaybackState();
+            if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
+                return; // disarmed; READY/resume re-arms
+            }
+            // Extraction only while READY + actually playing —
+            // never competing with the current load (BUFFERING)
+            // and never for a paused song (resume re-checks).
+            if (state == Player.STATE_READY && player.isPlaying()) {
+                refreshOneStaleNeighbour();
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE", "fresh-link tick failed: " + t);
+        } finally {
+            // Keep the 45s cadence while a song is loaded (paused
+            // ticks are a cheap no-op); ENDED/IDLE/onDestroy stop
+            // it via the checks above / removeCallbacks.
+            try {
+                if (sInstance == FlutePlaybackService.this && player != null
+                        && player.getPlaybackState() != Player.STATE_ENDED
+                        && player.getPlaybackState() != Player.STATE_IDLE) {
+                    mainHandler.postDelayed(this, FRESH_LINK_TICK_MS);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        }
+    };
+
+    /** (Re)arm the fresh-link tick: first check shortly after
+     *  READY/resume, then every 45s. Safe to call repeatedly. */
+    private void armFreshLinkRefresh() {
+        try {
+            mainHandler.removeCallbacks(freshLinkRunnable);
+            mainHandler.postDelayed(freshLinkRunnable,
+                    FRESH_LINK_FIRST_CHECK_MS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void disarmFreshLinkRefresh() {
+        try {
+            mainHandler.removeCallbacks(freshLinkRunnable);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String freshLinkSlotPlain(String slot) {
+        if ("next".equals(slot)) return "next gaane";
+        if ("prev".equals(slot)) return "pichhle gaane";
+        return "next ke baad wale gaane";
+    }
+
+    /** One tick's work: find the highest-priority stale neighbour
+     *  slot and refresh it. At most ONE extraction per tick, and
+     *  none while a previous fresh-link extraction is in flight.
+     *  Main thread only (handler + extraction callbacks are). */
+    private void refreshOneStaleNeighbour() {
+        if (!sFreshLinkInFlight.isEmpty()) return;
+        if (sPendingAdvanceIndex >= 0) return; // advance owns the window
+        MediaItem current = player.getCurrentMediaItem();
+        if (current == null || current.mediaId == null) return;
+        final String currentMediaId = current.mediaId;
+        JSONObject[] neighbours = windowNeighbours(currentMediaId);
+        if (neighbours == null) return;
+        // Priority: next, prev, next2 (indices into neighbours[]).
+        String[] slots = {"next", "prev", "next2"};
+        int[] order = {1, 0, 2};
+        int cur = player.getCurrentMediaItemIndex();
+        if (cur < 0) return;
+        long now = System.currentTimeMillis();
+        for (int k = 0; k < 3; k++) {
+            JSONObject entry = neighbours[order[k]];
+            if (entry == null) continue;
+            String slot = slots[k];
+            int target = "prev".equals(slot) ? cur - 1
+                    : "next".equals(slot) ? cur + 1 : cur + 2;
+            // Slot must already hold exactly this neighbour — a
+            // missing/wrong slot is the refill's job, not ours.
+            if (target < 0 || target >= player.getMediaItemCount()) continue;
+            MediaItem existing = player.getMediaItemAt(target);
+            final String expectedId = queueEntryMediaId(entry);
+            if (existing == null || !expectedId.equals(existing.mediaId)) {
+                continue;
+            }
+            final String videoId = entry.optString("videoId", "");
+            if (videoId.isEmpty()) continue;
+            // Downloaded: bytes serve from disk by videoId key,
+            // the stored URL's age cannot 403 it. Exempt.
+            if (downloadedUrl(videoId) != null) continue;
+            final String itemUrl = existing.localConfiguration != null
+                    && existing.localConfiguration.uri != null
+                    ? existing.localConfiguration.uri.toString() : "";
+            // Local file item: never swapped for a stream link.
+            if (itemUrl.startsWith("file:") || itemUrl.startsWith("content:")) {
+                continue;
+            }
+            StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
+            boolean cacheUsable = cached != null
+                    && !cached.isExpired(now)
+                    && !NewPipeAudio.isFormatDead(videoId, cached.formatClass);
+            // Compare Uri-normalised on both sides: the slot URL
+            // round-tripped through Uri.parse, the cache URL did
+            // not — a raw string compare could differ forever and
+            // re-swap the same link every tick.
+            boolean urlMatchesCache = cached != null
+                    && Uri.parse(cached.url).toString().equals(itemUrl);
+            boolean stale = !cacheUsable
+                    || cached.isStaleForPrefetch(now)
+                    || !urlMatchesCache;
+            if (!stale) continue;
+            // Shared 60s backoff with the window refill: a slot
+            // that just failed (either path) is left alone.
+            Long failedAt = sWindowRefillFailedAt.get(expectedId);
+            if (failedAt != null && now - failedAt < WINDOW_REFILL_RETRY_MS) {
+                continue;
+            }
+            // Cache already holds a FRESH link but the slot carries
+            // a different (older) URL: swap from cache, no
+            // extraction needed at all.
+            if (cacheUsable && !cached.isStaleForPrefetch(now)
+                    && !urlMatchesCache) {
+                MediaItem item = toMediaItem(cached.url, entry);
+                if (item == null) continue;
+                player.replaceMediaItem(target, item);
+                DiagnosticsLog.log("ENGINE", "fresh-link " + slot
+                        + " swapped to cached fresh link for \""
+                        + entry.optString("title", "") + "\" ("
+                        + (cached.ageMs(now) / 1000) + "s old, "
+                        + cached.formatClass + ")");
+                DiagnosticsLog.log("PLAY", freshLinkSlotPlain(slot)
+                        + " ka fresh link taiyaar: \""
+                        + entry.optString("title", "") + "\"");
+                return; // one slot per tick
+            }
+            if (!sFreshLinkInFlight.add(expectedId)) continue;
+            final JSONObject entryCopy = entry;
+            final String slotCopy = slot;
+            DiagnosticsLog.log("ENGINE", "fresh-link " + slot
+                    + " re-extracting stale link for \""
+                    + entry.optString("title", "") + "\" ("
+                    + (cached == null ? "no cache entry"
+                            : (cached.ageMs(now) / 1000) + "s old, "
+                                    + cached.formatClass) + ")");
+            resolveQueueStreamFreshPrefetch(videoId, result -> {
+                sFreshLinkInFlight.remove(expectedId);
+                try {
+                    String resultClass = result == null ? ""
+                            : result.formatClass != null
+                                    && !result.formatClass.isEmpty()
+                                    ? result.formatClass
+                                    : NewPipeAudio.formatClassOfUrl(
+                                            result.url == null ? "" : result.url);
+                    boolean failed = result == null || result.url == null
+                            || result.url.isEmpty()
+                            || (NewPipeAudio.isFormatDead(videoId, resultClass)
+                                    && downloadedUrl(videoId) == null);
+                    if (failed) {
+                        // KEEP the old item exactly as it was —
+                        // an aged link that might work beats an
+                        // empty slot. Back off 60s, no storm.
+                        if (sWindowRefillFailedAt.size() > 128) {
+                            long failNow = System.currentTimeMillis();
+                            sWindowRefillFailedAt.entrySet().removeIf(
+                                    e -> failNow - e.getValue()
+                                            >= WINDOW_REFILL_RETRY_MS);
+                        }
+                        sWindowRefillFailedAt.put(expectedId,
+                                System.currentTimeMillis());
+                        DiagnosticsLog.log("ENGINE", "fresh-link " + slotCopy
+                                + " refresh failed for \""
+                                + entryCopy.optString("title", "")
+                                + "\" — old item kept, backoff 60s");
+                        DiagnosticsLog.log("PLAY", freshLinkSlotPlain(slotCopy)
+                                + " ka fresh link nahi mila, purana rakha: \""
+                                + entryCopy.optString("title", "") + "\"");
+                        return;
+                    }
+                    if (player == null) return;
+                    int state = player.getPlaybackState();
+                    if (state == Player.STATE_ENDED
+                            || state == Player.STATE_IDLE) return;
+                    MediaItem nowCurrent = player.getCurrentMediaItem();
+                    if (nowCurrent == null
+                            || !currentMediaId.equals(nowCurrent.mediaId)) {
+                        return; // pointer moved — its window, its rules
+                    }
+                    int c = player.getCurrentMediaItemIndex();
+                    int t = "prev".equals(slotCopy) ? c - 1
+                            : "next".equals(slotCopy) ? c + 1 : c + 2;
+                    if (t < 0 || t >= player.getMediaItemCount()
+                            || t == c) return;
+                    MediaItem slotNow = player.getMediaItemAt(t);
+                    String slotUrlNow = slotNow != null
+                            && slotNow.localConfiguration != null
+                            && slotNow.localConfiguration.uri != null
+                            ? slotNow.localConfiguration.uri.toString() : "";
+                    // Replace only if the slot is unchanged since
+                    // the tick (same entry, same old URL) — a
+                    // refill/web hint that landed meanwhile wins.
+                    if (slotNow == null
+                            || !expectedId.equals(slotNow.mediaId)
+                            || !itemUrl.equals(slotUrlNow)) return;
+                    MediaItem item = toMediaItem(result.url, entryCopy);
+                    if (item == null) return;
+                    player.replaceMediaItem(t, item);
+                    sWindowRefillFailedAt.remove(expectedId);
+                    DiagnosticsLog.log("ENGINE", "fresh-link " + slotCopy
+                            + " replaced with fresh " + resultClass
+                            + " link for \""
+                            + entryCopy.optString("title", "") + "\"");
+                    DiagnosticsLog.log("PLAY", freshLinkSlotPlain(slotCopy)
+                            + " ka fresh link taiyaar: \""
+                            + entryCopy.optString("title", "") + "\"");
+                } catch (Throwable t) {
+                    DiagnosticsLog.log("ENGINE",
+                            "fresh-link " + slotCopy + " land failed: " + t);
+                }
+            });
+            return; // one slot per tick
         }
     }
 
@@ -3293,6 +3605,10 @@ public class FlutePlaybackService extends MediaSessionService {
         public void onIsPlayingChanged(boolean isPlaying) {
             updateCustomLayout(showPauseIcon());
             persistPlaybackIntentFromPlayer();
+            // Fresh-link prefetch: resume after a long pause
+            // re-checks neighbour links in ~4s (they aged while
+            // paused), instead of waiting for the next 45s tick.
+            if (isPlaying) armFreshLinkRefresh();
             // Speed re-assert (2026-12-17): if anything reset the
             // player to 1x (rebuild, session swap), the chosen
             // speed lands again on the next play instead of the
@@ -3375,6 +3691,12 @@ public class FlutePlaybackService extends MediaSessionService {
      * SEEK = 2 / PLAYLIST_CHANGED = 3 :1455-1473. */
     private boolean wasBuffering = false;
     private long bufferingSinceMs = 0;
+    // Plain [PLAY] diagnostics: last 2004/403 per video, so the
+    // READY line can say "purana link mar gaya" instead of
+    // blaming slow buffering when the wait was a format swap.
+    private static final long RECENT_403_WINDOW_MS = 60_000;
+    private static final java.util.Map<String, Long> sRecent403AtMs =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * Native stall watchdog (evening hunt 2026-12-18 Run 3).
@@ -3474,6 +3796,21 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("RECONNECT", "stall watchdog: still stalled for \""
                             + vid + "\" — standing down ("
                             + (local ? "downloaded/local item" : "advance resolving") + ")");
+                    // E60 (evening hunt Run 7): stand-down used to
+                    // return WITHOUT re-posting — the watchdog was
+                    // dead for this item forever (no state change
+                    // re-arms it while it stays BUFFERING). If the
+                    // advance then failed and the old item stayed
+                    // stalled, or the local item never recovered,
+                    // the silent infinite stall E20 exists to kill
+                    // was back. Stay armed: a pending advance
+                    // retries this same stage once it clears; a
+                    // local item resets to the seek-kick stage so
+                    // it gets kicked again after another 20s of
+                    // zero progress instead of once ever.
+                    if (local) stallStage = 0;
+                    else stallStage--;
+                    mainHandler.postDelayed(this, STALL_CHECK_MS);
                     return;
                 }
                 if (stallStage <= 3 && handleStreamError2004(item)) {
@@ -3608,6 +3945,7 @@ public class FlutePlaybackService extends MediaSessionService {
         public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
                 disarmStallWatchdog(false);
+                disarmFreshLinkRefresh();
                 // ENDED at queue end / IDLE on error: Media3 demotes
                 // and may remove the card — hold + re-post so Play /
                 // Next / Prev stay alive (toggle reloads/restarts).
@@ -3661,6 +3999,39 @@ public class FlutePlaybackService extends MediaSessionService {
                                 + DiagnosticsLog.count("native-stall")
                                 + ") — check NETWORK lines above");
                     }
+                    // Plain [PLAY] line (2026-12-18 evening): one
+                    // human line for a slow start — title, kitne
+                    // second me baja, plain reason. Technical
+                    // STATE/RECONNECT lines above stay as they are.
+                    if (stallMs >= 1500 && player != null
+                            && player.getPlayWhenReady()
+                            && player.getCurrentMediaItem() != null) {
+                        MediaItem readyItem = player.getCurrentMediaItem();
+                        String readyTitle = readyItem.mediaMetadata != null
+                                && readyItem.mediaMetadata.title != null
+                                ? readyItem.mediaMetadata.title.toString() : "";
+                        if (readyTitle.isEmpty()) {
+                            readyTitle = videoIdOf(readyItem.mediaId);
+                        }
+                        Long deadAt = sRecent403AtMs.get(
+                                videoIdOf(readyItem.mediaId));
+                        String plainReason;
+                        if (deadAt != null && System.currentTimeMillis()
+                                - deadAt < RECENT_403_WINDOW_MS) {
+                            plainReason = "purana link mar gaya (403),"
+                                    + " dusra format chalaya";
+                        } else if (stallMs >= 4000) {
+                            plainReason = "buffering slow,"
+                                    + " data der se aaya";
+                        } else {
+                            plainReason = "normal, thoda time laga";
+                        }
+                        DiagnosticsLog.log("PLAY", "\"" + readyTitle
+                                + "\" " + String.format(
+                                        java.util.Locale.US, "%.1f",
+                                        stallMs / 1000.0)
+                                + " second me baja — " + plainReason);
+                    }
                 }
                 // A song that reached READY ended its 2004 incident:
                 // a later failure (seek-back, replay) gets a fresh
@@ -3684,6 +4055,11 @@ public class FlutePlaybackService extends MediaSessionService {
                     pendingRefillReason = null;
                     refillWindowFromQueue(reason + "+ready");
                 }
+                // Fresh-link prefetch: first neighbour check ~4s
+                // after READY (refill lands first), then 45s ticks
+                // while playing. Catches links aged during a long
+                // buffering stall / previous song.
+                armFreshLinkRefresh();
             }
         }
 
@@ -4731,6 +5107,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (cached != null) failedClass = cached.formatClass;
             }
             String marked = NewPipeAudio.markStreamFailed(vid, failedClass, true);
+            // For the plain [PLAY] READY line's reason.
+            if (sRecent403AtMs.size() > 128) {
+                long pruneNow = System.currentTimeMillis();
+                sRecent403AtMs.entrySet().removeIf(
+                        e -> pruneNow - e.getValue() >= RECENT_403_WINDOW_MS);
+            }
+            sRecent403AtMs.put(vid, System.currentTimeMillis());
             StreamUrlCache.invalidate(vid);
             int purgedCache = StreamUrlCache.invalidateFormat(marked);
             int purgedWindow = purgeDeadWindowItems(vid, marked);
@@ -5962,6 +6345,7 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onDestroy() {
         disarmStallWatchdog(true);
+        disarmFreshLinkRefresh();
         unregisterNetworkDiagnostics();
         // Item 9: no pending load may land after teardown.
         try { cancelPendingLoad("onDestroy"); } catch (Throwable ignored) {}

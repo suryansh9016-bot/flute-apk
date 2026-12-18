@@ -824,7 +824,17 @@ public class FluteBridge {
             }
         } catch (Throwable ignored) {
         }
-        StreamUrlCache.Entry cached = StreamUrlCache.get(videoId);
+        // Fresh-link guard (2026-12-18 evening): an URGENT play
+        // must not gamble on an aged cached link (opus >120s /
+        // m4a >300s — those are the ones that 403 on tap and burn
+        // seconds on the alternate-format retry). It extracts
+        // fresh; the aged entry stays cached for background
+        // resolve (full TTL) and as a last-resort fallback below
+        // if the fresh extraction fails. Background neighbour
+        // resolve keeps the full TTL exactly as before.
+        StreamUrlCache.Entry cached = urgent
+                ? StreamUrlCache.getForUrgent(videoId)
+                : StreamUrlCache.get(videoId);
         if (cached != null) {
             DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
             final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
@@ -835,6 +845,10 @@ public class FluteBridge {
             mainHandler.post(() -> cb.onResult(hit));
             return;
         }
+        // Surviving entry after the urgent age guard = aged but
+        // still inside TTL with a live format: only a fallback.
+        final StreamUrlCache.Entry agedFallback = urgent
+                ? StreamUrlCache.peek(videoId) : null;
         // Load-path fix (2026-12-16): background neighbour
         // extraction must not compete with the tapped song still
         // buffering (log 20:28:16-18). Cache/download hits above
@@ -853,16 +867,38 @@ public class FluteBridge {
                     () -> resolveAudio(videoId, cb, false, deferrals + 1), 2000);
             return;
         }
-        extractAndCache(videoId, cb, urgent);
+        extractAndCache(videoId, cb, urgent, agedFallback);
     }
 
     private void extractAndCache(final String videoId,
                                  final NewPipeAudio.AudioCallback cb,
-                                 boolean urgent) {
+                                 boolean urgent,
+                                 final StreamUrlCache.Entry agedFallback) {
         NewPipeAudio.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
                 StreamUrlCache.put(videoId, result.url, result.bitrate,
                         result.mimeType, result.formatName);
+                cb.onResult(result);
+                return;
+            }
+            // Fresh extraction failed: the aged cached link (kept
+            // by getForUrgent) is a better last resort than no
+            // song at all — if it 403s, the 2004 in-place retry
+            // still owns recovery. Never served first any more.
+            if (agedFallback != null
+                    && !agedFallback.isExpired(System.currentTimeMillis())
+                    && !NewPipeAudio.isFormatDead(videoId,
+                            agedFallback.formatClass)) {
+                DiagnosticsLog.log("ENGINE", "fresh extraction failed for \""
+                        + videoId + "\" — aged cached link as last resort");
+                final NewPipeAudio.AudioResult hit =
+                        new NewPipeAudio.AudioResult();
+                hit.url = agedFallback.url;
+                hit.bitrate = agedFallback.bitrate;
+                hit.mimeType = agedFallback.mimeType;
+                hit.formatName = agedFallback.formatName;
+                cb.onResult(hit);
+                return;
             }
             cb.onResult(result);
         }, urgent);
@@ -1346,15 +1382,36 @@ public class FluteBridge {
         // cannot re-record the song after this returns.
         if (videoId != null && !videoId.isEmpty()) {
             CacheWriter writer;
+            List<String> waiters;
             synchronized (sCacheLock) {
                 sCachePaused.remove(videoId);
                 if (sCacheWaiters.containsKey(videoId)) {
                     sCacheCancelled.add(videoId);
                 }
+                // E61 (evening hunt Run 7): supersede the dying
+                // attempt exactly like pause does. Without the
+                // generation bump + waiter removal, a remove ->
+                // immediate re-download joined the CANCELLED
+                // attempt's waiter list (cacheTrack clears the
+                // cancelled flag, then joins) and was answered
+                // "removed"/failed by the dying thread instead of
+                // downloading. Answer the old waiters now with the
+                // same false/"removed" finishCacheDownload would
+                // have sent; the cancelled flag stays set so a
+                // download thread that already passed its
+                // generation check still stops at its lock check
+                // (a fresh cacheTrack clears it).
+                bumpCacheGeneration(videoId);
                 writer = sCacheWriters.get(videoId);
+                waiters = sCacheWaiters.remove(videoId);
             }
             if (writer != null) {
                 try { writer.cancel(); } catch (Exception ignored) {}
+            }
+            if (waiters != null) {
+                for (String reqId : waiters) {
+                    sendCacheResult(reqId, videoId, "cache", false, 0, "removed");
+                }
             }
         }
         sCacheQueryExecutor.execute(() -> {
@@ -1723,10 +1780,20 @@ public class FluteBridge {
             } catch (Exception ignored) {}
             return;
         }
+        // Evening hunt Run 6: web advance timeout is 1.2s — if this
+        // runnable sat on a busy main thread past it, the web has
+        // already fallen back to resolve-and-play; seeking now
+        // would double-start (advance play + extraction ACTION_PLAY
+        // restart/buffer). Answer false without seeking instead.
+        final long advanceRequestedAtMs = System.currentTimeMillis();
         a.runOnUiThread(() -> {
             boolean ok = false;
             try {
-                ok = FlutePlaybackService.advanceToNextIfQueued(videoId);
+                if (System.currentTimeMillis() - advanceRequestedAtMs <= 1100) {
+                    ok = FlutePlaybackService.advanceToNextIfQueued(videoId);
+                } else {
+                    DiagnosticsLog.log("ENGINE", "advanceNativeNext answer too late (>1.1s main-thread queue) — not seeking, web fallback owns it");
+                }
             } catch (Throwable ignored) {
                 ok = false;
             }
@@ -1762,10 +1829,20 @@ public class FluteBridge {
             } catch (Exception ignored) {}
             return;
         }
+        // Evening hunt Run 6: web advance timeout is 1.2s — if this
+        // runnable sat on a busy main thread past it, the web has
+        // already fallen back to resolve-and-play; seeking now
+        // would double-start (advance play + extraction ACTION_PLAY
+        // restart/buffer). Answer false without seeking instead.
+        final long advanceRequestedAtMs = System.currentTimeMillis();
         a.runOnUiThread(() -> {
             boolean ok = false;
             try {
-                ok = FlutePlaybackService.advanceToPreviousIfQueued(videoId);
+                if (System.currentTimeMillis() - advanceRequestedAtMs <= 1100) {
+                    ok = FlutePlaybackService.advanceToPreviousIfQueued(videoId);
+                } else {
+                    DiagnosticsLog.log("ENGINE", "advanceNativePrev answer too late (>1.1s main-thread queue) — not seeking, web fallback owns it");
+                }
             } catch (Throwable ignored) {
                 ok = false;
             }
