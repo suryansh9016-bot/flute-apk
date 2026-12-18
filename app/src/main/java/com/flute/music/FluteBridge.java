@@ -1114,12 +1114,61 @@ public class FluteBridge {
     public void cacheTrack(final String videoId, final String title, final String artist,
                            final String artworkUrl, final double durationMsRaw,
                            final String requestId) {
+        // Master batch 2026-12-18: his log still showed
+        // "cacheTrack bridge threw (Java exception was raised
+        // during method invocation)" — ANY throw inside this
+        // @JavascriptInterface method surfaces in JS as that
+        // opaque line, with the real cause lost. The bridge
+        // entry must never throw: null-safe params, finite
+        // duration, whole body guarded, exact exception logged
+        // to Diagnostics and answered as a failed cache result
+        // (the web row then shows failed, not a bridge crash).
+        try {
+            cacheTrackImpl(videoId,
+                    title == null ? "" : title,
+                    artist == null ? "" : artist,
+                    artworkUrl == null ? "" : artworkUrl,
+                    durationMsRaw,
+                    requestId == null ? "" : requestId);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("CACHE", "cacheTrack failed for " + videoId
+                    + ": " + t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : " — " + t.getMessage()));
+            // A throw after waiter registration must not leak the
+            // waiter: a retry would join a download that will
+            // never answer. Drop only THIS requestId; a joined
+            // in-flight download keeps its other waiters.
+            try {
+                synchronized (sCacheLock) {
+                    List<String> waiters = sCacheWaiters.get(videoId);
+                    if (waiters != null) {
+                        waiters.remove(requestId == null ? "" : requestId);
+                        if (waiters.isEmpty()) sCacheWaiters.remove(videoId);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try {
+                sendCacheResult(requestId == null ? "" : requestId,
+                        videoId == null ? "" : videoId, "cache", false, 0,
+                        "cacheTrack failed: " + t.getClass().getSimpleName());
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void cacheTrackImpl(final String videoId, final String title,
+                                final String artist, final String artworkUrl,
+                                final double durationMsRaw,
+                                final String requestId) {
         // double, not long: a fractional JS number (duration 271.234s
         // * 1000) cannot convert to Java long across the WebView
         // bridge and the call threw synchronously in JS — the
         // "Couldn't save — bridge call failed" rows. Round here;
-        // web also rounds now, belt and braces.
-        final long durationMs = Math.round(durationMsRaw);
+        // web also rounds now, belt and braces. NaN/Infinity from
+        // a bad duration must not become Long.MAX_VALUE either.
+        final long durationMs = Double.isFinite(durationMsRaw)
+                ? Math.max(0, Math.min(Math.round(durationMsRaw),
+                        24L * 60 * 60 * 1000))
+                : 0;
         final Context appCtx = appContext;
         if (videoId == null || videoId.isEmpty()) {
             sendCacheResult(requestId, videoId, "cache", false, 0, "No video id.");
@@ -1251,7 +1300,7 @@ public class FluteBridge {
             DiagnosticsLog.log("CACHE", "downloaded \"" + title + "\" (" + videoId
                     + ") " + bytes + " bytes");
             finishCacheDownload(videoId, generation, true, bytes, null);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             if (!isCurrentCacheGeneration(videoId, generation)) return; // superseded attempt
             synchronized (sCacheLock) {
                 if (sCachePaused.contains(videoId)) {
@@ -1261,7 +1310,8 @@ public class FluteBridge {
                 }
             }
             String err = e.getMessage() == null ? "download failed" : e.getMessage();
-            DiagnosticsLog.log("CACHE", "download FAILED for " + videoId + " (" + err + ")");
+            DiagnosticsLog.log("CACHE", "download FAILED for " + videoId + " ("
+                    + e.getClass().getSimpleName() + ": " + err + ")");
             finishCacheDownload(videoId, generation, false, 0, err);
         } finally {
             if (cds != null) {

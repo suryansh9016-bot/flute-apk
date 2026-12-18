@@ -212,20 +212,47 @@ public class NewPipeAudio {
 
     /** True when this format must not be handed out for this video
      *  right now (per-video memory OR the global recent-failure
-     *  window). StreamUrlCache.get and the window checks use this
-     *  so a dead-format URL is never served from cache/window. */
+     *  window). Aged/no-age-known serving paths use this so a
+     *  dead-format URL is never served from cache/window.
+     *  Abyss Watchers 2026-12-18 21:32: the global window is
+     *  evidence about AGED urls of that format (other songs'
+     *  403s), not proof a URL minted seconds ago is dead — both
+     *  formats globally dead made every neighbour refill back
+     *  off and left prev/next/next2 empty. Fresh-URL paths use
+     *  the two narrower tests below instead: per-video death
+     *  always blocks, global-only death blocks only aged urls. */
     public static boolean isFormatDead(String videoId, String formatClass) {
+        return isFormatDeadForVideo(videoId, formatClass)
+                || isFormatDeadGlobally(formatClass);
+    }
+
+    /** This song's own format failed recently (30m) — even a
+     *  fresh URL of it is suspect for this video. */
+    public static boolean isFormatDeadForVideo(String videoId,
+                                               String formatClass) {
+        if (videoId == null || formatClass == null
+                || formatClass.isEmpty()) return false;
+        long now = System.currentTimeMillis();
+        if (FORMAT_OPUS.equals(formatClass)) {
+            return deadUntil(VIDEO_OPUS_DEAD_UNTIL.get(videoId), now);
+        }
+        if (FORMAT_M4A.equals(formatClass)) {
+            return deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), now);
+        }
+        return false;
+    }
+
+    /** Some song's format failed recently (10m) — aged urls of
+     *  that format are suspect everywhere; a fresh mint is not
+     *  condemned by this alone. */
+    public static boolean isFormatDeadGlobally(String formatClass) {
         if (formatClass == null || formatClass.isEmpty()) return false;
         long now = System.currentTimeMillis();
         if (FORMAT_OPUS.equals(formatClass)) {
-            return now < sGlobalOpusDeadUntilMs
-                    || (videoId != null
-                        && deadUntil(VIDEO_OPUS_DEAD_UNTIL.get(videoId), now));
+            return now < sGlobalOpusDeadUntilMs;
         }
         if (FORMAT_M4A.equals(formatClass)) {
-            return now < sGlobalM4aDeadUntilMs
-                    || (videoId != null
-                        && deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), now));
+            return now < sGlobalM4aDeadUntilMs;
         }
         return false;
     }
@@ -277,6 +304,43 @@ public class NewPipeAudio {
         markStreamFailed(videoId, "", false);
     }
 
+    /** Stale-flag fix 2026-12-18 22:02 log: opus played fine
+     *  (Holding On, NewPipe OK opus) yet both formats stayed
+     *  marked dead, so every window refill backed off and
+     *  nothing pre-buffered. A format that just reached
+     *  READY/PLAYING has proved itself alive: clear its
+     *  per-video AND global dead marks immediately. Only the
+     *  played class clears — the other class keeps its mark. */
+    public static void markStreamSucceeded(String videoId,
+                                           String formatClass) {
+        if (formatClass == null || formatClass.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        boolean cleared = false;
+        if (FORMAT_OPUS.equals(formatClass)) {
+            if (videoId != null
+                    && VIDEO_OPUS_DEAD_UNTIL.remove(videoId) != null) {
+                cleared = true;
+            }
+            if (now < sGlobalOpusDeadUntilMs) {
+                sGlobalOpusDeadUntilMs = 0;
+                cleared = true;
+            }
+        } else if (FORMAT_M4A.equals(formatClass)) {
+            if (videoId != null
+                    && VIDEO_M4A_DEAD_UNTIL.remove(videoId) != null) {
+                cleared = true;
+            }
+            if (now < sGlobalM4aDeadUntilMs) {
+                sGlobalM4aDeadUntilMs = 0;
+                cleared = true;
+            }
+        }
+        if (cleared) {
+            DiagnosticsLog.log("ENGINE", "format health: " + formatClass
+                    + " played OK — dead flag cleared (video+global)");
+        }
+    }
+
     /** Audit Part B: record the format actually PLAYED after an
      *  instant-alternate swap — extraction had stamped the
      *  pre-swap class, so the next both-dead retry alternated
@@ -310,6 +374,12 @@ public class NewPipeAudio {
     private static final ConcurrentHashMap<String, StashedAlternate>
             ALTERNATE_STASH = new ConcurrentHashMap<>();
     private static final long ALTERNATE_MAX_AGE_MS = 3 * 60 * 1000;
+    /** Abyss Watchers 2026-12-18: an aged window item 403'd with
+     *  no usable stash, so recovery paid extraction(s). Aged m4a
+     *  urls routinely play minutes later (background neighbours
+     *  are m4a-first for exactly that reason; cache TTL 8m), so
+     *  an m4a alternate stays swappable longer; opus keeps 3m. */
+    private static final long ALTERNATE_M4A_MAX_AGE_MS = 6 * 60 * 1000;
 
     private static void stashAlternate(String videoId, AudioResult out) {
         try {
@@ -322,7 +392,8 @@ public class NewPipeAudio {
                 return;
             }
             if (ALTERNATE_STASH.size() > 128) {
-                long cutoff = System.currentTimeMillis() - ALTERNATE_MAX_AGE_MS;
+                long cutoff = System.currentTimeMillis()
+                        - ALTERNATE_M4A_MAX_AGE_MS;
                 ALTERNATE_STASH.entrySet().removeIf(e -> e.getValue().atMs < cutoff);
                 if (ALTERNATE_STASH.size() > 128) ALTERNATE_STASH.clear();
             }
@@ -346,7 +417,9 @@ public class NewPipeAudio {
             if (videoId == null) return null;
             StashedAlternate s = ALTERNATE_STASH.remove(videoId);
             if (s == null || s.url == null || s.url.isEmpty()) return null;
-            if (System.currentTimeMillis() - s.atMs > ALTERNATE_MAX_AGE_MS) {
+            long maxAgeMs = FORMAT_M4A.equals(s.formatClass)
+                    ? ALTERNATE_M4A_MAX_AGE_MS : ALTERNATE_MAX_AGE_MS;
+            if (System.currentTimeMillis() - s.atMs > maxAgeMs) {
                 return null;
             }
             if (failedClass != null && !failedClass.isEmpty()
@@ -411,6 +484,10 @@ public class NewPipeAudio {
         public String alternateFormatName = "";
         public String alternateFormatClass = "";
         public int alternateItag = 0;
+        /** True only for a URL minted by THIS extraction (not a
+         *  cache/download hit): a fresh mint may pre-buffer even
+         *  when its format carries a stale dead mark. */
+        public boolean freshExtraction = false;
         public String error = "";
     }
 
@@ -553,6 +630,26 @@ public class NewPipeAudio {
             } else if (m4aDead && !opusDead) {
                 preferClass = FORMAT_OPUS; preferReason = "m4a dead (video/global)";
             } else if (opusDead && m4aDead) {
+                // Abyss Watchers 2026-12-18 21:32: both-globally-
+                // dead (other songs' 403s) fell to default ranking
+                // = opus, refill then backed off on the dead
+                // format and prev/next/next2 stayed empty. A URL
+                // minted now is fresh, so when at most one format
+                // is dead FOR THIS VIDEO, background pre-buffers
+                // the per-video-alive one (m4a when both are only
+                // globally dead — it ages better in the window).
+                // Both per-video dead keeps the old behaviour:
+                // urgent alternates, background backs off.
+                if (opusDeadVideo && !m4aDeadVideo) {
+                    preferClass = FORMAT_M4A;
+                    preferReason = "opus dead for video, m4a only globally dead — fresh m4a";
+                } else if (m4aDeadVideo && !opusDeadVideo) {
+                    preferClass = FORMAT_OPUS;
+                    preferReason = "m4a dead for video, opus only globally dead — fresh opus";
+                } else if (!opusDeadVideo && !m4aDeadVideo) {
+                    preferClass = FORMAT_M4A;
+                    preferReason = "both only globally dead — fresh m4a (background)";
+                } else {
                 // Both dead for this video: fresh URL either way,
                 // but ALTERNATE away from the format chosen last
                 // time — default ranking re-picked opus on every
@@ -566,9 +663,19 @@ public class NewPipeAudio {
                 } else if (effectiveUrgent && FORMAT_M4A.equals(last)) {
                     preferClass = FORMAT_OPUS;
                     preferReason = "both formats dead, alternating to opus";
+                } else if (!effectiveUrgent) {
+                    // 22:02 log: background both-dead fell to
+                    // default ranking = opus, refill then backed
+                    // off on the dead flag. Pre-buffer fresh m4a
+                    // instead (ages better in the window); the
+                    // refill accepts a fresh mint (see
+                    // freshExtraction) instead of backing off.
+                    preferClass = FORMAT_M4A;
+                    preferReason = "both formats dead, fresh m4a (background)";
                 } else {
                     preferClass = "";
                     preferReason = "both formats dead, default ranking";
+                }
                 }
             } else if (!effectiveUrgent) {
                 // Neighbour/pre-resolve/download: the URL will sit
@@ -704,6 +811,7 @@ public class NewPipeAudio {
                                 + (effectiveUrgent ? " urgent" : " background")
                                 + " (" + preferReason + ")");
                         if (out.url.isEmpty()) out.error = "empty stream url";
+                        else out.freshExtraction = true;
                     }
                 }
             } catch (ExtractionException e) {
@@ -822,6 +930,7 @@ public class NewPipeAudio {
         c.alternateFormatName = r.alternateFormatName;
         c.alternateFormatClass = r.alternateFormatClass;
         c.alternateItag = r.alternateItag; c.error = r.error;
+        c.freshExtraction = r.freshExtraction;
         return c;
     }
 

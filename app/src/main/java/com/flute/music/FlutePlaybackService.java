@@ -1640,6 +1640,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.bitrate = cached.bitrate;
                 hit.mimeType = cached.mimeType;
                 hit.formatName = cached.formatName;
+                hit.formatClass = cached.formatClass;
                 new android.os.Handler(android.os.Looper.getMainLooper())
                         .post(() -> cb.onResult(hit));
                 return;
@@ -1691,6 +1692,46 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             cb.onResult(result);
         }, false);
+    }
+
+    /** Abyss Watchers 2026-12-18: an extraction result whose
+     *  format is dead FOR THIS VIDEO (joined a pre-mark
+     *  extraction, or both-dead ranking) used to be discarded /
+     *  re-extracted even though the same extraction carried the
+     *  other format. Swap to that alternate in place when it is
+     *  per-video alive (global-only death does not block a fresh
+     *  mint); cache it so the window age proof matches the slot.
+     *  Returns true when the result now carries the alternate. */
+    private boolean swapResultToLiveAlternate(
+            String videoId, NewPipeAudio.AudioResult result, String why) {
+        try {
+            if (result == null || result.alternateUrl == null
+                    || result.alternateUrl.isEmpty()
+                    || result.alternateFormatClass == null
+                    || result.alternateFormatClass.isEmpty()
+                    || result.alternateFormatClass.equals(result.formatClass)
+                    || NewPipeAudio.isFormatDeadForVideo(
+                            videoId, result.alternateFormatClass)) {
+                return false;
+            }
+            DiagnosticsLog.log("ENGINE", why + " instant alternate for \""
+                    + videoId + "\": " + result.formatClass + " -> "
+                    + result.alternateFormatClass + " itag="
+                    + result.alternateItag
+                    + " (same extraction, no re-extract)");
+            result.url = result.alternateUrl;
+            result.bitrate = result.alternateBitrate;
+            result.mimeType = result.alternateMimeType;
+            result.formatName = result.alternateFormatName;
+            result.formatClass = result.alternateFormatClass;
+            result.itag = result.alternateItag;
+            NewPipeAudio.noteChosenFormat(videoId, result.formatClass);
+            StreamUrlCache.put(videoId, result.url, result.bitrate,
+                    result.mimeType, result.formatName);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /** v1.8.14 fix: first PLAYABLE index at-or-after `start`,
@@ -1831,27 +1872,39 @@ public class FlutePlaybackService extends MediaSessionService {
      *  Next/Prev surface (notification, session/headphone, Repeat-2
      *  double-tap) goes through here so they all get the gapless
      *  path; ENDED/radio/restart keep playQueueEntryAt directly. */
+    /** Next-instant silence (2026-12-18 20:45 IST report, Abyss
+     *  re-check same night): a manual Next/Prev whose target is
+     *  not pre-buffered must stop the old song at the tap, not
+     *  keep it playing through the resolve/fetch. Direct
+     *  player.pause() only — cancelPendingLoad would bump the
+     *  advance generation and discard the very resolve/refill
+     *  the tap started. Card/session stay via the paused
+     *  foreground hold (controls never-off); the landing
+     *  playQueueEntryAt play()s the new item. Only a sounding /
+     *  buffering item is paused: ENDED (natural-end refill) and
+     *  IDLE (terminal-error refill) have no old audio to silence
+     *  and their playWhenReady semantics stay untouched. */
+    private void pauseOldAudioForManualAdvance(String why) {
+        try {
+            if (player == null || !player.getPlayWhenReady()) return;
+            int state = player.getPlaybackState();
+            if (state != Player.STATE_READY
+                    && state != Player.STATE_BUFFERING) return;
+            player.pause();
+            schedulePausedForegroundHold(false);
+            DiagnosticsLog.log("ENGINE", why
+                    + ": old audio paused instantly while target resolves");
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void advanceToQueueIndex(int targetIndex, int step) {
         noteExplicitPlaySuperseded(step > 0 ? "next" : "prev");
         if (tryWindowSeekToQueueIndex(targetIndex, step)) return;
-        // Next-instant (2026-12-18 20:45 IST report): no live
-        // window slot, so the target must resolve/extract first.
-        // The old item used to keep PLAYING through that resolve
-        // ("clicked next, previous song was playing because next
-        // was being searched"). Silence it at the tap; the
-        // resolve callback play()s the new item when it lands.
-        // Direct player.pause() only — cancelPendingLoad would
-        // bump the advance generation and discard this resolve.
-        // Card/session stay via the paused foreground hold.
-        try {
-            if (player != null && player.getPlayWhenReady()) {
-                player.pause();
-                schedulePausedForegroundHold(false);
-                DiagnosticsLog.log("ENGINE", "advance " + (step > 0 ? "NEXT" : "PREV")
-                        + " miss: old audio paused instantly while target resolves");
-            }
-        } catch (Throwable ignored) {
-        }
+        // No live window slot: silence the old song at the tap
+        // while the target resolves (see helper above).
+        pauseOldAudioForManualAdvance("advance "
+                + (step > 0 ? "NEXT" : "PREV") + " miss");
         playQueueEntryAt(targetIndex, step);
     }
 
@@ -2158,17 +2211,39 @@ public class FlutePlaybackService extends MediaSessionService {
                 && s.player.getPlaybackState() == Player.STATE_BUFFERING;
     }
 
-    /** A window item whose stream format recently 2004'd (for its
-     *  video, or globally) — seeking into it would replay the dead
-     *  URL. Such items are purged/replaced, never seeked into. */
+    /** A window item whose stream format recently 2004'd —
+     *  seeking into it would replay the dead URL. Such items are
+     *  purged/replaced, never seeked into. Per-video death always
+     *  counts. Global-only death (Abyss Watchers 2026-12-18:
+     *  both formats globally dead from other songs, every
+     *  neighbour backed off) counts only for an AGED link: a
+     *  slot URL the cache proves fresh (same URL, inside the
+     *  fresh-link stale threshold) is seekable, which is also
+     *  what stops the refill re-resolving it in a loop. No cache
+     *  proof / aged / mismatched URL stays conservative-dead. */
     private boolean isDeadWindowItem(MediaItem item) {
         if (item == null || item.mediaId == null) return false;
         String url = item.localConfiguration != null
                 && item.localConfiguration.uri != null
                 ? item.localConfiguration.uri.toString() : "";
         String cls = NewPipeAudio.formatClassOfUrl(url);
-        if (!NewPipeAudio.isFormatDead(videoIdOf(item.mediaId), cls)) {
+        String videoId = videoIdOf(item.mediaId);
+        if (!NewPipeAudio.isFormatDead(videoId, cls)) {
             return false;
+        }
+        // Stale-flag fix 22:02: a slot URL the cache proves
+        // FRESH (same URL, inside stale threshold) is seekable
+        // whatever dead mark its format carries — the mark is
+        // about the aged URL that 403'd. Without this the slot
+        // never matched and refill backed off forever.
+        {
+            StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
+            long nowMs = System.currentTimeMillis();
+            if (cached != null && !cached.isExpired(nowMs)
+                    && !cached.isStaleForPrefetch(nowMs)
+                    && Uri.parse(cached.url).toString().equals(url)) {
+                return false; // fresh mint, dead mark is about aged urls
+            }
         }
         // Re-check (2026-12-16): a fully-downloaded item serves its
         // bytes from disk by videoId cache key — the stored URL's
@@ -2518,9 +2593,19 @@ public class FlutePlaybackService extends MediaSessionService {
                 continue;
             }
             StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
+            // Global-only death condemns the cached link only once
+            // aged past the stale threshold (Abyss 2026-12-18);
+            // a fresh both-globally-dead link is usable and must
+            // not re-extract every 45s tick.
+            // Master batch 2026-12-18 lifecycle: per-video death
+            // condemns the AGED link, not a fresh mint — the old
+            // test made every 45s tick re-extract a neighbour
+            // whose fresh link was already in the slot.
             boolean cacheUsable = cached != null
                     && !cached.isExpired(now)
-                    && !NewPipeAudio.isFormatDead(videoId, cached.formatClass);
+                    && !(NewPipeAudio.isFormatDead(
+                            videoId, cached.formatClass)
+                            && cached.isStaleForPrefetch(now));
             // Compare Uri-normalised on both sides: the slot URL
             // round-tripped through Uri.parse, the cache URL did
             // not — a raw string compare could differ forever and
@@ -2573,9 +2658,25 @@ public class FlutePlaybackService extends MediaSessionService {
                                     ? result.formatClass
                                     : NewPipeAudio.formatClassOfUrl(
                                             result.url == null ? "" : result.url);
+                    // Per-video death only (Abyss 2026-12-18): a
+                    // fresh global-only-dead link replaces the aged
+                    // slot link instead of backing off; a per-video-
+                    // dead primary tries its same-extraction
+                    // alternate before this counts as failed.
+                    if (result != null && result.url != null
+                            && !result.url.isEmpty()
+                            && NewPipeAudio.isFormatDeadForVideo(
+                                    videoId, resultClass)
+                            && downloadedUrl(videoId) == null
+                            && swapResultToLiveAlternate(videoId, result,
+                                    "fresh-link " + slotCopy)) {
+                        resultClass = result.formatClass;
+                    }
                     boolean failed = result == null || result.url == null
                             || result.url.isEmpty()
-                            || (NewPipeAudio.isFormatDead(videoId, resultClass)
+                            || (!result.freshExtraction
+                                    && NewPipeAudio.isFormatDeadForVideo(
+                                            videoId, resultClass)
                                     && downloadedUrl(videoId) == null);
                     if (failed) {
                         // KEEP the old item exactly as it was —
@@ -2746,10 +2847,29 @@ public class FlutePlaybackService extends MediaSessionService {
                 // neighbour: purge cache, clear the dead slot,
                 // back off 60s, NO chain. Downloaded items exempt
                 // (bytes from disk, format cannot 2004 them).
+                // Abyss Watchers 2026-12-18: only PER-VIDEO death
+                // backs off now. Global-only death (other songs'
+                // 403s) with a URL minted by this extraction is
+                // pre-buffered — cache put + age-aware
+                // isDeadWindowItem keep the slot matching, so no
+                // loop returns. A per-video-dead primary first
+                // tries the same extraction's alternate.
                 String resultClass = result.formatClass != null
                         && !result.formatClass.isEmpty() ? result.formatClass
                         : NewPipeAudio.formatClassOfUrl(result.url);
-                if (NewPipeAudio.isFormatDead(videoId, resultClass)
+                if (NewPipeAudio.isFormatDeadForVideo(videoId, resultClass)
+                        && downloadedUrl(videoId) == null
+                        && swapResultToLiveAlternate(videoId, result,
+                                "window refill " + slot)) {
+                    resultClass = result.formatClass;
+                }
+                // Stale-flag fix 22:02: a FRESH extraction mint
+                // pre-buffers even when its format is dead-marked
+                // (background both-dead now mints fresh m4a);
+                // backing off left count=1 and every Next paid
+                // full load. Only an aged/cache result backs off.
+                if (!result.freshExtraction
+                        && NewPipeAudio.isFormatDeadForVideo(videoId, resultClass)
                         && downloadedUrl(videoId) == null) {
                     StreamUrlCache.invalidate(videoId);
                     sWindowRefillFailedAt.put(expectedId,
@@ -4033,6 +4153,22 @@ public class FlutePlaybackService extends MediaSessionService {
                                 + " second me baja — " + plainReason);
                     }
                 }
+                // Stale-flag fix 22:02: READY proves the played
+                // format alive — clear its dead marks so window
+                // refill stops backing off on a stale flag.
+                if (player != null && player.getCurrentMediaItem() != null) {
+                    MediaItem readyNow = player.getCurrentMediaItem();
+                    String readyUrl = readyNow.localConfiguration != null
+                            && readyNow.localConfiguration.uri != null
+                            ? readyNow.localConfiguration.uri.toString() : "";
+                    // Downloaded bytes prove nothing about the
+                    // stream format — only a streamed READY clears.
+                    if (downloadedUrl(videoIdOf(readyNow.mediaId)) == null) {
+                        NewPipeAudio.markStreamSucceeded(
+                                videoIdOf(readyNow.mediaId),
+                                NewPipeAudio.formatClassOfUrl(readyUrl));
+                    }
+                }
                 // A song that reached READY ended its 2004 incident:
                 // a later failure (seek-back, replay) gets a fresh
                 // retry budget instead of dropping to YT.
@@ -4322,6 +4458,10 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         if (wrap < 0) return false;
         DiagnosticsLog.log("STATE", "native ENDED -> wrap to index " + wrap + " (repeat-all)");
+        // Manual-Next wrap fallback (refill unavailable): silence
+        // the old song while the wrap target resolves. ENDED /
+        // terminal-error wraps are not READY/BUFFERING, untouched.
+        pauseOldAudioForManualAdvance("repeat-all wrap");
         playQueueEntryAt(wrap, +1);
         return true;
     }
@@ -4390,11 +4530,23 @@ public class FlutePlaybackService extends MediaSessionService {
                 && refillNowMs - sRadioRefillAtMs < 30000) {
             DiagnosticsLog.log("STATE", "native radio refill already fetching for \""
                     + seedVideoId + "\" — not starting another");
+            // A manual Next joining an in-flight fetch silences
+            // the old song too (ENDED re-fires are untouched).
+            pauseOldAudioForManualAdvance("queue-end radio refill (joined)");
             return true;
         }
         sRadioRefillSeed = seedVideoId;
         sRadioRefillAtMs = refillNowMs;
         sRadioRefillGen = gen;
+        // Manual Next at the queue end (notification/headphone/
+        // Repeat-2 double) reaches here with the old song still
+        // sounding — silence it while radio fetches, same as a
+        // window-miss advance. Natural-end/terminal callers are
+        // ENDED/IDLE, so the helper leaves them untouched. The
+        // fetch callback play()s the first new entry; on failure
+        // the repeat-all wrap plays, else the card stays paused
+        // (Play resumes the old song).
+        pauseOldAudioForManualAdvance("queue-end radio refill");
         int radioRefills = DiagnosticsLog.count("native-radio-refill");
         int seedRefills = DiagnosticsLog.count("native-radio-seed:" + seedVideoId);
         DiagnosticsLog.log("REFILL", "native radio refill #" + radioRefills
@@ -5247,44 +5399,58 @@ public class FlutePlaybackService extends MediaSessionService {
                     // that just 2004'd (joined a pre-mark
                     // extraction, or both-dead ranking) — play the
                     // other format from the SAME extraction now
-                    // instead of a second ~2s extraction.
-                    if (failedClass != null && !failedClass.isEmpty()
-                            && failedClass.equals(result.formatClass)
-                            && result.alternateUrl != null
-                            && !result.alternateUrl.isEmpty()
-                            && !failedClass.equals(result.alternateFormatClass)) {
-                        DiagnosticsLog.log("RECONNECT", "2004 retry instant alternate for \""
-                                + vid + "\": " + result.formatClass + " -> "
-                                + result.alternateFormatClass + " itag="
-                                + result.alternateItag + " (same extraction, no re-extract)");
-                        result.url = result.alternateUrl;
-                        result.bitrate = result.alternateBitrate;
-                        result.mimeType = result.alternateMimeType;
-                        result.formatName = result.alternateFormatName;
-                        result.formatClass = result.alternateFormatClass;
-                        result.itag = result.alternateItag;
-                        NewPipeAudio.noteChosenFormat(vid, result.formatClass);
+                    // instead of a second ~2s extraction. Abyss
+                    // Watchers 2026-12-18 21:32 generalised: any
+                    // PER-VIDEO-dead primary swaps to its live
+                    // alternate; a merely GLOBAL-dead fresh result
+                    // (m4a dead from another song) plays as-is —
+                    // the old isFormatDead test re-extracted the
+                    // same m4a a second time for nothing.
+                    if (result.formatClass != null
+                            && !result.formatClass.isEmpty()
+                            && (result.formatClass.equals(failedClass)
+                                || NewPipeAudio.isFormatDeadForVideo(
+                                        vid, result.formatClass))
+                            && downloadedUrl(vid) == null) {
+                        swapResultToLiveAlternate(vid, result,
+                                "2004 retry");
                     }
                     if (!reextracted && result.formatClass != null
                             && !result.formatClass.isEmpty()
-                            && NewPipeAudio.isFormatDead(vid, result.formatClass)
+                            && NewPipeAudio.isFormatDeadForVideo(
+                                    vid, result.formatClass)
                             && downloadedUrl(vid) == null) {
                         // Re-check (2026-12-16): the retry JOINED an
                         // extraction that started before the format
-                        // was marked dead (neighbour pre-resolve), so
-                        // it handed back the dead shape. Playing it
-                        // would 2004 again and burn budget attempt 2
-                        // on a known-dead URL. Extract once more —
-                        // the in-flight holder is cleared by now, so
-                        // health ranking picks the alternate. (Both
-                        // formats dead also lands here once; the
-                        // re-extract then plays the default ranking.)
+                        // was marked dead FOR THIS VIDEO (neighbour
+                        // pre-resolve), so it handed back the dead
+                        // shape and no live alternate rode along.
+                        // Playing it would 2004 again and burn
+                        // budget attempt 2 on a known-dead URL.
+                        // Extract once more — the in-flight holder
+                        // is cleared by now, so health ranking picks
+                        // the alternate. (Both formats per-video
+                        // dead also lands here once; the re-extract
+                        // then alternates.) Await, never duplicate:
+                        // extractAudio joins any in-flight holder
+                        // for this video instead of starting a
+                        // parallel extraction.
                         DiagnosticsLog.log("ERROR", "2004 retry joined dead-format "
                                 + result.formatClass + " extraction for \"" + vid
                                 + "\" — re-extracting alternate (no budget burn)");
                         startErrorRetryExtraction(vid, failedMediaId,
                                 resumePosMs, true, failedClass);
                         return;
+                    }
+                    if (result.formatClass != null
+                            && NewPipeAudio.isFormatDeadGlobally(
+                                    result.formatClass)
+                            && !NewPipeAudio.isFormatDeadForVideo(
+                                    vid, result.formatClass)) {
+                        DiagnosticsLog.log("RECONNECT", "2004 retry fresh "
+                                + result.formatClass + " for \"" + vid
+                                + "\" is only globally dead — playing it, "
+                                + "no duplicate extraction");
                     }
                     if (result.durationSec > 0) {
                         MainActivity act = MainActivity.getCurrent();
@@ -5967,6 +6133,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (cDead >= 0 && cDead + 1 < player.getMediaItemCount()) {
                             player.removeMediaItems(cDead + 1, player.getMediaItemCount());
                         }
+                        refillWindowFromQueue("dead-hint+refill");
                         break;
                     }
                     if (item != null && player.getMediaItemCount() > 0) {
@@ -6046,6 +6213,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (cDead >= 0 && cDead + 2 < player.getMediaItemCount()) {
                             player.removeMediaItems(cDead + 2, player.getMediaItemCount());
                         }
+                        refillWindowFromQueue("dead-hint+refill");
                         break;
                     }
                     if (item != null && player.getMediaItemCount() > 0) {
@@ -6107,6 +6275,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (rejectDeadHintItem(item, "PREV")) {
                         int cDead = player.getCurrentMediaItemIndex();
                         if (cDead > 0) player.removeMediaItems(cDead - 1, cDead);
+                        refillWindowFromQueue("dead-hint+refill");
                         break;
                     }
                     if (item != null && player.getMediaItemCount() > 0) {

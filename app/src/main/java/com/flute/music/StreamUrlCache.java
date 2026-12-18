@@ -139,10 +139,21 @@ public class StreamUrlCache {
             return null;
         }
         // Format health: never hand out a cached URL whose format
-        // recently 2004'd (for this video, or globally) — that is
-        // the seek-back-into-dead-opus loop. Caller extracts fresh
-        // and the health ranking picks the alternate format.
-        if (NewPipeAudio.isFormatDead(videoId, e.formatClass)) {
+        // recently 2004'd FOR THIS VIDEO — that is the
+        // seek-back-into-dead-opus loop. Global-only death
+        // (Abyss Watchers 2026-12-18) condemns AGED urls of that
+        // format, not a fresh mint: drop it only once it is older
+        // than the fresh-link stale threshold, so a both-globally-
+        // dead neighbour refill can pre-buffer and re-serve the
+        // fresh m4a it just extracted instead of backing off.
+        long nowMs = System.currentTimeMillis();
+        // Stale-flag fix 22:02: a FRESH mint is served even when
+        // its format carries a dead mark (the mark is about the
+        // aged URL that 403'd, not this one); only an aged
+        // dead-marked entry is dropped.
+        if ((NewPipeAudio.isFormatDeadForVideo(videoId, e.formatClass)
+                || NewPipeAudio.isFormatDeadGlobally(e.formatClass))
+                && e.isStaleForPrefetch(nowMs)) {
             CACHE.remove(videoId);
             DiagnosticsLog.log("ENGINE", "stream URL cache dropped dead "
                     + e.formatClass + " entry for \"" + videoId + "\"");
@@ -203,22 +214,20 @@ public class StreamUrlCache {
         Entry e = new Entry(url, bitrate, mimeType, formatName,
                 System.currentTimeMillis());
         // Re-check (2026-12-16): an extraction that STARTED before a
-        // 2004 marked this format dead can land AFTER the purge and
-        // re-cache the dead shape. get() would filter it while the
-        // mark lives, but never store it at all.
-        if (NewPipeAudio.isFormatDead(videoId, e.formatClass)) {
-            // Purge any older entry for this video too if it is
-            // dead-format: leaving it meant get() dropped it on
-            // every read while refill kept re-resolving the same
-            // dead shape. A live-format older entry stays.
-            Entry old = CACHE.get(videoId);
-            if (old != null && NewPipeAudio.isFormatDead(videoId, old.formatClass)) {
-                CACHE.remove(videoId);
-            }
-            DiagnosticsLog.log("ENGINE", "stream URL cache refused dead "
-                    + e.formatClass + " entry for \"" + videoId + "\"");
-            return;
-        }
+        // 2004 marked this format dead FOR THIS VIDEO can land
+        // AFTER the purge and re-cache the dead shape. get() would
+        // filter it while the mark lives, but never store it at
+        // all. Global-only death does not refuse a fresh mint
+        // (Abyss Watchers 2026-12-18): refusing it left the
+        // both-globally-dead neighbour with no cache age proof,
+        // so the window treated its fresh link as dead forever.
+        // Stale-flag fix 22:02: put() only ever receives a URL
+        // minted seconds ago by an extraction, so store it even
+        // when its format is dead-marked — refusing it left the
+        // window slot with no cache age proof, isDeadWindowItem
+        // treated the fresh link as dead forever, and refill
+        // backed off instead of pre-buffering. get() above
+        // still drops it once aged past the stale threshold.
         CACHE.put(videoId, e);
     }
 
