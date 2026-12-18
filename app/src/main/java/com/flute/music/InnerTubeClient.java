@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -134,9 +135,9 @@ public class InnerTubeClient {
     private static final String SEARCH_ALBUM_PARAMS = "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D";
 
     /** Optional proof-of-origin token. Empty unless set at runtime. */
-    private String poToken = "";
+    private volatile String poToken = "";
     /** Optional visitorData (from a music.youtube.com page fetch). */
-    private String visitorData = "";
+    private volatile String visitorData = "";
 
     public void setPoToken(String token) { poToken = token == null ? "" : token; }
     public void setVisitorData(String v) { visitorData = v == null ? "" : v; }
@@ -690,7 +691,7 @@ public class InnerTubeClient {
             List<JSONObject> shelves = new ArrayList<>();
             collect(res, "musicShelfRenderer", shelves);
             for (JSONObject shelf : shelves) {
-                String title = runsText(shelf.optJSONObject("title")).toLowerCase();
+                String title = runsText(shelf.optJSONObject("title")).toLowerCase(Locale.ROOT);
                 if (!title.contains("artist")) continue;
                 List<JSONObject> items = new ArrayList<>();
                 collect(shelf, "musicResponsiveListItemRenderer", items);
@@ -698,7 +699,7 @@ public class InnerTubeClient {
                     Artist a = artistFromListItem(it);
                     if (a == null) continue;
                     String key = !a.browseId.isEmpty()
-                            ? a.browseId : "name:" + a.name.toLowerCase();
+                            ? a.browseId : "name:" + a.name.toLowerCase(Locale.ROOT);
                     if (seen.contains(key)) continue;
                     seen.add(key);
                     out.add(a);
@@ -722,7 +723,7 @@ public class InnerTubeClient {
                     // bare audience line ("1.2M monthly listeners"),
                     // no "Artist" prefix — accept UC channel rows
                     // with an audience line and no videoId. Mirrors web.
-                    String col1Lower = col1Text.toLowerCase();
+                    String col1Lower = col1Text.toLowerCase(Locale.ROOT);
                     boolean artistPrefix = col1Lower.startsWith("artist");
                     Artist a = artistFromListItem(it);
                     if (!artistPrefix) {
@@ -739,7 +740,7 @@ public class InnerTubeClient {
                     }
                     if (a == null) continue;
                     String key = !a.browseId.isEmpty()
-                            ? a.browseId : "name:" + a.name.toLowerCase();
+                            ? a.browseId : "name:" + a.name.toLowerCase(Locale.ROOT);
                     if (seen.contains(key)) continue;
                     seen.add(key);
                     out.add(a);
@@ -772,7 +773,7 @@ public class InnerTubeClient {
                 Album a = albumFromTwoRow(it);
                 if (a == null) continue;
                 String key = !a.browseId.isEmpty()
-                        ? a.browseId : "title:" + (a.title + "|" + a.artist).toLowerCase();
+                        ? a.browseId : "title:" + (a.title + "|" + a.artist).toLowerCase(Locale.ROOT);
                 if (seen.contains(key)) continue;
                 seen.add(key);
                 out.add(a);
@@ -785,7 +786,7 @@ public class InnerTubeClient {
                 List<JSONObject> shelves = new ArrayList<>();
                 collect(res, "musicShelfRenderer", shelves);
                 for (JSONObject shelf : shelves) {
-                    String title = runsText(shelf.optJSONObject("title")).toLowerCase();
+                    String title = runsText(shelf.optJSONObject("title")).toLowerCase(Locale.ROOT);
                     if (!title.contains("album")) continue;
                     List<JSONObject> items = new ArrayList<>();
                     collect(shelf, "musicResponsiveListItemRenderer", items);
@@ -793,7 +794,7 @@ public class InnerTubeClient {
                         Album a = albumFromListItem(it);
                         if (a == null) continue;
                         String key = !a.browseId.isEmpty()
-                                ? a.browseId : "title:" + (a.title + "|" + a.artist).toLowerCase();
+                                ? a.browseId : "title:" + (a.title + "|" + a.artist).toLowerCase(Locale.ROOT);
                         if (seen.contains(key)) continue;
                         seen.add(key);
                         out.add(a);
@@ -811,7 +812,13 @@ public class InnerTubeClient {
         a.title = runsText(it.optJSONObject("title"));
         String subText = runsText(it.optJSONObject("subtitle"));
         String[] parts = subText.split(" • ");
-        if (parts.length >= 2) a.artist = parts[1].trim();
+        if (parts.length >= 2) {
+            String seg = parts[1].trim();
+            // Night hunt 2026-12-18: "Album • 2023" made the year the artist.
+            if (!seg.matches("\\d{4}") && !seg.matches("\\d+:\\d+(:\\d+)?")) {
+                a.artist = seg;
+            }
+        }
         for (String p : parts) {
             String t = p.trim();
             if (t.matches("\\d{4}")) { a.year = t; break; }
@@ -840,7 +847,12 @@ public class InnerTubeClient {
                     "musicResponsiveListItemFlexColumnRenderer", "text");
             String subText = runsText(col1TextObj);
             String[] parts = subText.split(" • ");
-            if (parts.length >= 2) a.artist = parts[1].trim();
+            if (parts.length >= 2) {
+                String seg = parts[1].trim();
+                if (!seg.matches("\\d{4}") && !seg.matches("\\d+:\\d+(:\\d+)?")) {
+                    a.artist = seg;
+                }
+            }
             for (String p : parts) {
                 String t = p.trim();
                 if (t.matches("\\d{4}")) { a.year = t; break; }
@@ -864,7 +876,7 @@ public class InnerTubeClient {
     static long parseAudience(String text) {
         if (text == null) return 0;
         java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                "([\\d,.]+)\\s*([KMB])?\\b",
+                "(\\d[\\d,]*(?:\\.\\d+)?)\\s*([KMB])?\\b",
                 java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text);
         if (!m.find()) return 0;
         try {
@@ -982,7 +994,18 @@ public class InnerTubeClient {
                     JSONObject res = post("player", body, c, PLAYER_DEADLINE_MS - (System.currentTimeMillis() - start));
                     StreamResult r = parsePlayer(res, c.name, videoId);
                     r.userAgent = c.userAgent;
-                    if (r.url != null && !r.url.isEmpty()) { best = r; break; }
+                    if (r.url != null && !r.url.isEmpty()) {
+                        // Night hunt 2026-12-18: a LOGIN_REQUIRED /
+                        // UNPLAYABLE response can still carry a stale
+                        // url — accepting it immediately skipped every
+                        // remaining client. Break only on playable;
+                        // keep the first url-bearing result as fallback.
+                        boolean playable = r.playabilityStatus == null
+                                || r.playabilityStatus.isEmpty()
+                                || "OK".equals(r.playabilityStatus);
+                        if (playable) { best = r; break; }
+                        if (best == null) best = r;
+                    }
                     // Remember the most informative failure (e.g. LOGIN_REQUIRED).
                     if (best == null) best = r;
                     else if (!"OK".equals(r.playabilityStatus)) best = r;
@@ -1187,17 +1210,33 @@ public class InnerTubeClient {
             try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
             int code = conn.getResponseCode();
             if (code != 200) throw new Exception("HTTP " + code + " from " + host + endpoint);
-            return new JSONObject(readAll(conn.getInputStream()));
+            return new JSONObject(readAll(conn.getInputStream(),
+                    System.currentTimeMillis() + remaining));
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 
     private static String readAll(InputStream in) throws Exception {
+        return readAll(in, System.currentTimeMillis() + 60_000);
+    }
+
+    /** Night hunt 2026-12-18: HttpURLConnection's read timeout is
+     *  PER-READ, so a slow-drip response (1 byte every few seconds)
+     *  kept readAll alive forever — every caller deadline was only
+     *  checked between hosts/clients. The read now stops at the
+     *  absolute deadline and at an 8M-char body cap. */
+    private static String readAll(InputStream in, long deadlineMs) throws Exception {
         BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         StringBuilder sb = new StringBuilder();
         String line;
-        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+        while ((line = r.readLine()) != null) {
+            sb.append(line).append('\n');
+            if (sb.length() > 8_000_000) throw new Exception("response too large");
+            if (System.currentTimeMillis() > deadlineMs) {
+                throw new Exception("read deadline exceeded");
+            }
+        }
         return sb.toString();
     }
 
@@ -1276,6 +1315,13 @@ public class InnerTubeClient {
                 if (!vdId.isEmpty() && !videoId.isEmpty() && !vdId.equals(videoId)) {
                     DiagnosticsLog.log("ADGUARD", "player identity MISMATCH: asked "
                             + videoId + ", response describes " + vdId);
+                    // Night hunt 2026-12-18: the mismatch was logged but
+                    // the wrong video's stream was still played under
+                    // the requested title. Refuse it; caller tries the
+                    // next client.
+                    r.error = "player identity mismatch";
+                    r.playabilityStatus = "MISMATCH";
+                    return r;
                 }
             } catch (Throwable ignored) {}
             JSONObject sd = res.optJSONObject("streamingData");
@@ -1590,7 +1636,8 @@ public class InnerTubeClient {
                     // Album is the segment after the artist, when it is
                     // not a duration ("PLAZA • SHADOW • 4:29" -> SHADOW).
                     String[] segs = col1Text.split(" • ");
-                    if (segs.length > 1 && !segs[1].matches("\\d+:\\d+(:\\d+)?")) {
+                    if (segs.length > 1 && !segs[1].matches("\\d+:\\d+(:\\d+)?")
+                            && !segs[1].trim().matches("\\d{4}")) {
                         t.album = segs[1].trim();
                     }
                 }
@@ -1627,7 +1674,8 @@ public class InnerTubeClient {
         if (textObj == null) return "";
         JSONArray runs = textObj.optJSONArray("runs");
         if (runs != null && runs.length() > 0) {
-            return runs.optJSONObject(0).optString("text", "").trim();
+            JSONObject run0 = runs.optJSONObject(0);
+            return run0 == null ? "" : run0.optString("text", "").trim();
         }
         return textObj.optString("simpleText", "").trim();
     }
@@ -1637,7 +1685,7 @@ public class InnerTubeClient {
     private static String firstRunBrowseId(JSONObject textObj) {
         if (textObj == null) return "";
         JSONArray runs = textObj.optJSONArray("runs");
-        if (runs != null && runs.length() > 0) {
+        if (runs != null && runs.length() > 0 && runs.optJSONObject(0) != null) {
             JSONObject nav = runs.optJSONObject(0).optJSONObject("navigationEndpoint");
             if (nav != null) {
                 JSONObject be = nav.optJSONObject("browseEndpoint");
@@ -1650,18 +1698,27 @@ public class InnerTubeClient {
     // --- small JSON helpers ---
 
     private static void collect(Object node, String key, List<JSONObject> out) {
+        collect(node, key, out, 0);
+    }
+
+    private static void collect(Object node, String key, List<JSONObject> out, int depth) {
+        // Night hunt 2026-12-18: unbounded recursion — a deeply
+        // nested payload StackOverflowed (an Error, escaping every
+        // catch(Exception)) and the callback never fired. Real
+        // payloads nest far shallower than this.
+        if (depth > 48) return;
         if (node instanceof JSONObject) {
             JSONObject o = (JSONObject) node;
             if (o.has(key) && o.opt(key) instanceof JSONObject) out.add(o.optJSONObject(key));
             JSONArray names = o.names();
             if (names != null) {
                 for (int i = 0; i < names.length(); i++) {
-                    collect(o.opt(names.optString(i)), key, out);
+                    collect(o.opt(names.optString(i)), key, out, depth + 1);
                 }
             }
         } else if (node instanceof JSONArray) {
             JSONArray a = (JSONArray) node;
-            for (int i = 0; i < a.length(); i++) collect(a.opt(i), key, out);
+            for (int i = 0; i < a.length(); i++) collect(a.opt(i), key, out, depth + 1);
         }
     }
 
@@ -1680,7 +1737,8 @@ public class InnerTubeClient {
         if (runs == null) return textObj.optString("simpleText", "");
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < runs.length(); i++) {
-            sb.append(runs.optJSONObject(i).optString("text", ""));
+            JSONObject run = runs.optJSONObject(i);
+            if (run != null) sb.append(run.optString("text", ""));
         }
         return sb.toString().trim();
     }

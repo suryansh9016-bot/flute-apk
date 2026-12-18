@@ -988,6 +988,27 @@ public class FluteBridge {
      *  CacheWriter only fetches the missing tail. */
     private static final java.util.Set<String> sCachePaused = new HashSet<>();
     private static final Map<String, CacheWriter> sCacheWriters = new HashMap<>();
+    /** Night hunt 2026-12-18: per-videoId download ATTEMPT generation.
+     *  Pause→quick-resume let the dying thread answer the NEW
+     *  attempt's waiters (and a resume joining the dying thread's
+     *  waiter list got its failure). Pause bumps the generation;
+     *  only the current generation may remove/answer waiters —
+     *  stale threads finish silently. Guarded by sCacheLock. */
+    private static final Map<String, Integer> sCacheGeneration = new HashMap<>();
+
+    private static int bumpCacheGeneration(String videoId) {
+        synchronized (sCacheLock) {
+            int next = sCacheGeneration.getOrDefault(videoId, 0) + 1;
+            sCacheGeneration.put(videoId, next);
+            return next;
+        }
+    }
+
+    private static boolean isCurrentCacheGeneration(String videoId, int generation) {
+        synchronized (sCacheLock) {
+            return sCacheGeneration.getOrDefault(videoId, 0) == generation;
+        }
+    }
     /** Cache list/remove/is-cached do disk + SimpleCache work;
      *  they ran on the JS bridge thread, stalling every other
      *  bridge call behind cache-lock contention with playback.
@@ -1054,6 +1075,7 @@ public class FluteBridge {
             sendCacheResult(requestId, videoId, "cache", true, existing.bytes, null);
             return;
         }
+        final int generation;
         synchronized (sCacheLock) {
             sCacheCancelled.remove(videoId);
             sCachePaused.remove(videoId); // cacheTrack = start/resume
@@ -1066,19 +1088,21 @@ public class FluteBridge {
             List<String> list = new ArrayList<>();
             list.add(requestId);
             sCacheWaiters.put(videoId, list);
+            generation = bumpCacheGeneration(videoId);
         }
         DiagnosticsLog.log("CACHE", "download start \"" + title + "\" (" + videoId + ")");
         resolveAudioBg(videoId, result -> {
+            if (!isCurrentCacheGeneration(videoId, generation)) return; // superseded attempt
             if (result.url == null || result.url.isEmpty()) {
                 String err = result.error == null || result.error.isEmpty()
                         ? "extraction failed" : result.error;
                 DiagnosticsLog.log("CACHE", "download extract FAILED for " + videoId + " (" + err + ")");
-                finishCacheDownload(videoId, false, 0, err);
+                finishCacheDownload(videoId, generation, false, 0, err);
                 return;
             }
             synchronized (sCacheLock) {
                 if (sCacheCancelled.contains(videoId)) {
-                    finishCacheDownload(videoId, false, 0, "removed");
+                    finishCacheDownload(videoId, generation, false, 0, "removed");
                     return;
                 }
                 if (sCachePaused.contains(videoId)) {
@@ -1088,7 +1112,7 @@ public class FluteBridge {
             }
             final String url = result.url;
             sCacheExecutor.execute(() -> downloadToCache(
-                    appCtx, videoId, url, title, artist, artworkUrl, durationMs));
+                    appCtx, videoId, url, title, artist, artworkUrl, durationMs, generation));
         });
     }
 
@@ -1105,16 +1129,21 @@ public class FluteBridge {
      *  string, and the CDN 403s a mismatched UA. */
     private void downloadToCache(Context appCtx, String videoId, String url,
                                  String title, String artist, String artworkUrl,
-                                 long durationMs) {
+                                 long durationMs, int generation) {
+        if (!isCurrentCacheGeneration(videoId, generation)) return; // superseded attempt
         synchronized (sCacheLock) {
             if (sCachePaused.contains(videoId)) { finishCachePaused(videoId); return; }
-            if (sCacheCancelled.contains(videoId)) { finishCacheDownload(videoId, false, 0, "removed"); return; }
+            if (sCacheCancelled.contains(videoId)) { finishCacheDownload(videoId, generation, false, 0, "removed"); return; }
         }
         CacheDataSource cds = null;
         try {
             cds = FluteAudioCache.buildCacheDataSourceForDownload(
                     appCtx, FlutePlaybackService.getDefaultUserAgent());
             DataSpec spec = FluteAudioCache.buildDownloadDataSpec(url, videoId);
+            if (spec == null) {
+                finishCacheDownload(videoId, generation, false, 0, "bad download url");
+                return;
+            }
             final long[] lastReportMs = {0};
             CacheWriter writer = new CacheWriter(cds, spec, null,
                     (requestLength, bytesCached, newBytesCached) -> {
@@ -1128,8 +1157,11 @@ public class FluteBridge {
             try {
                 writer.cache();
             } finally {
-                synchronized (sCacheLock) { sCacheWriters.remove(videoId); }
+                // Value-conditional: a stale thread must not evict
+                // the CURRENT attempt's writer registration.
+                synchronized (sCacheLock) { sCacheWriters.remove(videoId, writer); }
             }
+            if (!isCurrentCacheGeneration(videoId, generation)) return; // superseded (paused→resumed)
             synchronized (sCacheLock) {
                 if (sCachePaused.contains(videoId)) {
                     DiagnosticsLog.log("CACHE", "download paused " + videoId + " (spans kept)");
@@ -1139,17 +1171,21 @@ public class FluteBridge {
             }
             long bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
             sendCacheProgress(videoId, bytes, bytes);
-            if (!FluteAudioCache.isFullyCached(appCtx, videoId, bytes)) {
+            // Night hunt 2026-12-18: completeness against the
+            // cache-recorded content length, NOT against the byte
+            // count just measured (that comparison was a tautology
+            // and recorded partial downloads as complete forever).
+            if (!FluteAudioCache.isDownloadComplete(appCtx, videoId)) {
                 DiagnosticsLog.log("CACHE", "download incomplete for " + videoId
                         + " (" + bytes + " bytes, spans missing)");
-                finishCacheDownload(videoId, false, bytes, "incomplete download");
+                finishCacheDownload(videoId, generation, false, bytes, "incomplete download");
                 return;
             }
             synchronized (sCacheLock) {
                 if (sCacheCancelled.contains(videoId)) {
                     FluteAudioCache.removeDownload(appCtx, videoId);
                     DiagnosticsLog.log("CACHE", "download discarded — removed while downloading " + videoId);
-                    finishCacheDownload(videoId, false, 0, "removed");
+                    finishCacheDownload(videoId, generation, false, 0, "removed");
                     return;
                 }
             }
@@ -1157,8 +1193,9 @@ public class FluteBridge {
                     artworkUrl, durationMs, bytes);
             DiagnosticsLog.log("CACHE", "downloaded \"" + title + "\" (" + videoId
                     + ") " + bytes + " bytes");
-            finishCacheDownload(videoId, true, bytes, null);
+            finishCacheDownload(videoId, generation, true, bytes, null);
         } catch (Exception e) {
+            if (!isCurrentCacheGeneration(videoId, generation)) return; // superseded attempt
             synchronized (sCacheLock) {
                 if (sCachePaused.contains(videoId)) {
                     DiagnosticsLog.log("CACHE", "download paused " + videoId + " (spans kept)");
@@ -1168,7 +1205,7 @@ public class FluteBridge {
             }
             String err = e.getMessage() == null ? "download failed" : e.getMessage();
             DiagnosticsLog.log("CACHE", "download FAILED for " + videoId + " (" + err + ")");
-            finishCacheDownload(videoId, false, 0, err);
+            finishCacheDownload(videoId, generation, false, 0, err);
         } finally {
             if (cds != null) {
                 try {
@@ -1179,10 +1216,14 @@ public class FluteBridge {
         }
     }
 
-    /** Answer every requestId that joined this videoId's download. */
-    private void finishCacheDownload(String videoId, boolean ok, long bytes, String error) {
+    /** Answer every requestId that joined this videoId's download.
+     *  Generation-guarded (night hunt 2026-12-18): a superseded
+     *  attempt must not remove or answer the current attempt's
+     *  waiters. */
+    private void finishCacheDownload(String videoId, int generation, boolean ok, long bytes, String error) {
         List<String> waiters;
         synchronized (sCacheLock) {
+            if (sCacheGeneration.getOrDefault(videoId, 0) != generation) return;
             waiters = sCacheWaiters.remove(videoId);
             sCacheCancelled.remove(videoId);
         }
@@ -1195,7 +1236,10 @@ public class FluteBridge {
     /** Answer waiters with action "paused" (row stays, not failed). */
     private void finishCachePaused(String videoId) {
         List<String> waiters;
-        synchronized (sCacheLock) { waiters = sCacheWaiters.remove(videoId); }
+        synchronized (sCacheLock) {
+            waiters = sCacheWaiters.remove(videoId);
+            sCachePaused.remove(videoId);
+        }
         if (waiters == null) return;
         for (String reqId : waiters) sendCacheResult(reqId, videoId, "paused", true, 0, null);
     }
@@ -1206,18 +1250,26 @@ public class FluteBridge {
     public void pauseCacheTrack(final String videoId, final String requestId) {
         if (videoId == null || videoId.isEmpty()) return;
         CacheWriter writer;
-        boolean inFlight;
+        List<String> waiters;
         synchronized (sCacheLock) {
             sCachePaused.add(videoId);
+            // Night hunt 2026-12-18: pause supersedes the running
+            // attempt. Bumping the generation makes its finish paths
+            // silent, so a quick resume's waiters can never be
+            // answered (or stolen) by the dying thread.
+            bumpCacheGeneration(videoId);
             writer = sCacheWriters.get(videoId);
-            inFlight = sCacheWaiters.containsKey(videoId);
+            waiters = sCacheWaiters.remove(videoId);
         }
         if (writer != null) {
             try { writer.cancel(); } catch (Exception ignored) {}
         }
-        DiagnosticsLog.log("CACHE", "pause requested " + videoId + (inFlight ? "" : " (not in flight)"));
-        if (!inFlight) sendCacheResult(requestId, videoId, "paused", true, 0, null);
-        // In flight: the download path answers waiters "paused".
+        DiagnosticsLog.log("CACHE", "pause requested " + videoId + (waiters != null ? "" : " (not in flight)"));
+        if (waiters != null) {
+            for (String reqId : waiters) sendCacheResult(reqId, videoId, "paused", true, 0, null);
+        } else {
+            sendCacheResult(requestId, videoId, "paused", true, 0, null);
+        }
     }
 
     /** The Downloads list: registry entries verified against the real
@@ -1238,6 +1290,20 @@ public class FluteBridge {
                 if (FluteAudioCache.isFullyCached(appCtx, e.videoId, e.bytes)) {
                     arr.put(e.toJson());
                 } else {
+                    // Night hunt 2026-12-18: never purge spans of a
+                    // download that is in flight right now — the
+                    // CacheWriter may be writing them this second
+                    // (re-download after partial eviction). Leave
+                    // the entry for the next list call.
+                    boolean inFlight;
+                    synchronized (sCacheLock) {
+                        inFlight = sCacheWaiters.containsKey(e.videoId)
+                                || sCacheWriters.containsKey(e.videoId);
+                    }
+                    if (inFlight) {
+                        DiagnosticsLog.log("CACHE", "list: skipped purge for in-flight " + e.videoId);
+                        continue;
+                    }
                     FluteAudioCache.removeDownload(appCtx, e.videoId);
                     DiagnosticsLog.log("CACHE", "purged stale download " + e.videoId
                             + " (spans gone — evicted)");
@@ -1814,6 +1880,20 @@ public class FluteBridge {
     @JavascriptInterface
     public void setPlaybackSpeed(final float speed) {
         mainHandler.post(() -> FlutePlaybackService.setPlaybackSpeed(speed));
+    }
+
+    /** Playback speed as int milli-speed (500–3000 = 0.5x–3x).
+     *  PRIMARY web leg (2026-12-17 user report: speed menu showed
+     *  the pick, native songs stayed 1x). int is a proven bridge
+     *  type here (setSystemVolume); a JS number into a Java float
+     *  is the same conversion class that silently refused the
+     *  fractional-duration long call. The web prefers this and
+     *  only falls back to the float method above. Logged on
+     *  receipt so diagnostics prove the call landed. */
+    @JavascriptInterface
+    public void setPlaybackSpeedMilli(final int milliSpeed) {
+        DiagnosticsLog.log("STATE", "bridge setPlaybackSpeedMilli: " + milliSpeed);
+        mainHandler.post(() -> FlutePlaybackService.setPlaybackSpeed(milliSpeed / 1000f));
     }
 
     // ------------------------------------------------------------------

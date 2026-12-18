@@ -423,6 +423,15 @@ public class MainActivity extends Activity {
             };
             cm.registerDefaultNetworkCallback(netCallback);
         } catch (Exception ignored) {
+            // Night hunt 2026-12-17: the field was assigned BEFORE
+            // register, so one transient register failure left a
+            // non-null netCallback whose callback was never
+            // registered — every later watchConnectivity() call
+            // early-returned on the null check and offline-recovery
+            // auto-reload stayed dead for the process lifetime (and
+            // onDestroy later unregistered a never-registered
+            // callback). Null it so the next call can retry.
+            netCallback = null;
         }
     }
 
@@ -1521,10 +1530,39 @@ public class MainActivity extends Activity {
         }
         try {
             if (netCallback != null) {
+                // Night hunt 2026-12-17: null the field BEFORE
+                // unregister — if unregister throws (never
+                // registered / already unregistered, the classic
+                // "Service not registered"), the old order left a
+                // stale ref behind.
+                android.net.ConnectivityManager.NetworkCallback cb = netCallback;
+                netCallback = null;
                 android.net.ConnectivityManager cm =
                         (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-                if (cm != null) cm.unregisterNetworkCallback(netCallback);
-                netCallback = null;
+                if (cm != null) cm.unregisterNetworkCallback(cb);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            // Night hunt 2026-12-17: the WebView was never destroyed
+            // on teardown — it holds the Activity context and its
+            // renderer keeps running across recreate/rotation,
+            // leaking the whole activity each time. Detach + destroy
+            // guarded. The playback service is independent and
+            // outlives the activity by design (background audio), so
+            // this does not stop music; callJs already guards
+            // isDestroyed() before evaluateJavascript.
+            if (webView != null) {
+                try {
+                    android.view.ViewParent parent = webView.getParent();
+                    if (parent instanceof android.view.ViewGroup) {
+                        ((android.view.ViewGroup) parent).removeView(webView);
+                    }
+                } catch (Throwable ignored) {
+                }
+                try { webView.stopLoading(); } catch (Throwable ignored) {}
+                try { webView.destroy(); } catch (Throwable ignored) {}
+                webView = null;
             }
         } catch (Throwable ignored) {
         }

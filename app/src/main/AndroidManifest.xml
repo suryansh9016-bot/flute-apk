@@ -187,7 +187,10 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.flute.music.ENGAGEMENT_FIRE" />
+                <!-- Night hunt 2026-12-18: ENGAGEMENT_FIRE action removed
+                     from the filter — fire PendingIntents are explicit-
+                     component and do not need it; the implicit action
+                     let any app forge an early fire. -->
             </intent-filter>
         </receiver>
 

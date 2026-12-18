@@ -133,6 +133,7 @@ public final class FluteAudioCache {
             try {
                 JSONObject o = new JSONObject();
                 o.put("videoId", videoId);
+                o.put("url", url);
                 o.put("title", title);
                 o.put("artist", artist);
                 o.put("artworkUrl", artworkUrl);
@@ -170,12 +171,23 @@ public final class FluteAudioCache {
     public static SimpleCache getCache(Context ctx) {
         synchronized (LOCK) {
             if (sCache == null) {
-                Context appCtx = ctx.getApplicationContext();
-                File dir = new File(appCtx.getFilesDir(), CACHE_DIR_NAME);
-                sCache = new SimpleCache(
-                        dir,
-                        new LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
-                        new StandaloneDatabaseProvider(appCtx));
+                try {
+                    Context appCtx = ctx.getApplicationContext();
+                    File dir = new File(appCtx.getFilesDir(), CACHE_DIR_NAME);
+                    sCache = new SimpleCache(
+                            dir,
+                            new LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
+                            new StandaloneDatabaseProvider(appCtx));
+                } catch (Throwable t) {
+                    // Night hunt 2026-12-18: SimpleCache construction
+                    // can throw (dir locked by another instance) —
+                    // it propagated into player-factory creation and
+                    // crashed it, contradicting the never-block
+                    // contract above. Degrade to null (callers fall
+                    // back to plain network / honest failure).
+                    DiagnosticsLog.log("CACHE", "audio cache unavailable: " + t);
+                    return null;
+                }
             }
             return sCache;
         }
@@ -192,8 +204,10 @@ public final class FluteAudioCache {
      */
     public static CacheDataSource.Factory newCacheDataSourceFactory(
             Context ctx, DataSource.Factory upstreamFactory) {
+        SimpleCache cache = getCache(ctx);
+        if (cache == null) return upstreamFactory;
         return new CacheDataSource.Factory()
-                .setCache(getCache(ctx))
+                .setCache(cache)
                 .setUpstreamDataSourceFactory(upstreamFactory)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
     }
@@ -205,9 +219,17 @@ public final class FluteAudioCache {
      *  with NewPipe's Chrome UA, which is that same string
      *  (StreamUrlCache), and YouTube's CDN 403s a mismatched UA. */
     public static CacheDataSource buildCacheDataSourceForDownload(Context ctx, String userAgent) {
+        if (getCache(ctx) == null) {
+            // CacheWriter needs a real cache; fail honestly (the
+            // bridge catches Exception and reports the download
+            // failed) instead of crashing on a null cache.
+            throw new IllegalStateException("audio cache unavailable");
+        }
         DataSource.Factory upstream = () -> new DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)
                 .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(15000)
                 .createDataSource();
         return newCacheDataSourceFactory(ctx, upstream).createDataSourceForDownloading();
     }
@@ -225,6 +247,12 @@ public final class FluteAudioCache {
      * the key playback looks up later.
      */
     public static DataSpec buildDownloadDataSpec(String url, String videoId) {
+        // Night hunt 2026-12-18: Uri.parse(null) NPE'd, and a null
+        // key makes CacheWriter fall back to the signed expiring
+        // URI — bytes orphaned under a key playback never looks up.
+        if (url == null || url.isEmpty() || videoId == null || videoId.isEmpty()) {
+            return null;
+        }
         return new DataSpec.Builder()
                 .setUri(Uri.parse(url))
                 .setKey(videoId)
@@ -267,6 +295,28 @@ public final class FluteAudioCache {
         }
     }
 
+    /** Night hunt 2026-12-18: completeness check for a JUST-FINISHED
+     *  download. The old call site passed the just-measured byte
+     *  count as expectedBytes, so isFullyCached compared the cache
+     *  against itself — always true, and partial downloads (early
+     *  CDN close, spans evicted mid-write) were recorded as complete
+     *  forever. This uses the length the cache recorded from the
+     *  response when known; only for chunked streams with no known
+     *  length does it fall back to "some bytes on disk". */
+    public static boolean isDownloadComplete(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return false;
+        try {
+            Cache cache = getCache(ctx);
+            long len = ContentMetadata.getContentLength(cache.getContentMetadata(videoId));
+            if (len != C.LENGTH_UNSET && len > 0) {
+                return cache.getCachedBytes(videoId, 0, len) >= len;
+            }
+            return cache.getCachedBytes(videoId, 0, C.LENGTH_UNSET) > 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     /** Record a finished download in the registry. */
     public static void recordDownload(Context ctx, String videoId, String url, String title,
                                       String artist, String artworkUrl, long durationMs,
@@ -279,7 +329,7 @@ public final class FluteAudioCache {
             o.put("url", e.url);
             ctx.getApplicationContext()
                     .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit().putString(videoId, o.toString()).apply();
+                    .edit().putString(videoId, o.toString()).commit();
         } catch (Exception ignored) {
         }
     }
@@ -336,7 +386,7 @@ public final class FluteAudioCache {
             try {
                 ctx.getApplicationContext()
                         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit().remove(videoId).apply();
+                        .edit().remove(videoId).commit();
             } catch (Exception ignored) {
             }
         }

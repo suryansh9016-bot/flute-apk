@@ -39,7 +39,11 @@ public final class SpotifyImport {
     private SpotifyImport() {}
 
     private static final int TIMEOUT_MS = 15000;
-    private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+    // Night hunt 2026-12-18: was 2MB — large public playlist embed
+    // pages exceed that, the truncated __NEXT_DATA__ failed to parse
+    // and a public playlist was misreported as private. 8MB covers
+    // 100+ track embeds with artwork metadata.
+    private static final int MAX_BODY_BYTES = 8 * 1024 * 1024;
 
     /** Known Spotify-export header cells (exact match, lower-cased). */
     private static final java.util.Set<String> KNOWN_CSV_HEADERS =
@@ -168,14 +172,18 @@ public final class SpotifyImport {
                 collectTracks(root, tracks);
             }
             if (tracks.length() == 0) return null;
-            // De-dupe consecutive duplicates (the page inlines tracks twice).
+            // De-dupe CONSECUTIVE duplicates only (the page inlines
+            // tracks twice back-to-back). Night hunt 2026-12-18: the
+            // old global HashSet silently dropped legitimate repeat
+            // entries and same-title songs by different artists.
             JSONArray deduped = new JSONArray();
-            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            String prevKey = null;
             for (int i = 0; i < tracks.length(); i++) {
                 JSONObject t = tracks.getJSONObject(i);
                 String key = t.optString("title", "").toLowerCase()
                         + "::" + t.optString("artist", "").toLowerCase();
-                if (seen.add(key)) deduped.put(t);
+                if (!key.equals(prevKey)) deduped.put(t);
+                prevKey = key;
             }
             JSONObject out = new JSONObject();
             out.put("name", name == null || name.isEmpty() ? "Spotify Playlist" : name);

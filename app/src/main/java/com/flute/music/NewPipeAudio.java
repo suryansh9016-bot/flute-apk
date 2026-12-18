@@ -179,8 +179,10 @@ public class NewPipeAudio {
      *  their original params, so this still works for them). */
     public static String formatClassOfUrl(String url) {
         if (url == null || url.isEmpty()) return "";
-        int i = url.indexOf("itag=");
+        int i = url.indexOf("&itag=");
+        if (i < 0) i = url.indexOf("?itag=");
         if (i >= 0) {
+            i += 1;
             int j = i + 5, k = j;
             while (k < url.length() && Character.isDigit(url.charAt(k))) k++;
             if (k > j) {
@@ -237,7 +239,11 @@ public class NewPipeAudio {
         String cls = failedClass == null ? "" : failedClass;
         if (cls.isEmpty()) {
             cls = LAST_CHOSEN_FORMAT.get(videoId);
-            if (cls == null) cls = FORMAT_OPUS;
+            // Night hunt 2026-12-18: unknown class defaulted to opus,
+            // so an m4a failure with no record poisoned opus for this
+            // video and the next extraction re-picked the same dead
+            // m4a. Unknown stays unknown — no mark.
+            if (cls == null) return "";
         }
         if (!FORMAT_OPUS.equals(cls) && !FORMAT_M4A.equals(cls)) return "";
         long now = System.currentTimeMillis();
@@ -269,10 +275,22 @@ public class NewPipeAudio {
      *  pre-swap class, so the next both-dead retry alternated
      *  away from the wrong class and re-picked the just-failed
      *  alternate. */
+    /** Night hunt 2026-12-18: was clear()-all at >256, wiping live
+     *  health memory for every video at once (which then fed the
+     *  unknown-class default above). Drop an arbitrary subset down
+     *  to ~192 instead. */
+    private static void trimChosenFormatMap() {
+        java.util.Iterator<String> it = LAST_CHOSEN_FORMAT.keySet().iterator();
+        while (LAST_CHOSEN_FORMAT.size() > 192 && it.hasNext()) {
+            it.next();
+            it.remove();
+        }
+    }
+
     public static void noteChosenFormat(String videoId, String formatClass) {
         if (videoId == null || videoId.isEmpty()
                 || formatClass == null || formatClass.isEmpty()) return;
-        if (LAST_CHOSEN_FORMAT.size() > 256) LAST_CHOSEN_FORMAT.clear();
+        if (LAST_CHOSEN_FORMAT.size() > 256) trimChosenFormatMap();
         LAST_CHOSEN_FORMAT.put(videoId, formatClass);
     }
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -555,7 +573,7 @@ public class NewPipeAudio {
                                 out.itag, out.mimeType, out.formatName);
                         if (!out.url.isEmpty() && !out.formatClass.isEmpty()) {
                             if (LAST_CHOSEN_FORMAT.size() > 256) {
-                                LAST_CHOSEN_FORMAT.clear();
+                                trimChosenFormatMap();
                             }
                             LAST_CHOSEN_FORMAT.put(videoId, out.formatClass);
                         }
@@ -565,7 +583,14 @@ public class NewPipeAudio {
                         for (AudioStream s : sorted) {
                             String cls = formatClassOf(s.getItag(), mimeOf(s), "");
                             if (cls.isEmpty() || cls.equals(out.formatClass)) continue;
-                            if (audioTrackTier(s) != audioTrackTier(best)) continue;
+                            // Night hunt 2026-12-18: tier 1 = untagged
+                            // (the normal case). Requiring exact tier
+                            // equality skipped the m4a alternate when
+                            // the opus best carried an "original" tag
+                            // (tier 0) and the m4a was untagged.
+                            int tierS = audioTrackTier(s);
+                            int tierBest = audioTrackTier(best);
+                            if (tierS != 1 && tierBest != 1 && tierS != tierBest) continue;
                             out.alternateUrl = s.getUrl() == null ? "" : s.getUrl();
                             out.alternateBitrate = s.getBitrate();
                             out.alternateMimeType = mimeOf(s);
@@ -608,7 +633,7 @@ public class NewPipeAudio {
             AudioResult failedResult = null;
             synchronized (existing) {
                 if (existing.done) {
-                    doneResult = existing.result;
+                    doneResult = copyOf(existing.result);
                 } else {
                     existing.waiters.add(cb);
                     if (urgent) existing.urgentRequested = true;
@@ -682,6 +707,21 @@ public class NewPipeAudio {
     /** Mark done + snapshot waiters under the holder lock BEFORE
      *  removing from IN_FLIGHT (see InFlight), then notify on the
      *  main thread. Idempotent: a second finish is a no-op. */
+    private static AudioResult copyOf(AudioResult r) {
+        if (r == null) return null;
+        AudioResult c = new AudioResult();
+        c.url = r.url; c.bitrate = r.bitrate; c.mimeType = r.mimeType;
+        c.formatName = r.formatName; c.audioTrackName = r.audioTrackName;
+        c.audioTrackType = r.audioTrackType; c.formatClass = r.formatClass;
+        c.itag = r.itag; c.durationSec = r.durationSec;
+        c.alternateUrl = r.alternateUrl; c.alternateBitrate = r.alternateBitrate;
+        c.alternateMimeType = r.alternateMimeType;
+        c.alternateFormatName = r.alternateFormatName;
+        c.alternateFormatClass = r.alternateFormatClass;
+        c.alternateItag = r.alternateItag; c.error = r.error;
+        return c;
+    }
+
     private static void finishExtraction(String videoId, InFlight holder,
                                          AudioResult out) {
         List<AudioCallback> copy;
@@ -699,7 +739,13 @@ public class NewPipeAudio {
         IN_FLIGHT.remove(videoId, holder);
         mainHandler.post(() -> {
             for (AudioCallback c : copy) {
-                try { c.onResult(out); } catch (Throwable ignored) {}
+                // Night hunt 2026-12-18: every waiter received the
+                // SAME AudioResult instance, and the service mutates
+                // it in place on an instant-alternate swap — the
+                // first callback to run decided what later callbacks
+                // (and the bridge's cache-put) saw. Each waiter gets
+                // its own copy; holder.result keeps the pristine one.
+                try { c.onResult(copyOf(out)); } catch (Throwable ignored) {}
             }
         });
     }
@@ -758,10 +804,12 @@ public class NewPipeAudio {
                 InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
                 String body = "";
                 if (in != null) {
-                    try {
-                        body = readAll(in);
-                    } catch (Throwable ignored) {
-                    }
+                    // Night hunt 2026-12-18: a mid-body read failure
+                    // was swallowed and returned as HTTP 200 with an
+                    // empty body — truncation looked like a legit
+                    // empty response. Surface it as the IOException
+                    // it is.
+                    body = readAll(in);
                 }
                 return new Response(code, message == null ? "" : message, respHeaders, body,
                         conn.getURL().toString());

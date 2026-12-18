@@ -1202,7 +1202,15 @@ public class FlutePlaybackService extends MediaSessionService {
             FlutePlaybackService s = sInstance;
             if (s != null && s.player != null) {
                 s.player.setPlaybackSpeed(clamped);
-                DiagnosticsLog.log("STATE", "native playback speed: " + clamped + "x");
+                // Log the PLAYER's actual speed, not the request:
+                // "menu says 1.5x, song plays 1x" must be provable
+                // from one diagnostics line.
+                DiagnosticsLog.log("STATE", "native playback speed: requested "
+                        + clamped + "x, player now "
+                        + s.player.getPlaybackParameters().speed + "x");
+            } else {
+                DiagnosticsLog.log("STATE", "native playback speed: " + clamped
+                        + "x stored (no player yet, applied in buildPlayer)");
             }
             if (s != null) {
                 persistNativeQueue(s.getApplicationContext());
@@ -3246,6 +3254,19 @@ public class FlutePlaybackService extends MediaSessionService {
         public void onIsPlayingChanged(boolean isPlaying) {
             updateCustomLayout(isPlaying);
             persistPlaybackIntentFromPlayer();
+            // Speed re-assert (2026-12-17): if anything reset the
+            // player to 1x (rebuild, session swap), the chosen
+            // speed lands again on the next play instead of the
+            // menu lying until the web re-sends.
+            try {
+                if (isPlaying && player != null
+                        && player.getPlaybackParameters().speed != sPlaybackSpeed) {
+                    player.setPlaybackSpeed(sPlaybackSpeed);
+                    DiagnosticsLog.log("STATE", "native playback speed re-asserted: "
+                            + sPlaybackSpeed + "x");
+                }
+            } catch (Throwable ignored) {
+            }
             try {
                 mainHandler.removeCallbacks(positionHeartbeatRunnable);
                 if (isPlaying) {

@@ -311,6 +311,20 @@ final class EngagementNotifications {
                 return;
             }
             long now = System.currentTimeMillis();
+            // Night hunt 2026-12-18: due-time check at FIRE time.
+            // This receiver is exported and onAlarm never compared
+            // now vs fireAt — a forged/early fire burned the daily
+            // cap + 14-day cooldown for a reminder that was not due.
+            // 10 min tolerance covers inexact-alarm earliness.
+            long fireAt = entry.optLong("fireAt", 0);
+            if (fireAt > now + 10L * 60 * 1000) {
+                rest.put(entry);
+                p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                armAlarms(ctx, rest);
+                DiagnosticsLog.log("ENGAGE", "early fire ignored (due "
+                        + fireAt + ", now " + now + "): " + entry.optString("title", ""));
+                return;
+            }
             boolean enabled = p.getBoolean(KEY_ENABLED, true);
             int perDay = p.getInt(KEY_PER_DAY, 2);
             if (!enabled || perDay <= 0) {
@@ -440,7 +454,11 @@ final class EngagementNotifications {
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             open.putExtra(EXTRA_PAYLOAD, payload.toString());
-            int requestCode = 9400 + Math.abs(entry.optString("id", "").hashCode() % 400);
+            // Night hunt 2026-12-18: 400-bucket hash collided taps
+            // (second show overwrote the first notification's
+            // PendingIntent → wrong song opened). Mask to 16384
+            // buckets; also avoids Math.abs(Integer.MIN_VALUE).
+            int requestCode = 9400 + (entry.optString("id", "").hashCode() & 0x3FFF);
             PendingIntent pi = PendingIntent.getActivity(
                     ctx, requestCode, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -453,7 +471,7 @@ final class EngagementNotifications {
                     .setContentIntent(pi)
                     .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT);
-            int notifId = 9500 + Math.abs(entry.optString("id", "").hashCode() % 100000);
+            int notifId = 9500 + (entry.optString("id", "").hashCode() & 0xFFFFF);
             nm.notify(notifId, builder.build());
             DiagnosticsLog.log("ENGAGE", "notification shown: \"" + title + "\"");
             return true;
