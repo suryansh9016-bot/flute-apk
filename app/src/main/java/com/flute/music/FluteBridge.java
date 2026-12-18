@@ -957,8 +957,9 @@ public class FluteBridge {
     // the missing spans. Callbacks:
     //  __fluteNativeCacheResult(json {requestId, videoId, action,
     //    ok, bytes?, error?, cached?}) — cache / removed / is-cached
-    //  __fluteNativeCacheProgress(json {videoId, bytesCached,
-    //    totalBytes}) — throttled to ~2/s while downloading
+    //  __fluteNativeCacheProgress(json {requestId, videoId,
+    //    bytesCached, totalBytes}) — throttled to ~2/s while
+    //    downloading; requestId = latest waiter (E41)
     //  __fluteNativeCacheListResult(json {requestId, tracks:[...]})
     //  __fluteNativePlayResult(json {requestId, ok, backend:"Cache",
     //    error?}) — the cached-play answer, same callback as
@@ -1032,9 +1033,29 @@ public class FluteBridge {
         } catch (Exception ignored) {}
     }
 
-    private void sendCacheProgress(String videoId, long bytesCached, long totalBytes) {
+    private void sendCacheProgress(String videoId, long bytesCached, long totalBytes,
+                                   int generation) {
+        // E41: generation-guard the send itself. The progress
+        // listener had no guard at all, so a paused attempt's
+        // dying CacheWriter kept reporting while its resume was
+        // already pending — and progress carried no requestId,
+        // so the web painted the stale near-complete count onto
+        // the fresh row. Stamp the LATEST waiter's requestId
+        // (a joined re-download is the latest waiter and the
+        // download it joined is genuinely continuing) so the
+        // web's E31-style stale guard can drop the rest
+        // (remove -> re-download).
+        String latestWaiter = null;
+        synchronized (sCacheLock) {
+            if (sCacheGeneration.getOrDefault(videoId, 0) != generation) return;
+            List<String> waiters = sCacheWaiters.get(videoId);
+            if (waiters != null && !waiters.isEmpty()) {
+                latestWaiter = waiters.get(waiters.size() - 1);
+            }
+        }
         try {
             JSONObject out = new JSONObject();
+            if (latestWaiter != null) out.put("requestId", latestWaiter);
             out.put("videoId", videoId);
             out.put("bytesCached", bytesCached);
             out.put("totalBytes", totalBytes);
@@ -1150,7 +1171,7 @@ public class FluteBridge {
                         long now = SystemClock.elapsedRealtime();
                         if (now - lastReportMs[0] >= 500) {
                             lastReportMs[0] = now;
-                            sendCacheProgress(videoId, bytesCached, requestLength);
+                            sendCacheProgress(videoId, bytesCached, requestLength, generation);
                         }
                     });
             synchronized (sCacheLock) { sCacheWriters.put(videoId, writer); }
@@ -1170,7 +1191,7 @@ public class FluteBridge {
                 }
             }
             long bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
-            sendCacheProgress(videoId, bytes, bytes);
+            sendCacheProgress(videoId, bytes, bytes, generation);
             // Night hunt 2026-12-18: completeness against the
             // cache-recorded content length, NOT against the byte
             // count just measured (that comparison was a tautology

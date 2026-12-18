@@ -861,7 +861,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private static void refreshHeartNotifications(Context ctx) {
         FlutePlaybackService s = sInstance;
         if (s != null) {
-            try { s.updateCustomLayout(s.player != null && s.player.isPlaying()); }
+            try { s.updateCustomLayout(s.showPauseIcon()); }
             catch (Throwable ignored) {}
         }
         if (ctx != null) {
@@ -1785,6 +1785,24 @@ public class FlutePlaybackService extends MediaSessionService {
     private void advanceToQueueIndex(int targetIndex, int step) {
         noteExplicitPlaySuperseded(step > 0 ? "next" : "prev");
         if (tryWindowSeekToQueueIndex(targetIndex, step)) return;
+        // Next-instant (2026-12-18 20:45 IST report): no live
+        // window slot, so the target must resolve/extract first.
+        // The old item used to keep PLAYING through that resolve
+        // ("clicked next, previous song was playing because next
+        // was being searched"). Silence it at the tap; the
+        // resolve callback play()s the new item when it lands.
+        // Direct player.pause() only — cancelPendingLoad would
+        // bump the advance generation and discard this resolve.
+        // Card/session stay via the paused foreground hold.
+        try {
+            if (player != null && player.getPlayWhenReady()) {
+                player.pause();
+                schedulePausedForegroundHold(false);
+                DiagnosticsLog.log("ENGINE", "advance " + (step > 0 ? "NEXT" : "PREV")
+                        + " miss: old audio paused instantly while target resolves");
+            }
+        } catch (Throwable ignored) {
+        }
         playQueueEntryAt(targetIndex, step);
     }
 
@@ -1832,7 +1850,7 @@ public class FlutePlaybackService extends MediaSessionService {
         if (videoId.isEmpty()) return; // unreachable — findPlayableIndexLocked guarantees non-empty
         // Fallback (no live window slot): old item/card stay up
         // while resolving — reassert the card, never stop/clear.
-        try { updateCustomLayout(player != null && player.isPlaying()); }
+        try { updateCustomLayout(showPauseIcon()); }
         catch (Throwable ignored) {}
         resolveQueueStream(videoId, result -> onAdvanceResolved(
                 entry, playableIndex, step, skipsLeft, false, gen, result,
@@ -2802,7 +2820,7 @@ public class FlutePlaybackService extends MediaSessionService {
             return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(commands)
                     .setAvailablePlayerCommands(playerCommands)
-                    .setCustomLayout(buildCustomLayout(player != null && player.isPlaying()))
+                    .setCustomLayout(buildCustomLayout(showPauseIcon()))
                     .build();
         }
 
@@ -3143,6 +3161,27 @@ public class FlutePlaybackService extends MediaSessionService {
      *  controller-filtered copy). The extras indices are kept for the
      *  legacy PlaybackStateCompat path; the provider sets compact 0/1/2
      *  itself. */
+    /**
+     * Evening hunt 2026-12-18 Run 3: the toggle icon must match
+     * what a tap DOES. onNotificationToggle keys off
+     * playWhenReady, but the icon keyed off isPlaying — while
+     * BUFFERING (isPlaying=false, playWhenReady=true) the card
+     * showed Play and tapping it PAUSED. Show Pause whenever
+     * playback is wanted and an item is loaded/loading
+     * (READY/BUFFERING); Play when paused, ENDED (tap restarts)
+     * or IDLE/errored (tap reloads). Design/buttons unchanged.
+     */
+    boolean showPauseIcon() {
+        try {
+            if (player == null || !player.getPlayWhenReady()) return false;
+            int state = player.getPlaybackState();
+            return state == Player.STATE_READY
+                    || state == Player.STATE_BUFFERING;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     List<CommandButton> buildCustomLayout(boolean isPlaying) {
         List<CommandButton> layout = new ArrayList<>(4);
         // v1.8.24: Spotify-style + on the left — saves the playing
@@ -3252,7 +3291,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Player.Listener layoutListener = new Player.Listener() {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
-            updateCustomLayout(isPlaying);
+            updateCustomLayout(showPauseIcon());
             persistPlaybackIntentFromPlayer();
             // Speed re-assert (2026-12-17): if anything reset the
             // player to 1x (rebuild, session swap), the chosen
@@ -3283,7 +3322,19 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
             persistPlaybackIntentFromPlayer();
-            if (!playWhenReady) schedulePausedForegroundHold(false);
+            // Pause/play while BUFFERING fires no
+            // onIsPlayingChanged (isPlaying stays false), so the
+            // toggle icon and the stall watchdog must follow
+            // playWhenReady here or both go stale: icon stuck on
+            // Pause after a buffering pause, watchdog never armed
+            // for a play tapped into a paused buffer.
+            updateCustomLayout(showPauseIcon());
+            if (!playWhenReady) {
+                schedulePausedForegroundHold(false);
+                disarmStallWatchdog(false);
+            } else {
+                armStallWatchdog();
+            }
         }
 
         @Override
@@ -3324,6 +3375,161 @@ public class FlutePlaybackService extends MediaSessionService {
      * SEEK = 2 / PLAYLIST_CHANGED = 3 :1455-1473. */
     private boolean wasBuffering = false;
     private long bufferingSinceMs = 0;
+
+    /**
+     * Native stall watchdog (evening hunt 2026-12-18 Run 3).
+     * Verified gap: BUFFERING was only LOGGED (bufferingSinceMs /
+     * READY stall line) — nothing recovered a player that sits in
+     * BUFFERING with no error. That state is reachable: no
+     * connect/read timeout is set on the HTTP factory (Media3
+     * defaults ~8s each), so a hung socket eventually errors, but
+     * a TRICKLING googlevideo connection (bytes arriving, never
+     * enough to cross the 500ms/1s resume thresholds) resets the
+     * read timeout forever and never errors; loader retries of
+     * transient errors can also stretch BUFFERING far past any
+     * single timeout. With the phone locked the web watchdog
+     * cannot run (WebView frozen / isLoading unknown), so this
+     * was a silent infinite stall.
+     * Recovery, only while BUFFERING + playWhenReady (pause and
+     * the sleep timer both clear playWhenReady, so user intent
+     * is never fought), progress = buffered/position advancing
+     * >=250ms between 5s checks, 20s of ZERO progress per stage:
+     *   stage 1: seek-kick to the current position (restarts the
+     *     loader on the same URL; no format is marked dead for
+     *     what may be a plain network stall);
+     *   stage 2/3: the existing 2004 path (alternate format /
+     *     fresh extraction, its own MAX_ERROR_RETRIES budget);
+     *   stage 4: handleTerminalError (web YT fallback, or native
+     *     skip when no activity — same bounded path as errors).
+     * Stage is monotonic per mediaId and resets only on READY or
+     * a different item, so it cannot loop. Downloaded/local items
+     * get the kick only (never replaced by a stream re-extract);
+     * a pending user advance owns the next song, so stages >=2
+     * stand down for it. */
+    private static final long STALL_CHECK_MS = 5_000;
+    private static final long STALL_NO_PROGRESS_MS = 20_000;
+    private String stallMediaId = "";
+    private int stallStage = 0;
+    private long stallLastProgressAtMs = 0;
+    private long stallLastBufferedMs = -1;
+    private long stallLastPositionMs = -1;
+
+    private final Runnable stallWatchdogRunnable = new Runnable() {
+        @Override public void run() {
+            try {
+                if (sInstance != FlutePlaybackService.this || player == null
+                        || player.getPlaybackState() != Player.STATE_BUFFERING
+                        || !player.getPlayWhenReady()
+                        || player.getCurrentMediaItem() == null) {
+                    return; // disarmed by state/pause; arm paths re-post
+                }
+                String mediaId = player.getCurrentMediaItem().mediaId;
+                if (mediaId == null) mediaId = "";
+                long now = System.currentTimeMillis();
+                if (!mediaId.equals(stallMediaId)) {
+                    stallMediaId = mediaId;
+                    stallStage = 0;
+                    stallLastProgressAtMs = now;
+                    stallLastBufferedMs = player.getBufferedPosition();
+                    stallLastPositionMs = player.getCurrentPosition();
+                } else {
+                    long buffered = player.getBufferedPosition();
+                    long position = player.getCurrentPosition();
+                    if (buffered >= stallLastBufferedMs + 250
+                            || position >= stallLastPositionMs + 250) {
+                        stallLastProgressAtMs = now;
+                    }
+                    stallLastBufferedMs = buffered;
+                    stallLastPositionMs = position;
+                }
+                if (now - stallLastProgressAtMs < STALL_NO_PROGRESS_MS) {
+                    mainHandler.postDelayed(this, STALL_CHECK_MS);
+                    return;
+                }
+                stallStage++;
+                stallLastProgressAtMs = now;
+                String vid = videoIdOf(mediaId);
+                if (stallStage == 1) {
+                    long pos = Math.max(0, player.getCurrentPosition());
+                    DiagnosticsLog.log("RECONNECT", "stall watchdog: BUFFERING "
+                            + (STALL_NO_PROGRESS_MS / 1000) + "s no progress for \""
+                            + vid + "\" — seek-kick at " + pos + "ms");
+                    player.seekTo(pos);
+                    stallLastBufferedMs = player.getBufferedPosition();
+                    stallLastPositionMs = player.getCurrentPosition();
+                    mainHandler.postDelayed(this, STALL_CHECK_MS);
+                    return;
+                }
+                // Stages >=2 replace/skip the item: never for a
+                // downloaded/local file (offline copy must not be
+                // swapped for a stream) and never while a user
+                // advance is resolving (it owns the next song).
+                MediaItem item = player.getCurrentMediaItem();
+                String uri = item.localConfiguration != null
+                        && item.localConfiguration.uri != null
+                        ? item.localConfiguration.uri.toString() : "";
+                boolean local = uri.startsWith("file:") || uri.startsWith("content:")
+                        || downloadedUrl(vid) != null;
+                if (local || sPendingAdvanceIndex >= 0) {
+                    DiagnosticsLog.log("RECONNECT", "stall watchdog: still stalled for \""
+                            + vid + "\" — standing down ("
+                            + (local ? "downloaded/local item" : "advance resolving") + ")");
+                    return;
+                }
+                if (stallStage <= 3 && handleStreamError2004(item)) {
+                    DiagnosticsLog.log("RECONNECT", "stall watchdog: stage "
+                            + stallStage + " for \"" + vid
+                            + "\" — 2004 alternate/re-extract path");
+                    // Retry replaces the item (same mediaId) and
+                    // re-enters BUFFERING, which re-arms; the stage
+                    // persists because the mediaId is unchanged.
+                    mainHandler.postDelayed(this, STALL_CHECK_MS);
+                    return;
+                }
+                DiagnosticsLog.log("ERROR", "stall watchdog: BUFFERING no progress "
+                        + "after " + stallStage + " stages for \"" + vid
+                        + "\" — terminal path");
+                handleTerminalError("native stall watchdog: BUFFERING no progress (\""
+                        + vid + "\")");
+            } catch (Throwable t) {
+                DiagnosticsLog.log("ERROR", "stall watchdog failed: " + t);
+            }
+        }
+    };
+
+    /** Arm on BUFFERING (and on play-while-buffering). Same-item
+     *  re-arm keeps the stage (2004 retry re-enters BUFFERING);
+     *  a different item starts its own stage count. */
+    private void armStallWatchdog() {
+        try {
+            if (player == null || !player.getPlayWhenReady()
+                    || player.getPlaybackState() != Player.STATE_BUFFERING
+                    || player.getCurrentMediaItem() == null) return;
+            String mediaId = player.getCurrentMediaItem().mediaId;
+            if (mediaId == null) mediaId = "";
+            if (!mediaId.equals(stallMediaId)) {
+                stallMediaId = mediaId;
+                stallStage = 0;
+            }
+            stallLastProgressAtMs = System.currentTimeMillis();
+            stallLastBufferedMs = player.getBufferedPosition();
+            stallLastPositionMs = player.getCurrentPosition();
+            mainHandler.removeCallbacks(stallWatchdogRunnable);
+            mainHandler.postDelayed(stallWatchdogRunnable, STALL_CHECK_MS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void disarmStallWatchdog(boolean resetStage) {
+        try {
+            mainHandler.removeCallbacks(stallWatchdogRunnable);
+            if (resetStage) {
+                stallMediaId = "";
+                stallStage = 0;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
     // NETWORK diagnostics (2026-12-16): default-network callback
     // registered in onCreate, unregistered in onDestroy. Logs
     // NETWORK lines (transport/validated/metered) so stream
@@ -3401,6 +3607,7 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
+                disarmStallWatchdog(false);
                 // ENDED at queue end / IDLE on error: Media3 demotes
                 // and may remove the card — hold + re-post so Play /
                 // Next / Prev stay alive (toggle reloads/restarts).
@@ -3420,7 +3627,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     bufferingSinceMs = System.currentTimeMillis();
                 }
                 DiagnosticsLog.log("STATE", "native BUFFERING");
+                armStallWatchdog();
             } else if (state == Player.STATE_READY) {
+                disarmStallWatchdog(true);
                 // Paused load landed (restart restore): replace any
                 // resurrection placeholder with the exact card and
                 // hold foreground. Playing loads are Media3's.
@@ -3432,7 +3641,20 @@ public class FlutePlaybackService extends MediaSessionService {
                     long stallMs = bufferingSinceMs > 0
                             ? System.currentTimeMillis() - bufferingSinceMs : 0;
                     bufferingSinceMs = 0;
-                    DiagnosticsLog.log("STATE", "native READY (buffering done)");
+                    // Evening hunt 2026-12-18: Andromeda buffered
+                    // 3.305s with bufferForPlayback=500ms — log how
+                    // much media was actually buffered at READY so
+                    // the next log separates slow first-byte /
+                    // throttled throughput from a code delay.
+                    long bufferedMs = -1;
+                    try {
+                        if (player != null) {
+                            bufferedMs = player.getBufferedPosition()
+                                    - player.getCurrentPosition();
+                        }
+                    } catch (Throwable ignored) {}
+                    DiagnosticsLog.log("STATE", "native READY (buffering done, "
+                            + stallMs + "ms, bufferedAhead=" + bufferedMs + "ms)");
                     if (stallMs >= 2000) {
                         DiagnosticsLog.log("RECONNECT", "native stream recovered after "
                                 + (stallMs / 1000.0) + "s buffering (stall #"
@@ -4551,6 +4773,45 @@ public class FlutePlaybackService extends MediaSessionService {
                     + DiagnosticsLog.count("stream-reconnect") + "), fresh alternate format, pos="
                     + resumePosMs + "ms (purged cache=" + purgedCache
                     + " window=" + purgedWindow + ")");
+            // Evening hunt 2026-12-18 (Noormahal 403 -> ~2s full
+            // re-extraction for the m4a URL the first extraction
+            // already had): swap instantly to the stashed alternate
+            // when fresh. Counts against the same budget above; if
+            // the alternate also 2004s, the next attempt re-extracts
+            // (stash is one-shot). Downloaded items never reach
+            // here with a stream URL, so no offline path changes.
+            NewPipeAudio.AudioResult alt =
+                    NewPipeAudio.takeFreshAlternate(vid, marked);
+            if (alt != null && downloadedUrl(vid) == null) {
+                MediaItem current = player.getCurrentMediaItem();
+                if (current != null && failedMediaId.equals(current.mediaId)) {
+                    schedulePausedForegroundHold(true);
+                    StreamUrlCache.put(vid, alt.url, alt.bitrate,
+                            alt.mimeType, alt.formatName);
+                    NewPipeAudio.noteChosenFormat(vid, alt.formatClass);
+                    currentUserAgent = DEFAULT_UA;
+                    if (sUserAgentByMediaId.size() > 64) sUserAgentByMediaId.clear();
+                    sUserAgentByMediaId.put(failedMediaId, DEFAULT_UA);
+                    MediaItem replacement = new MediaItem.Builder()
+                            .setMediaId(current.mediaId)
+                            .setUri(Uri.parse(alt.url))
+                            .setCustomCacheKey(vid)
+                            .setMediaMetadata(current.mediaMetadata)
+                            .build();
+                    int index = player.getCurrentMediaItemIndex();
+                    player.replaceMediaItem(index, replacement);
+                    player.seekTo(index, resumePosMs);
+                    player.prepare();
+                    if (player.getPlayWhenReady()) player.play();
+                    DiagnosticsLog.log("RECONNECT", "2004 instant alternate for \""
+                            + vid + "\": " + marked + " -> " + alt.formatClass
+                            + " itag=" + alt.itag
+                            + " (stashed from first extraction, no re-extract)"
+                            + " pos=" + resumePosMs + "ms");
+                    refillWindowFromQueue("2004+retry");
+                    return true;
+                }
+            }
             startErrorRetryExtraction(vid, failedMediaId, resumePosMs, false, marked);
             return true;
         } catch (Throwable t) {
@@ -5700,6 +5961,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        disarmStallWatchdog(true);
         unregisterNetworkDiagnostics();
         // Item 9: no pending load may land after teardown.
         try { cancelPendingLoad("onDestroy"); } catch (Throwable ignored) {}

@@ -143,7 +143,9 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         }
 
         Player player = mediaSession.getPlayer();
-        boolean isPlaying = player != null && player.isPlaying();
+        // Pause icon while BUFFERING-to-play too (tap pauses —
+        // see FlutePlaybackService.showPauseIcon).
+        boolean isPlaying = service.showPauseIcon();
 
         // EXACTLY three actions, always — built from the session's own
         // layout, NOT the controller-filtered `customLayout` parameter

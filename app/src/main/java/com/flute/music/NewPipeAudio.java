@@ -84,6 +84,13 @@ public class NewPipeAudio {
     }
     private static final ThreadPoolExecutor executor = new ThreadPoolExecutor(
             3, 3, 30, TimeUnit.SECONDS, new PriorityBlockingQueue<Runnable>());
+    /** Evening hunt 2026-12-18 (play latency): priority only orders
+     *  the QUEUE — a tap could wait out 3 RUNNING background
+     *  neighbour extractions (~1-2s) before its own even started.
+     *  Urgent work gets its own 2 threads so a fresh tap never
+     *  queues behind pre-resolves. */
+    private static final ThreadPoolExecutor urgentExecutor = new ThreadPoolExecutor(
+            2, 2, 30, TimeUnit.SECONDS, new PriorityBlockingQueue<Runnable>());
     /** One in-flight extraction + its waiters. All fields guarded by
      *  synchronized(holder). The holder (not a bare waiter list) is
      *  what closes the join-after-completion race: the old code
@@ -284,6 +291,74 @@ public class NewPipeAudio {
         while (LAST_CHOSEN_FORMAT.size() > 192 && it.hasNext()) {
             it.next();
             it.remove();
+        }
+    }
+
+    /** Evening hunt 2026-12-18 (Noormahal: tap 19:29:38, opus 403
+     *  19:29:41, m4a only after a FULL re-extraction, PLAYING
+     *  19:29:45): every extraction already computes the best
+     *  other-format stream, but the first play discarded it, so a
+     *  403 paid a second ~2s extraction for a URL already in hand.
+     *  Stash the alternate per videoId at extraction time; the
+     *  2004 handler swaps to it instantly (one-shot, freshness
+     *  capped) and only re-extracts if it is absent/stale or also
+     *  fails. */
+    private static class StashedAlternate {
+        String url; long bitrate; String mimeType; String formatName;
+        String formatClass; int itag; long durationSec; long atMs;
+    }
+    private static final ConcurrentHashMap<String, StashedAlternate>
+            ALTERNATE_STASH = new ConcurrentHashMap<>();
+    private static final long ALTERNATE_MAX_AGE_MS = 3 * 60 * 1000;
+
+    private static void stashAlternate(String videoId, AudioResult out) {
+        try {
+            if (videoId == null || out == null
+                    || out.url == null || out.url.isEmpty()
+                    || out.alternateUrl == null || out.alternateUrl.isEmpty()
+                    || out.alternateFormatClass == null
+                    || out.alternateFormatClass.isEmpty()
+                    || out.alternateFormatClass.equals(out.formatClass)) {
+                return;
+            }
+            if (ALTERNATE_STASH.size() > 128) {
+                long cutoff = System.currentTimeMillis() - ALTERNATE_MAX_AGE_MS;
+                ALTERNATE_STASH.entrySet().removeIf(e -> e.getValue().atMs < cutoff);
+                if (ALTERNATE_STASH.size() > 128) ALTERNATE_STASH.clear();
+            }
+            StashedAlternate s = new StashedAlternate();
+            s.url = out.alternateUrl; s.bitrate = out.alternateBitrate;
+            s.mimeType = out.alternateMimeType;
+            s.formatName = out.alternateFormatName;
+            s.formatClass = out.alternateFormatClass;
+            s.itag = out.alternateItag; s.durationSec = out.durationSec;
+            s.atMs = System.currentTimeMillis();
+            ALTERNATE_STASH.put(videoId, s);
+        } catch (Throwable ignored) {}
+    }
+
+    /** One-shot: returns the stashed alternate as a playable result
+     *  when it is fresh and of a different class than the one that
+     *  just failed; null otherwise (caller re-extracts as before). */
+    public static AudioResult takeFreshAlternate(String videoId,
+                                                 String failedClass) {
+        try {
+            if (videoId == null) return null;
+            StashedAlternate s = ALTERNATE_STASH.remove(videoId);
+            if (s == null || s.url == null || s.url.isEmpty()) return null;
+            if (System.currentTimeMillis() - s.atMs > ALTERNATE_MAX_AGE_MS) {
+                return null;
+            }
+            if (failedClass != null && !failedClass.isEmpty()
+                    && failedClass.equals(s.formatClass)) return null;
+            if (isFormatDead(videoId, s.formatClass)) return null;
+            AudioResult r = new AudioResult();
+            r.url = s.url; r.bitrate = s.bitrate; r.mimeType = s.mimeType;
+            r.formatName = s.formatName; r.formatClass = s.formatClass;
+            r.itag = s.itag; r.durationSec = s.durationSec;
+            return r;
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -654,7 +729,7 @@ public class NewPipeAudio {
                         } else if (executor.remove(existing.task)) {
                             existing.task.priority = 0;
                             try {
-                                executor.execute(existing.task);
+                                urgentExecutor.execute(existing.task);
                             } catch (Throwable t) {
                                 failedResult = new AudioResult();
                                 failedResult.error = "extraction queue failed: " + t;
@@ -692,7 +767,7 @@ public class NewPipeAudio {
                     finishExtraction(videoId, mine, timedOut);
                 };
                 mainHandler.postDelayed(mine.watchdog, EXTRACTION_WATCHDOG_MS);
-                executor.execute(task);
+                (urgent ? urgentExecutor : executor).execute(task);
             }
         } catch (Throwable t) {
             // Never leak the IN_FLIGHT entry: every later request
@@ -737,6 +812,7 @@ public class NewPipeAudio {
         }
         if (watchdog != null) mainHandler.removeCallbacks(watchdog);
         IN_FLIGHT.remove(videoId, holder);
+        stashAlternate(videoId, out);
         mainHandler.post(() -> {
             for (AudioCallback c : copy) {
                 // Night hunt 2026-12-18: every waiter received the
