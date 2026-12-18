@@ -5391,7 +5391,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         DiagnosticsLog.log("ERROR", "2004 retry extraction failed for \""
                                 + vid + "\" — terminal");
                         handleTerminalError(
-                                "ExoPlayer: retry extraction failed (code 2004)");
+                                "ExoPlayer: retry extraction failed (code 2004) yt-fallback");
                         return;
                     }
                     // Instant alternate (2026-12-17): the retry
@@ -5502,7 +5502,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 } catch (Throwable t) {
                     DiagnosticsLog.log("ERROR", "2004 in-place retry failed: " + t);
                     handleTerminalError(
-                            "ExoPlayer: in-place retry failed (code 2004)");
+                            "ExoPlayer: in-place retry failed (code 2004) yt-fallback");
                 }
             }, true);
     }
@@ -5618,9 +5618,32 @@ public class FlutePlaybackService extends MediaSessionService {
             // error for the same item/code inside a short window
             // BEFORE the retry logic, so a double-fired 2004 can
             // never burn two retry attempts.
-            String errVid = player != null && player.getCurrentMediaItem() != null
-                    ? player.getCurrentMediaItem().mediaId : "";
-            String errKey = errVid + "|" + error.errorCode;
+            MediaItem errItem = player != null ? player.getCurrentMediaItem() : null;
+            String errVid = errItem != null && errItem.mediaId != null
+                    ? errItem.mediaId : "";
+            // Final audit 2026-12-18 (Impart silent track): opus
+            // 403 swapped instantly to stashed m4a, which also
+            // 403'd ~1s later — but the old key videoId|code made
+            // the m4a error a "duplicate" of the opus error, so it
+            // was ignored: no budget exhaustion, no YT fallback,
+            // silence. Key now includes the failed FORMAT and the
+            // retry ATTEMPT already spent on this incident, so
+            // opus|0 and m4a|1 are distinct events while a true
+            // double-fire of the same attempt still dedupes.
+            String errUrl = errItem != null && errItem.localConfiguration != null
+                    && errItem.localConfiguration.uri != null
+                    ? errItem.localConfiguration.uri.toString() : "";
+            String errFormat = NewPipeAudio.formatClassOfUrl(errUrl);
+            if (errFormat.isEmpty()) {
+                StreamUrlCache.Entry cachedErr =
+                        StreamUrlCache.peek(videoIdOf(errVid));
+                if (cachedErr != null) errFormat = cachedErr.formatClass;
+            }
+            long[] errIncident = sErrorRetryIncident.get(videoIdOf(errVid));
+            long errAttempt = errIncident != null ? errIncident[0] : 0;
+            String errKey = errVid + "|" + error.errorCode + "|"
+                    + (errFormat.isEmpty() ? "unknown" : errFormat)
+                    + "|" + errAttempt;
             long errNow = System.currentTimeMillis();
             if (errKey.equals(sLastErrorKey) && errNow - sLastErrorAtMs < 2000) {
                 DiagnosticsLog.log("ERROR", "duplicate native error ignored: " + errKey);
@@ -5637,6 +5660,15 @@ public class FlutePlaybackService extends MediaSessionService {
             // fallback, which is exactly the exhausted case.)
             if (error.errorCode == 2004 && player != null
                     && handleStreamError2004(player.getCurrentMediaItem())) {
+                return;
+            }
+            // Both formats dead / budget exhausted: tell the web
+            // explicitly so it escalates straight to YT iframe
+            // instead of spending its own native-reconnect budget
+            // re-trying formats native already proved dead.
+            if (error.errorCode == 2004) {
+                handleTerminalError("ExoPlayer: " + msg
+                        + " (code 2004) yt-fallback");
                 return;
             }
             // Terminal: web YT fallback when the web is alive,
