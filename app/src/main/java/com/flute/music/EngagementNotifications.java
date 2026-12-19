@@ -562,6 +562,7 @@ final class EngagementNotifications {
             }
             JSONArray sent = prunedSent(p, now);
             int sentToday = 0;
+            int clockSentToday = 0;
             JSONObject notifiedAt = new JSONObject();
             for (int i = 0; i < sent.length(); i++) {
                 JSONObject e = sent.optJSONObject(i);
@@ -581,6 +582,7 @@ final class EngagementNotifications {
             out.put("perDay", p.getInt(KEY_PER_DAY, 2));
             out.put("scheduled", scheduled);
             out.put("sentToday", sentToday);
+            out.put("clockSentToday", clockSentToday);
             out.put("nextAt", nextAt);
             out.put("notifiedAt", notifiedAt);
             return out.toString();

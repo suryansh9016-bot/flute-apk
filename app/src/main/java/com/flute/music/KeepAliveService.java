@@ -664,7 +664,7 @@ public class KeepAliveService extends Service {
 
                 @Override
                 public void onSkipToNext() {
-                    DiagnosticsLog.log("NOTIF", "keepalive session next (headphone/system) " + DiagnosticsLog.clickSurface(this));
+                    DiagnosticsLog.log("NOTIF", "keepalive session next (headphone/system) " + DiagnosticsLog.clickSurface(KeepAliveService.this));
                     sendSessionCommand("next");
                 }
 
@@ -673,13 +673,13 @@ public class KeepAliveService extends Service {
                     // Bluetooth disconnect / system stop: pause the
                     // web player instead of the default no-op, which
                     // left audio playing with no session control.
-                    DiagnosticsLog.log("NOTIF", "keepalive session stop (system) " + DiagnosticsLog.clickSurface(this));
+                    DiagnosticsLog.log("NOTIF", "keepalive session stop (system) " + DiagnosticsLog.clickSurface(KeepAliveService.this));
                     if (isPlaying) sendSessionCommand("toggle");
                 }
 
                 @Override
                 public void onSkipToPrevious() {
-                    DiagnosticsLog.log("NOTIF", "keepalive session prev (headphone/system) " + DiagnosticsLog.clickSurface(this));
+                    DiagnosticsLog.log("NOTIF", "keepalive session prev (headphone/system) " + DiagnosticsLog.clickSurface(KeepAliveService.this));
                     sendSessionCommand("prev");
                 }
             });
