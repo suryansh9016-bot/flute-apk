@@ -3544,8 +3544,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (player != null && player.getCurrentPosition() > 3000) {
                             // Latest tap wins over a pending advance.
                             cancelPendingLoad("session prev restart");
+                            // Morning hunt A: paused Prev-restart
+                            // stays paused (web seekToStart parity);
+                            // ENDED/playing restarts playing.
+                            boolean restartPlaying = player.getPlayWhenReady()
+                                    || player.getPlaybackState() == Player.STATE_ENDED;
                             player.seekTo(0);
-                            player.play();
+                            if (restartPlaying) player.play();
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                         }
                     } catch (Throwable ignored) {
@@ -4702,8 +4707,18 @@ public class FlutePlaybackService extends MediaSessionService {
                 // resolving in the background must not land after
                 // this restart and hijack it.
                 cancelPendingLoad(surface + " restart");
+                // Morning hunt A (E49 parity): a restart while
+                // PAUSED stays paused — notification/session
+                // repeat-one Next, Repeat-2 single tap and Prev-
+                // at-start forced play() on a song the user had
+                // paused (web restartCurrent already preserves
+                // pause). ENDED still restarts playing (the
+                // v1.8.23 double-back stuck-at-0:00 case), and a
+                // buffering load keeps its playWhenReady intent.
+                boolean restartPlaying = player.getPlayWhenReady()
+                        || player.getPlaybackState() == Player.STATE_ENDED;
                 player.seekTo(0);
-                player.play();
+                if (restartPlaying) player.play();
                 DiagnosticsLog.log("NOTIF", surface + " -> restart (repeat-" + sRepeatModeName + ")");
                 return;
             }
@@ -4918,10 +4933,15 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             if (player != null && player.getCurrentPosition() > 3000) {
                 cancelPendingLoad("notification prev restart");
-                player.seekTo(0); // restart, like the web's prev
                 // v1.8.23: a restart must actually play — double-back
                 // with no previous song left 0:00 stuck paused.
-                player.play();
+                // Morning hunt A: that was the ENDED case; a song
+                // the user deliberately PAUSED mid-way must stay
+                // paused at 0 (web seekToStart / E49 parity).
+                boolean restartPlaying = player.getPlayWhenReady()
+                        || player.getPlaybackState() == Player.STATE_ENDED;
+                player.seekTo(0); // restart, like the web's prev
+                if (restartPlaying) player.play();
                 return;
             }
         } catch (Throwable ignored) {

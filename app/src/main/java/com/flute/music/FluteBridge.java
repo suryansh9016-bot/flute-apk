@@ -983,6 +983,42 @@ public class FluteBridge {
         });
     }
 
+    /** Search-tap speed (2026-12-18 report: search song ki duration
+     *  dikh jati hai, awaaz der se aati hai): queue neighbours are
+     *  pre-extracted so Next is instant, but a search result paid
+     *  the full NewPipe extraction AFTER the tap, then buffering.
+     *  The web now asks for the top search results' stream URLs
+     *  while the user is still reading the list; resolveAudioBg
+     *  stores them in StreamUrlCache, so the tap is a cache hit
+     *  and only buffering remains. Cache-only: no playback, no
+     *  queue/window slot, no notification/session touch. A tap
+     *  during the prefetch joins the same in-flight extraction
+     *  and promotes it urgent (extractAudio join), never a second
+     *  extraction. Failure is silent here — the tap retries urgent
+     *  exactly as before. Background resolve already defers while
+     *  the current song is buffering, so this never steals the
+     *  pipe from a song that is still loading. */
+    @JavascriptInterface
+    public void prefetchStreamUrl(final String videoId, final String title) {
+        try {
+            if (videoId == null || videoId.isEmpty()) return;
+            resolveAudioBg(videoId, result -> {
+                if (result.url != null && !result.url.isEmpty()) {
+                    DiagnosticsLog.log("ENGINE", "search prefetch ready: \""
+                            + (title == null ? videoId : title)
+                            + "\" — link taiyaar, tap par sirf buffering lagegi");
+                } else {
+                    DiagnosticsLog.log("ENGINE", "search prefetch failed for \""
+                            + (title == null ? videoId : title)
+                            + "\" — tap par dobara try hoga");
+                }
+            });
+        } catch (Throwable ignored) {
+            // Prefetch is best-effort; it must never throw across
+            // the bridge or disturb playback.
+        }
+    }
+
     // ------------------------------------------------------------------
     // v1.8.12 — offline auto-cache (Downloads). A song the web has
     // played 5 times is saved to disk by cacheTrack() and listed by
