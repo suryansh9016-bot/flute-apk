@@ -772,6 +772,63 @@ public class FlutePlaybackService extends MediaSessionService {
     /** Extra key in the same prefs file (NOT part of the web
      *  contract): playback speed float (0.5–3). */
     public static final String NATIVE_QUEUE_KEY_SPEED = "playback_speed";
+    /** Parallel Play (2026-12-19, user request): when ON, Flute
+     *  neither requests audio focus nor pauses/ducks when another
+     *  app (YouTube, browser, ...) plays — both keep playing.
+     *  Persisted here so a notification play after process death
+     *  honours it before the web re-sends the toggle. */
+    public static final String NATIVE_QUEUE_KEY_PARALLEL = "parallel_play";
+    private static volatile boolean sParallelPlay = false;
+    private static volatile boolean sParallelPlayLoaded = false;
+
+    /** Parallel Play state. Loads the persisted copy once when a
+     *  Context is available (KeepAliveService may ask before this
+     *  service was ever created). Default OFF = old behaviour. */
+    public static boolean isParallelPlay(Context ctx) {
+        if (!sParallelPlayLoaded && ctx != null) {
+            try {
+                sParallelPlay = ctx.getSharedPreferences(
+                        NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(NATIVE_QUEUE_KEY_PARALLEL, false);
+            } catch (Throwable ignored) {
+            }
+            sParallelPlayLoaded = true;
+        }
+        return sParallelPlay;
+    }
+
+    /** Web -> native Parallel Play toggle (bridge
+     *  setParallelPlay). Main thread. ON: the main player stops
+     *  handling audio focus entirely (no request that would pause
+     *  YouTube/browser, no pause/duck when they take focus) and
+     *  KeepAlive abandons any focus it holds. OFF: Media3 focus
+     *  handling returns exactly as before. Headphone-unplug
+     *  pause (becoming-noisy) is NOT focus and stays either way. */
+    public static void setParallelPlay(Context ctx, boolean on) {
+        try {
+            sParallelPlay = on;
+            sParallelPlayLoaded = true;
+            if (ctx != null) {
+                ctx.getSharedPreferences(NATIVE_QUEUE_PREFS,
+                        Context.MODE_PRIVATE).edit()
+                        .putBoolean(NATIVE_QUEUE_KEY_PARALLEL, on).apply();
+            }
+            FlutePlaybackService s = sInstance;
+            if (s != null && s.player != null) {
+                s.player.setAudioAttributes(
+                        new AudioAttributes.Builder()
+                                .setUsage(C.USAGE_MEDIA)
+                                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                                .build(),
+                        /* handleAudioFocus= */ !on);
+            }
+            if (on) KeepAliveService.abandonFocusIfRunning();
+            DiagnosticsLog.log("FOCUS", "parallel play " + (on
+                    ? "ON — no focus request, no pause/duck for other apps"
+                    : "OFF — normal audio focus handling"));
+        } catch (Throwable ignored) {
+        }
+    }
 
     /** The authoritative native queue: one JSONObject per entry with
      *  videoId / instanceId / title / artist / artworkUrl /
@@ -5345,7 +5402,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                 .setUsage(C.USAGE_MEDIA)
                                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                                 .build(),
-                        /* handleAudioFocus= */ true)
+                        /* handleAudioFocus= */ !isParallelPlay(this))
                 .setHandleAudioBecomingNoisy(true) // pause when headphones unplug
                 .setWakeMode(C.WAKE_MODE_NETWORK)  // keep streaming with screen off
                 .build();
@@ -6241,6 +6298,9 @@ public class FlutePlaybackService extends MediaSessionService {
         // adopts the restored queue from getCurrentStateJson on resume.
         restoreNativeQueue();
         restoreHeartedIds();
+        // Parallel Play persisted copy, before buildPlayer decides
+        // whether the player handles audio focus.
+        isParallelPlay(this);
         synchronized (sNativeQueueLock) {
             if (!sNativeQueue.isEmpty()) {
                 JSONObject cur = sNativeQueue.get(

@@ -2153,6 +2153,24 @@ public class FluteBridge {
                 : MixSongPlayer.inactiveStatusJson();
     }
 
+    /** Parallel Play (Settings toggle): ON = Flute neither
+     *  requests audio focus nor pauses/ducks when YouTube, a
+     *  browser or any other app plays — everything plays
+     *  together. Persisted natively; applied to the live player
+     *  immediately. Bridge runs off the main thread. */
+    @JavascriptInterface
+    public void setParallelPlay(final boolean on) {
+        DiagnosticsLog.log("FOCUS", "bridge setParallelPlay: " + on);
+        mainHandler.post(() -> FlutePlaybackService.setParallelPlay(appContext, on));
+    }
+
+    /** Persisted Parallel Play state, so Settings shows the
+     *  native truth even if web storage was cleared. */
+    @JavascriptInterface
+    public boolean getParallelPlay() {
+        return FlutePlaybackService.isParallelPlay(appContext);
+    }
+
     /** v1.8.29: Android system media volume (STREAM_MUSIC), like
      *  the hardware buttons — cover drag controls this now, not
      *  ExoPlayer gain. Percent 0..100. No FLAG_SHOW_UI: the web

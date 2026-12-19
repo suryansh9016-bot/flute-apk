@@ -140,6 +140,7 @@ public class KeepAliveService extends Service {
     private static final String KEY_CARD_ARTIST = "artist";
     private static final String KEY_CARD_ARTWORK = "artwork";
     private static final String KEY_CARD_DURATION = "durationMs";
+    private static volatile KeepAliveService sInstance;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus = false;
@@ -227,6 +228,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        sInstance = this;
         sRunning = true;
         // Crash audit (2026-12-04): a throw in onCreate kills the whole
         // app process. newWakeLock only throws for bad arguments, but a
@@ -421,6 +423,7 @@ public class KeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        if (sInstance == this) sInstance = null;
         sRunning = false;
         stopEverything();
         try {
@@ -949,8 +952,16 @@ public class KeepAliveService extends Service {
                 public void onAudioFocusChange(int focusChange) {
                     try {
                         if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-                            DiagnosticsLog.log("FOCUS", "LOSS — pausing web player");
-                            if (isPlaying) sendSessionCommand("toggle");
+                            if (FlutePlaybackService.isParallelPlay(
+                                    KeepAliveService.this)) {
+                                // Parallel Play: another app took
+                                // focus on purpose — both keep
+                                // playing, never pause for it.
+                                DiagnosticsLog.log("FOCUS", "LOSS — ignored, parallel play ON");
+                            } else {
+                                DiagnosticsLog.log("FOCUS", "LOSS — pausing web player");
+                                if (isPlaying) sendSessionCommand("toggle");
+                            }
                         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
                             DiagnosticsLog.log("FOCUS", "LOSS_TRANSIENT — ignored, no pause (v1.7.2)");
                         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
@@ -979,6 +990,12 @@ public class KeepAliveService extends Service {
         // The web's YT fallback calls FluteNative.stop() before
         // loading the iframe, so sNativePlaying is already false by
         // the time keepAliveStart runs.
+        if (FlutePlaybackService.isParallelPlay(this)) {
+            // Parallel Play: requesting focus would pause the
+            // other app (YouTube/browser) — never ask.
+            DiagnosticsLog.log("FOCUS", "requestAudioFocus skipped — parallel play ON");
+            return;
+        }
         if (!FlutePlaybackService.isNativePlaying()) {
             DiagnosticsLog.log("FOCUS", "requestAudioFocus skipped — YT/WebView engine owns audio focus (v1.7.3)");
             return;
@@ -1008,6 +1025,16 @@ public class KeepAliveService extends Service {
         } catch (Throwable ignored) {
             hasAudioFocus = false;
             audioFocusRequested = false;
+        }
+    }
+
+    /** Parallel Play turned ON while this service holds focus:
+     *  give it up so nothing we hold can pause another app.
+     *  No-op when the service is not running (never starts it). */
+    public static void abandonFocusIfRunning() {
+        KeepAliveService s = sInstance;
+        if (s != null) {
+            try { s.abandonAudioFocus(); } catch (Throwable ignored) {}
         }
     }
 
