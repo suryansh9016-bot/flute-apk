@@ -172,4 +172,4 @@ flute-apk/
     PATCH-NOTES.md           how to apply the hook to the hosted site
 ```
 
-<!-- build retry 1.8.48 code66 after Maven Central 429 (run 117) -->
+<!-- rebuild 1.8.53 code71 retry -->
