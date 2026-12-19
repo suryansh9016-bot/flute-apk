@@ -2052,12 +2052,105 @@ public class FluteBridge {
         }).start();
     }
 
-    /** Volume for native (ExoPlayer) playback, 0..1. No-op in YT mode. */
+    /** Volume for native (ExoPlayer) playback, 0..1. No-op in YT mode.
+     *  Mix Song guard: while a mix is active the mix owns the main
+     *  gain (duck under the second song), so a web repin of
+     *  setVolumeNative(1) must not clobber it — the mix gain is
+     *  re-applied instead. Checked inside the UI runnable, at
+     *  execution time, so a repin queued just before mixStop /
+     *  mixStart still lands on the right side of the transition.
+     *  mixStop restores 1 itself. */
     @JavascriptInterface
     public void setVolumeNative(final float volume) {
         MainActivity a = activityRef.get();
         if (a == null) return;
-        a.runOnUiThread(() -> a.setNativeVolume(volume));
+        a.runOnUiThread(() -> {
+            MixSongPlayer mix = MixSongPlayer.peek();
+            if (mix != null && mix.isActive()) {
+                a.setNativeVolume(mix.effectiveMainGain());
+            } else {
+                a.setNativeVolume(volume);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Mix Song (native only) — a second song over the main one.
+    // All logic lives in MixSongPlayer (separate, deletable: this
+    // block + that file + the guard above). The second player has
+    // no MediaSession / notification / receiver and never requests
+    // audio focus; the only main-player touch is its gain, applied
+    // here through MainActivity.setNativeVolume and restored to 1
+    // by mixStop / error / natural end. Queue, window, session,
+    // notification and headphone paths are untouched.
+    // ------------------------------------------------------------------
+
+    private MixSongPlayer mixPlayer() {
+        return MixSongPlayer.get(appContext, gain -> {
+            MainActivity a = activityRef.get();
+            if (a == null) return;
+            // MixSongPlayer calls this on the main thread; only
+            // hop if that ever changes, so gain ordering against
+            // setVolumeNative posts stays FIFO.
+            if (android.os.Looper.myLooper()
+                    == android.os.Looper.getMainLooper()) {
+                a.setNativeVolume(gain);
+            } else {
+                a.runOnUiThread(() -> a.setNativeVolume(gain));
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void mixStart(String videoId, String title, String artist,
+                         String artworkUrl) {
+        mixPlayer().start(videoId, title, artist, artworkUrl);
+    }
+
+    @JavascriptInterface
+    public void mixStop() {
+        mixPlayer().stop();
+    }
+
+    @JavascriptInterface
+    public void mixSetVolumes(float main01, float second01) {
+        mixPlayer().setVolumes(main01, second01);
+    }
+
+    /** balance01: 0 = main only, 0.5 = both full, 1 = second only. */
+    @JavascriptInterface
+    public void mixSetCrossfade(float balance01) {
+        mixPlayer().setCrossfade(balance01);
+    }
+
+    @JavascriptInterface
+    public void mixSeekSecond(float sec) {
+        mixPlayer().seekSecond(sec);
+    }
+
+    /** Loop segment startSec..endSec; endSec <= 0 = full track.
+     *  Persists across mixStart until changed (0, 0 clears). */
+    @JavascriptInterface
+    public void mixSetSecondRange(float startSec, float endSec) {
+        mixPlayer().setSecondRange(startSec, endSec);
+    }
+
+    @JavascriptInterface
+    public void mixPauseSecond() {
+        mixPlayer().pauseSecond();
+    }
+
+    @JavascriptInterface
+    public void mixResumeSecond() {
+        mixPlayer().resumeSecond();
+    }
+
+    /** JSON {active, playing, positionSec, durationSec, error}. */
+    @JavascriptInterface
+    public String mixStatus() {
+        MixSongPlayer mix = MixSongPlayer.peek();
+        return mix != null ? mix.statusJson()
+                : MixSongPlayer.inactiveStatusJson();
     }
 
     /** v1.8.29: Android system media volume (STREAM_MUSIC), like
