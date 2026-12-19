@@ -1,5 +1,9 @@
 package com.flute.music;
 
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.os.PowerManager;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -28,6 +32,27 @@ public final class DiagnosticsLog {
     private static final ArrayDeque<String[]> ENTRIES = new ArrayDeque<>();
 
     private DiagnosticsLog() {
+    }
+
+    /**
+     * Where a notification/headphone click came from, for the
+     * plain-words click ledger (2026-12-19 user ask: home par
+     * click, lockscreen par click, kitne click par kaam kiya).
+     * Android cannot tell home-screen shade from in-app shade, so
+     * unlocked is honestly "home/shade", never guessed finer.
+     * Logging only — never throws, never changes behaviour.
+     */
+    public static String clickSurface(Context ctx) {
+        try {
+            if (ctx == null) return "surface=pata-nahi";
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) return "surface=screen-off";
+            KeyguardManager kg = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            if (kg != null && kg.isKeyguardLocked()) return "surface=lockscreen";
+            return "surface=home/shade";
+        } catch (Throwable t) {
+            return "surface=pata-nahi";
+        }
     }
 
     // Session counters (refill / reconnect / network loop proof):

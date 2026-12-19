@@ -47,7 +47,8 @@ public class FluteActionReceiver extends BroadcastReceiver {
                 default: return;
             }
             DiagnosticsLog.log("NOTIF", "headphone media button " + cmd
-                    + " (keycode " + key.getKeyCode() + ")");
+                    + " (keycode " + key.getKeyCode() + ") "
+                    + DiagnosticsLog.clickSurface(context));
             MainActivity act = MainActivity.getCurrent();
             if (act != null) {
                 act.onNotificationAction(cmd);
@@ -67,7 +68,8 @@ public class FluteActionReceiver extends BroadcastReceiver {
         // Log parity with the Media3 notification path: a KeepAlive
         // (YT-fallback/downloaded) Next/Prev tap must be visible in
         // diagnostics exactly like a native one.
-        DiagnosticsLog.log("NOTIF", "keepalive notification " + command + " tapped");
+        DiagnosticsLog.log("NOTIF", "keepalive notification " + command + " tapped "
+                + DiagnosticsLog.clickSurface(context));
         if ("add".equals(command)) {
             // v1.8.29: optimistic heart flip, instant feedback;
             // web sync recomputes truthful state behind it.

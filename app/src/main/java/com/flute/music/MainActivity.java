@@ -804,13 +804,28 @@ public class MainActivity extends Activity {
             loadSite();
         }
 
+        logNotificationCardTap(getIntent());
         // v1.7: launched from Share → Flute or "Open with Flute" (.csv).
         handleIncomingIntent(getIntent());
+    }
+
+    /** Notification card body tap -> app khula (click ledger).
+     *  Logging only; the extra is set by both card PendingIntents. */
+    private void logNotificationCardTap(Intent intent) {
+        try {
+            if (intent != null && "notification-card".equals(
+                    intent.getStringExtra("flute_open_from"))) {
+                DiagnosticsLog.log("NOTIF", "notification card body tapped — app khula "
+                        + DiagnosticsLog.clickSurface(this));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        logNotificationCardTap(intent);
         // launchMode singleTask: a share while the app is already
         // running arrives here, not in a fresh onCreate.
         setIntent(intent);

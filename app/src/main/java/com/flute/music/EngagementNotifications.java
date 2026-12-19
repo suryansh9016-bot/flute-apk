@@ -37,7 +37,11 @@ import java.util.List;
  * Guardrails re-checked HERE at fire time (the web plan is never
  * trusted blindly): user toggle on, owner cap for today not yet
  * reached, quiet hours 22:00-08:00, 14-day per-song cooldown, and
- * deferral while Flute is on screen. Separate channel from the
+ * deferral while Flute is on screen. Clock-five entries (funny
+ * Hindi nudge when 12-hour clock digits sum to 5, e.g. 4:01) are
+ * stricter: max one per day inside the same cap, and dropped —
+ * never deferred — when quiet, on screen, >15 min late, or fired
+ * >2 min early, because the joke is the time itself. Separate channel from the
  * media card and announcements — media notification design,
  * buttons and channels are untouched. Tap opens Flute and plays
  * the promised song (payload via MainActivity -> web manager).
@@ -325,6 +329,23 @@ final class EngagementNotifications {
                         + fireAt + ", now " + now + "): " + entry.optString("title", ""));
                 return;
             }
+            boolean clockFive = "clock_five".equals(entry.optString("kind", ""));
+            if (clockFive && fireAt > now + 2L * 60 * 1000) {
+                // Inexact alarm fired minutes early: the digits do
+                // not sum to 5 yet. Re-arm for the real minute.
+                rest.put(entry);
+                p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                armAlarms(ctx, rest);
+                DiagnosticsLog.log("ENGAGE", "clock-five early — re-armed for its minute: "
+                        + entry.optString("title", ""));
+                return;
+            }
+            if (clockFive && now > fireAt + 15L * 60 * 1000) {
+                p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                DiagnosticsLog.log("ENGAGE", "clock-five dropped (stale, >15 min late): "
+                        + entry.optString("title", ""));
+                return;
+            }
             boolean enabled = p.getBoolean(KEY_ENABLED, true);
             int perDay = p.getInt(KEY_PER_DAY, 2);
             if (!enabled || perDay <= 0) {
@@ -333,6 +354,12 @@ final class EngagementNotifications {
                 return;
             }
             if (isQuiet(now)) {
+                if (clockFive) {
+                    p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                    DiagnosticsLog.log("ENGAGE", "clock-five dropped (quiet hours): "
+                            + entry.optString("title", ""));
+                    return;
+                }
                 // Alarm shifted into the night (OEM delay / timezone
                 // change): never notify, never burn the candidate —
                 // move it to tomorrow 09:30, cap re-checked then.
@@ -354,11 +381,15 @@ final class EngagementNotifications {
             }
             JSONArray sent = prunedSent(p, now);
             int sentToday = 0;
+            int clockSentToday = 0;
             long lastSame = 0;
             for (int i = 0; i < sent.length(); i++) {
                 JSONObject e = sent.optJSONObject(i);
                 if (e == null) continue;
-                if (sameLocalDay(e.optLong("at", 0), now)) sentToday++;
+                if (sameLocalDay(e.optLong("at", 0), now)) {
+                    sentToday++;
+                    if (e.optString("id", "").startsWith("clock_five:")) clockSentToday++;
+                }
                 if (id.equals(e.optString("id", ""))) {
                     lastSame = Math.max(lastSame, e.optLong("at", 0));
                 }
@@ -369,12 +400,26 @@ final class EngagementNotifications {
                         + "/day reached): " + entry.optString("title", ""));
                 return;
             }
+            if (clockFive && clockSentToday > 0) {
+                p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                DiagnosticsLog.log("ENGAGE", "clock-five dropped (already one today): "
+                        + entry.optString("title", ""));
+                return;
+            }
             if (lastSame > 0 && now - lastSame < COOLDOWN_MS) {
                 p.edit().putString(KEY_PLAN, rest.toString()).apply();
                 DiagnosticsLog.log("ENGAGE", "dropped (14-day cooldown): " + id);
                 return;
             }
             if (MainActivity.isForeground()) {
+                if (clockFive) {
+                    // Already listening: the nudge did its job by
+                    // itself. Drop, never defer the joke an hour.
+                    p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                    DiagnosticsLog.log("ENGAGE", "clock-five dropped (app on screen): "
+                            + entry.optString("title", ""));
+                    return;
+                }
                 // He is in Flute right now — a notification on top
                 // of the open app is noise. Try again in an hour
                 // (or tomorrow morning if that crosses quiet hours).
@@ -521,7 +566,10 @@ final class EngagementNotifications {
             for (int i = 0; i < sent.length(); i++) {
                 JSONObject e = sent.optJSONObject(i);
                 if (e == null) continue;
-                if (sameLocalDay(e.optLong("at", 0), now)) sentToday++;
+                if (sameLocalDay(e.optLong("at", 0), now)) {
+                    sentToday++;
+                    if (e.optString("id", "").startsWith("clock_five:")) clockSentToday++;
+                }
                 String id = e.optString("id", "");
                 if (!id.isEmpty()) {
                     notifiedAt.put(id, Math.max(

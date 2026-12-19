@@ -652,17 +652,19 @@ public class KeepAliveService extends Service {
                     // Only toggle when we are actually paused — the web
                     // player owns the true state; a stray onPlay while
                     // already playing would pause the song.
+                    DiagnosticsLog.log("NOTIF", "keepalive session play (headphone/system) " + DiagnosticsLog.clickSurface(KeepAliveService.this));
                     if (!isPlaying) sendSessionCommand("toggle");
                 }
 
                 @Override
                 public void onPause() {
+                    DiagnosticsLog.log("NOTIF", "keepalive session pause (headphone/system) " + DiagnosticsLog.clickSurface(KeepAliveService.this));
                     if (isPlaying) sendSessionCommand("toggle");
                 }
 
                 @Override
                 public void onSkipToNext() {
-                    DiagnosticsLog.log("NOTIF", "keepalive session next (headphone/system)");
+                    DiagnosticsLog.log("NOTIF", "keepalive session next (headphone/system) " + DiagnosticsLog.clickSurface(this));
                     sendSessionCommand("next");
                 }
 
@@ -671,13 +673,13 @@ public class KeepAliveService extends Service {
                     // Bluetooth disconnect / system stop: pause the
                     // web player instead of the default no-op, which
                     // left audio playing with no session control.
-                    DiagnosticsLog.log("NOTIF", "keepalive session stop (system)");
+                    DiagnosticsLog.log("NOTIF", "keepalive session stop (system) " + DiagnosticsLog.clickSurface(this));
                     if (isPlaying) sendSessionCommand("toggle");
                 }
 
                 @Override
                 public void onSkipToPrevious() {
-                    DiagnosticsLog.log("NOTIF", "keepalive session prev (headphone/system)");
+                    DiagnosticsLog.log("NOTIF", "keepalive session prev (headphone/system) " + DiagnosticsLog.clickSurface(this));
                     sendSessionCommand("prev");
                 }
             });
@@ -1179,7 +1181,8 @@ public class KeepAliveService extends Service {
 
     private PendingIntent contentPendingIntent() {
         Intent openApp = new Intent(this, MainActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("flute_open_from", "notification-card");
         return PendingIntent.getActivity(this, 0, openApp,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }

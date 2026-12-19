@@ -723,6 +723,31 @@ public class FlutePlaybackService extends MediaSessionService {
      *  a PAUSE (flip playWhenReady, retry lands paused), not a
      *  reload-the-queue-entry play. */
     private static volatile String sErrorRetryInFlightMediaId = "";
+    /** 2004 audit 2026-12-19: the in-flight flag alone had no
+     *  generation, start time or expiry. A stall-watchdog stage
+     *  could start a SECOND extraction for the same item while
+     *  the first was still running (double extraction + double
+     *  budget burn, first callback clearing the flag under the
+     *  second), an explicit replay of the same mediaId could be
+     *  overwritten by the stale retry landing, and a lost
+     *  callback left the toggle flipping playWhenReady on an
+     *  IDLE player forever. Lifecycle: gen bumps on every start
+     *  and every cancel/timeout, so only the newest retry may
+     *  land or clear the flag; startedAt bounds the flag to
+     *  ERROR_RETRY_TIMEOUT_MS (extraction watchdog is 25s);
+     *  seekPos records an explicit ACTION_SEEK during the retry
+     *  (incl. seek-to-0, which the position check cannot tell
+     *  from no-seek) and clears with the flag. */
+    private static final AtomicLong sErrorRetryGen = new AtomicLong(0);
+    private static volatile long sErrorRetryStartedAtMs = 0;
+    private static volatile long sErrorRetrySeekPosMs = -1;
+    private static final long ERROR_RETRY_TIMEOUT_MS = 30_000;
+    /** How long an exhausted/failed incident stays a tombstone:
+     *  long enough that a double-fired error dedupes on a stable
+     *  attempt key and cannot restart the budget, short enough
+     *  that a manual replay moments later gets a fresh budget
+     *  instead of being stranded by the old incident. */
+    private static final long ERROR_RETRY_TOMBSTONE_MS = 15_000;
     /** Consecutive terminal-error skips with no web to rescue
      *  (handleTerminalError). Reset on every READY; capped so a
      *  run of dead entries / no network stops instead of skipping
@@ -1029,6 +1054,13 @@ public class FlutePlaybackService extends MediaSessionService {
             try {
                 if (s.player == null
                         || s.player.getCurrentMediaItem() == null) return;
+                // Tap on a DIFFERENT song supersedes a 2004 retry
+                // still extracting for the old one — its landing
+                // must not resurrect the old song over the tap.
+                if (!videoId.equals(videoIdOf(
+                        s.player.getCurrentMediaItem().mediaId))) {
+                    s.cancelErrorRetry("explicit play tap");
+                }
                 if (s.isSameSongAlreadyStarting(videoId)) return;
                 if (s.player.getPlayWhenReady()) {
                     s.player.pause();
@@ -1641,6 +1673,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.mimeType = cached.mimeType;
                 hit.formatName = cached.formatName;
                 hit.formatClass = cached.formatClass;
+                hit.itag = cached.itag;
+                hit.durationSec = cached.durationSec;
+                // Mint proof: refill accepts a fresh-age cache
+                // hit of a per-video-dead format instead of
+                // backing off (freshExtraction stays false).
+                hit.mintedAtMs = cached.fetchedAtMs;
                 new android.os.Handler(android.os.Looper.getMainLooper())
                         .post(() -> cb.onResult(hit));
                 return;
@@ -1650,8 +1688,10 @@ public class FlutePlaybackService extends MediaSessionService {
         final StreamUrlCache.Entry fallback = agedFallback;
         NewPipeAudio.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.put(videoId, result.url, result.bitrate,
-                        result.mimeType, result.formatName);
+                // putResult, not put (extraction audit 2026-12-19):
+                // a joined/late extraction keeps its real mint
+                // age instead of resetting the URL age clock.
+                StreamUrlCache.putResult(videoId, result);
                 cb.onResult(result);
                 return;
             }
@@ -1670,6 +1710,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.bitrate = fallback.bitrate;
                 hit.mimeType = fallback.mimeType;
                 hit.formatName = fallback.formatName;
+                hit.formatClass = fallback.formatClass;
+                hit.itag = fallback.itag;
+                hit.durationSec = fallback.durationSec;
+                hit.mintedAtMs = fallback.fetchedAtMs;
                 cb.onResult(hit);
                 return;
             }
@@ -1687,8 +1731,7 @@ public class FlutePlaybackService extends MediaSessionService {
             final String videoId, final NewPipeAudio.AudioCallback cb) {
         NewPipeAudio.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.put(videoId, result.url, result.bitrate,
-                        result.mimeType, result.formatName);
+                StreamUrlCache.putResult(videoId, result);
             }
             cb.onResult(result);
         }, false);
@@ -1726,8 +1769,9 @@ public class FlutePlaybackService extends MediaSessionService {
             result.formatClass = result.alternateFormatClass;
             result.itag = result.alternateItag;
             NewPipeAudio.noteChosenFormat(videoId, result.formatClass);
-            StreamUrlCache.put(videoId, result.url, result.bitrate,
-                    result.mimeType, result.formatName);
+            // Alternate shares the extraction's mintedAtMs, so
+            // putResult caches its real age, not swap time.
+            StreamUrlCache.putResult(videoId, result);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -1899,6 +1943,10 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void advanceToQueueIndex(int targetIndex, int step) {
+        // Explicit Next/Prev supersedes a 2004 retry extraction
+        // still running for the old item (its landing must not
+        // hijack the advance, even back to the same mediaId).
+        cancelErrorRetry(step > 0 ? "advance next" : "advance prev");
         noteExplicitPlaySuperseded(step > 0 ? "next" : "prev");
         if (tryWindowSeekToQueueIndex(targetIndex, step)) return;
         // No live window slot: silence the old song at the tap
@@ -1911,6 +1959,9 @@ public class FlutePlaybackService extends MediaSessionService {
     private void playQueueEntryAt(final int targetIndex, final int step,
                                   final int skipsLeft,
                                   final long startPositionMs) {
+        // A queue play (advance / terminal skip / toggle reload /
+        // restore) supersedes any 2004 retry still extracting.
+        cancelErrorRetry("queue play");
         // Any native queue play makes native the active engine
         // (restart restore / foreground hold guards read this).
         sNativePlaying = true;
@@ -2239,10 +2290,33 @@ public class FlutePlaybackService extends MediaSessionService {
         {
             StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
             long nowMs = System.currentTimeMillis();
+            // Audit 2026-12-19: fresh AGE alone is not proof —
+            // an entry minted BEFORE this video's dead mark is
+            // the pre-mark shape that just failed, however young.
+            // Only a post-mark mint (both-dead fresh extraction)
+            // is seekable. Global-only death has no per-video
+            // mark (0), so the age rule alone decides there.
             if (cached != null && !cached.isExpired(nowMs)
                     && !cached.isStaleForPrefetch(nowMs)
+                    && cached.fetchedAtMs >= NewPipeAudio
+                            .videoFormatDeadMarkAtMs(videoId, cls)
                     && Uri.parse(cached.url).toString().equals(url)) {
                 return false; // fresh mint, dead mark is about aged urls
+            }
+            // Fresh hint proof (rejectDeadHintItem): a just-minted
+            // InnerTube hint has no cache entry (its URL must
+            // never enter StreamUrlCache — different UA), so its
+            // acceptance time is the age proof. Global-only death
+            // only: a per-video mark set after acceptance (proof
+            // predates it) kills the slot again.
+            if (!NewPipeAudio.isFormatDeadForVideo(videoId, cls)) {
+                Long hintAt = sFreshHintProofAtMs.get(videoId + "|" + url);
+                if (hintAt != null
+                        && nowMs - hintAt < staleThresholdMs(cls)
+                        && hintAt >= NewPipeAudio
+                                .videoFormatDeadMarkAtMs(videoId, cls)) {
+                    return false;
+                }
             }
         }
         // Re-check (2026-12-16): a fully-downloaded item serves its
@@ -2293,16 +2367,85 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** Fresh-link stale threshold for a format class (same
+     *  values StreamUrlCache.Entry.isStaleForPrefetch uses). */
+    private static long staleThresholdMs(String formatClass) {
+        return NewPipeAudio.FORMAT_OPUS.equals(formatClass)
+                ? StreamUrlCache.PREFETCH_OPUS_STALE_MS
+                : StreamUrlCache.PREFETCH_M4A_STALE_MS;
+    }
+
+    /** True when a resolve result is a fresh mint for refill
+     *  purposes: minted by this extraction, OR a cache hit whose
+     *  mint age is inside the stale threshold and postdates this
+     *  video's dead mark (both-dead fresh mint re-served from
+     *  cache). Audit 2026-12-19: freshExtraction=false alone
+     *  made refill back off 60s + invalidate a fresh-age
+     *  per-video-dead cache hit, emptying the slot it had just
+     *  pre-buffered. No mint proof (0) = not fresh. */
+    private static boolean isFreshMint(NewPipeAudio.AudioResult result,
+                                       String videoId, String formatClass) {
+        if (result == null) return false;
+        if (result.freshExtraction) return true;
+        return result.mintedAtMs > 0
+                && System.currentTimeMillis() - result.mintedAtMs
+                        < staleThresholdMs(formatClass)
+                && result.mintedAtMs >= NewPipeAudio
+                        .videoFormatDeadMarkAtMs(videoId, formatClass);
+    }
+
+    /** Acceptance-time age proof for fresh hints with no cache
+     *  entry (InnerTube mint — its URL carries a different UA
+     *  and must never enter StreamUrlCache). Key videoId|url.
+     *  Lifecycle: ON in rejectDeadHintItem when a global-only-
+     *  dead fresh hint is accepted; OFF by stale-threshold age
+     *  in isDeadWindowItem (its only reader) + prune here;
+     *  a later per-video mark also voids it there. */
+    private static final java.util.Map<String, Long> sFreshHintProofAtMs =
+            new java.util.HashMap<>();
+
     /** Fix 3+4: web neighbour hint carrying a dead-format URL
      *  must not enter the window (same poison as refill loop:
      *  slot never matches, chain re-resolves, Next can't seek).
-     *  Purges the cache entry so a later resolve is fresh. */
+     *  Purges the cache entry so a later resolve is fresh.
+     *  Audit 2026-12-19: GLOBAL-only death does not reject a
+     *  hint that is not the aged cached URL — hints arrive
+     *  straight from a bridge resolve (cache-age-filtered) or a
+     *  just-minted InnerTube extraction, and the global mark is
+     *  evidence about other songs' aged urls, not this mint.
+     *  Per-video death, and re-sending the aged cached URL
+     *  itself, still reject exactly as before. */
     private boolean rejectDeadHintItem(MediaItem item, String slot) {
         if (item == null || !isDeadWindowItem(item)) return false;
-        StreamUrlCache.invalidate(videoIdOf(item.mediaId));
+        String videoId = videoIdOf(item.mediaId);
+        String url = item.localConfiguration != null
+                && item.localConfiguration.uri != null
+                ? item.localConfiguration.uri.toString() : "";
+        String cls = NewPipeAudio.formatClassOfUrl(url);
+        StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
+        boolean agedCachedUrl = cached != null
+                && Uri.parse(cached.url).toString().equals(url);
+        if (!cls.isEmpty() && !agedCachedUrl
+                && !NewPipeAudio.isFormatDeadForVideo(videoId, cls)
+                && NewPipeAudio.isFormatDeadGlobally(cls)
+                && downloadedUrl(videoId) == null) {
+            long nowMs = System.currentTimeMillis();
+            if (sFreshHintProofAtMs.size() > 128) {
+                sFreshHintProofAtMs.entrySet().removeIf(
+                        e -> nowMs - e.getValue()
+                                >= StreamUrlCache.PREFETCH_M4A_STALE_MS);
+            }
+            sFreshHintProofAtMs.put(videoId + "|" + url, nowMs);
+            DiagnosticsLog.log("ENGINE", "SET_" + slot
+                    + " accepted fresh hint for \"" + videoId
+                    + "\" (" + cls + " globally dead only, no aged"
+                    + " cache proof — fresh mint, age proof recorded)");
+            return false;
+        }
+        StreamUrlCache.invalidate(videoId);
         DiagnosticsLog.log("ENGINE", "SET_" + slot
                 + " rejected dead-format hint for \""
-                + videoIdOf(item.mediaId) + "\" — slot cleared, cache purged");
+                + videoId + "\" — slot cleared, cache purged");
         return true;
     }
 
@@ -2674,7 +2817,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     boolean failed = result == null || result.url == null
                             || result.url.isEmpty()
-                            || (!result.freshExtraction
+                            || (!isFreshMint(result, videoId, resultClass)
                                     && NewPipeAudio.isFormatDeadForVideo(
                                             videoId, resultClass)
                                     && downloadedUrl(videoId) == null);
@@ -2868,7 +3011,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // (background both-dead now mints fresh m4a);
                 // backing off left count=1 and every Next paid
                 // full load. Only an aged/cache result backs off.
-                if (!result.freshExtraction
+                if (!isFreshMint(result, videoId, resultClass)
                         && NewPipeAudio.isFormatDeadForVideo(videoId, resultClass)
                         && downloadedUrl(videoId) == null) {
                     StreamUrlCache.invalidate(videoId);
@@ -3357,7 +3500,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 MediaSession session, MediaSession.ControllerInfo controller,
                 SessionCommand customCommand, Bundle args) {
             String action = customCommand.customAction;
-            DiagnosticsLog.log("NOTIF", "custom command received: " + action);
+            DiagnosticsLog.log("NOTIF", "custom command received: " + action
+                    + " " + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
             if (CUSTOM_ACTION_NEXT.equals(action)) {
                 onNotificationNext();
             } else if (CUSTOM_ACTION_PREV.equals(action)) {
@@ -3424,6 +3568,8 @@ public class FlutePlaybackService extends MediaSessionService {
             // as the notification toggle / ACTION_PAUSE. The
             // command itself is allowed through unchanged.
             if (playerCommand == Player.COMMAND_STOP) {
+                DiagnosticsLog.log("NOTIF", "session stop click (headphone/system) "
+                        + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
                 // Never-off rule: a system/controller stop (swiped
                 // card, headset stop) pauses; it does not end the
                 // session. Deny the command so ExoPlayer never
@@ -3438,6 +3584,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
             }
             if (playerCommand == Player.COMMAND_PLAY_PAUSE && player != null) {
+                DiagnosticsLog.log("NOTIF", "session play/pause click (headphone/system) "
+                        + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
                 // ENDED / IDLE / nothing loaded first: playWhenReady
                 // stays TRUE at ENDED and after an error, so the
                 // pause-intent check below would misread the tap
@@ -3462,6 +3610,8 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             if (playerCommand == Player.COMMAND_SEEK_TO_NEXT
                     || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
+                DiagnosticsLog.log("NOTIF", "session next click (headphone/system) "
+                        + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
                 // v1.8.33 Repeat 2: headset/system-card Next gets
                 // the same double-tap rule as the notification.
                 if (sRepeatTwo) {
@@ -3529,6 +3679,8 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             if (playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS
                     || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
+                DiagnosticsLog.log("NOTIF", "session prev click (headphone/system) "
+                        + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
                 // v1.8.33 Repeat 2: single Prev restarts, double
                 // Prev goes back (overrides the 3s rule, web parity).
                 if (sRepeatTwo) {
@@ -3549,6 +3701,10 @@ public class FlutePlaybackService extends MediaSessionService {
                             // ENDED/playing restarts playing.
                             boolean restartPlaying = player.getPlayWhenReady()
                                     || player.getPlaybackState() == Player.STATE_ENDED;
+                            if (player.getCurrentMediaItem() != null) {
+                                noteErrorRetrySeek(
+                                        player.getCurrentMediaItem().mediaId, 0);
+                            }
                             player.seekTo(0);
                             if (restartPlaying) player.play();
                             return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
@@ -3657,7 +3813,8 @@ public class FlutePlaybackService extends MediaSessionService {
      *  KeepAliveService.contentPendingIntent (whose tap works). */
     private PendingIntent sessionActivityPendingIntent() {
         Intent openApp = new Intent(this, MainActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("flute_open_from", "notification-card");
         return PendingIntent.getActivity(this, 0, openApp,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
@@ -3917,6 +4074,19 @@ public class FlutePlaybackService extends MediaSessionService {
                         ? item.localConfiguration.uri.toString() : "";
                 boolean local = uri.startsWith("file:") || uri.startsWith("content:")
                         || downloadedUrl(vid) != null;
+                // 2004 audit: a retry extraction for THIS item is
+                // already recovering it — stage 3 used to start a
+                // second extraction (budget burn + double land)
+                // and stage 4 could terminal-skip/YT-fallback
+                // while it was still in flight, then the retry
+                // landed over the fallback. Stand down, stay
+                // armed, do not consume the stage; the retry's
+                // own timeout terminal-decides if it never lands.
+                if (errorRetryInFlightFor(mediaId)) {
+                    stallStage--;
+                    mainHandler.postDelayed(this, STALL_CHECK_MS);
+                    return;
+                }
                 if (local || sPendingAdvanceIndex >= 0) {
                     DiagnosticsLog.log("RECONNECT", "stall watchdog: still stalled for \""
                             + vid + "\" — standing down ("
@@ -4717,6 +4887,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // buffering load keeps its playWhenReady intent.
                 boolean restartPlaying = player.getPlayWhenReady()
                         || player.getPlaybackState() == Player.STATE_ENDED;
+                noteErrorRetrySeek(player.getCurrentMediaItem().mediaId, 0);
                 player.seekTo(0);
                 if (restartPlaying) player.play();
                 DiagnosticsLog.log("NOTIF", surface + " -> restart (repeat-" + sRepeatModeName + ")");
@@ -4804,9 +4975,8 @@ public class FlutePlaybackService extends MediaSessionService {
             } else if (player.getCurrentMediaItem() == null
                     || player.getMediaItemCount() == 0
                     || player.getPlaybackState() == Player.STATE_IDLE) {
-                if (!sErrorRetryInFlightMediaId.isEmpty()
-                        && player.getCurrentMediaItem() != null
-                        && sErrorRetryInFlightMediaId.equals(
+                if (player.getCurrentMediaItem() != null
+                        && errorRetryInFlightFor(
                                 player.getCurrentMediaItem().mediaId)) {
                     // 2004 retry extraction running: the tap flips
                     // playWhenReady only — pause lands the retry
@@ -4940,6 +5110,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 // paused at 0 (web seekToStart / E49 parity).
                 boolean restartPlaying = player.getPlayWhenReady()
                         || player.getPlaybackState() == Player.STATE_ENDED;
+                if (player.getCurrentMediaItem() != null) {
+                    noteErrorRetrySeek(
+                            player.getCurrentMediaItem().mediaId, 0);
+                }
                 player.seekTo(0); // restart, like the web's prev
                 if (restartPlaying) player.play();
                 return;
@@ -5013,7 +5187,8 @@ public class FlutePlaybackService extends MediaSessionService {
     /** v1.8.24: notification + — web toggles Liked for the current
      *  song and toasts. Playback untouched. */
     void onNotificationAdd() {
-        DiagnosticsLog.log("NOTIF", "notification + tapped — toggling Liked");
+        DiagnosticsLog.log("NOTIF", "notification + tapped — toggling Liked "
+                + DiagnosticsLog.clickSurface(getApplicationContext()));
         optimisticHeartFlip(getApplicationContext());
         MainActivity a = MainActivity.getCurrent();
         if (a != null) {
@@ -5026,7 +5201,8 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     boolean handleNotificationAction(String action) {
-        DiagnosticsLog.log("NOTIF", "notification action received: " + action);
+        DiagnosticsLog.log("NOTIF", "notification action received: " + action
+                + " " + DiagnosticsLog.clickSurface(getApplicationContext()));
         // A transport tap makes native the active engine again
         // (e.g. card restored after a kill): foreground-hold and
         // restart-restore guards read this flag.
@@ -5238,6 +5414,105 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** Record an explicit seek/restart during a retry extraction
+     *  so its landing honours it (incl. 0). No-op otherwise. */
+    private static void noteErrorRetrySeek(String mediaId, long posMs) {
+        if (errorRetryInFlightFor(mediaId)) {
+            sErrorRetrySeekPosMs = Math.max(0, posMs);
+        }
+    }
+
+    /** True while a 2004 retry extraction for this mediaId is
+     *  running and inside its timeout. An expired flag reads as
+     *  no-retry so toggle/resume reload instead of dead-ending
+     *  on a lost callback (the timeout runnable also clears it
+     *  and terminal-decides). */
+    private static boolean errorRetryInFlightFor(String mediaId) {
+        return mediaId != null && !mediaId.isEmpty()
+                && mediaId.equals(sErrorRetryInFlightMediaId)
+                && System.currentTimeMillis() - sErrorRetryStartedAtMs
+                        < ERROR_RETRY_TIMEOUT_MS;
+    }
+
+    /** Invalidate any running 2004 retry: generation bump makes
+     *  its late callback a no-op, flag/seek/timeout clear. ON:
+     *  startErrorRetryExtraction. OFF: callback land, timeout,
+     *  explicit play/advance/queue-play, hard stop, task
+     *  removal, destroy. Pause/stop/sleep-timer deliberately do
+     *  NOT cancel — the retry lands paused (playWhenReady). */
+    private void cancelErrorRetry(String reason) {
+        if (sErrorRetryInFlightMediaId.isEmpty()) return;
+        sErrorRetryGen.incrementAndGet();
+        DiagnosticsLog.log("RECONNECT", "2004 retry cancelled (" + reason
+                + ") for \"" + sErrorRetryInFlightMediaId + "\"");
+        sErrorRetryInFlightMediaId = "";
+        sErrorRetryStartedAtMs = 0;
+        sErrorRetrySeekPosMs = -1;
+        mainHandler.removeCallbacks(errorRetryTimeoutRunnable);
+    }
+
+    /** Terminal-decide an incident (budget exhausted, extraction
+     *  failed, handler threw, retry timed out): keep it as a
+     *  tombstone instead of removing it. Removal reset the
+     *  dedupe key's attempt component (2 -> 0), so a double-fired
+     *  error was NOT deduped and restarted the whole budget —
+     *  the loop the old comment claimed dedupe prevented; and
+     *  extraction-failed left a half-spent incident stranding a
+     *  manual replay. Tombstone: stable key, no refresh, fresh
+     *  budget after ERROR_RETRY_TOMBSTONE_MS or on READY. */
+    private static void tombstoneErrorIncident(String vid) {
+        if (vid == null || vid.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        long[] incident = sErrorRetryIncident.get(vid);
+        if (incident == null || incident.length < 3) {
+            sErrorRetryIncident.put(vid,
+                    new long[]{MAX_ERROR_RETRIES, now, now});
+        } else {
+            incident[0] = MAX_ERROR_RETRIES;
+            incident[2] = now;
+        }
+    }
+
+    private volatile long errorRetryTimeoutGen = -1;
+    /** Lost-callback backstop: extraction watchdog answers at
+     *  25s, so 30s here means the callback itself was lost.
+     *  Clear the flag (toggle works again), invalidate the late
+     *  callback, and terminal-decide exactly like an extraction
+     *  failure — YT fallback with a web, native skip without —
+     *  instead of IDLE silence forever. User moved on / item
+     *  already recovered: clear only, never hijack. */
+    private final Runnable errorRetryTimeoutRunnable = () -> {
+        if (errorRetryTimeoutGen != sErrorRetryGen.get()
+                || sErrorRetryInFlightMediaId.isEmpty()) return;
+        String mediaId = sErrorRetryInFlightMediaId;
+        sErrorRetryGen.incrementAndGet();
+        sErrorRetryInFlightMediaId = "";
+        sErrorRetryStartedAtMs = 0;
+        sErrorRetrySeekPosMs = -1;
+        try {
+            MediaItem current = player != null
+                    ? player.getCurrentMediaItem() : null;
+            int state = player != null ? player.getPlaybackState() : -1;
+            if (current == null || !mediaId.equals(current.mediaId)
+                    || (state != Player.STATE_IDLE
+                        && state != Player.STATE_BUFFERING)) {
+                DiagnosticsLog.log("ERROR", "2004 retry timed out for \""
+                        + mediaId + "\" — item moved on, cleared only");
+                return;
+            }
+            DiagnosticsLog.log("ERROR", "2004 retry extraction timed out for \""
+                    + mediaId + "\" — terminal");
+            tombstoneErrorIncident(videoIdOf(mediaId));
+            // Stall-origin retry: watchdog must not terminal-
+            // decide a second time for the same item.
+            disarmStallWatchdog(false);
+            handleTerminalError(
+                    "ExoPlayer: retry extraction timed out (code 2004) yt-fallback");
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ERROR", "2004 retry timeout failed: " + t);
+        }
+    };
+
     /**
      * 2004 (stale/403 stream URL) handling, load-path fix
      * 2026-12-16. Old path: invalidate + tell the WEB to retry
@@ -5265,19 +5540,57 @@ public class FlutePlaybackService extends MediaSessionService {
      * Returns true when a native retry was started (web not told).
      */
     private boolean handleStreamError2004(MediaItem failedItem) {
+        String tombstoneVid = "";
         try {
             if (player == null || failedItem == null
                     || failedItem.mediaId == null) return false;
             final String vid = videoIdOf(failedItem.mediaId);
             if (vid.isEmpty()) return false;
+            tombstoneVid = vid;
+            // Already recovering this exact item: a second entry
+            // (stall stage, double-fired error) must not re-mark,
+            // re-purge or burn another budget attempt.
+            if (errorRetryInFlightFor(failedItem.mediaId)) {
+                DiagnosticsLog.log("RECONNECT", "2004 for \"" + vid
+                        + "\" — retry already in flight, no second extraction");
+                return true;
+            }
+            // Tombstoned incident (terminal already decided):
+            // duplicate/replay inside the tombstone window goes
+            // straight to YT fallback without refreshing any
+            // timer; after it, the incident resets fresh below.
+            {
+                long[] prior = sErrorRetryIncident.get(vid);
+                if (prior != null && prior.length >= 3 && prior[2] > 0
+                        && System.currentTimeMillis() - prior[2]
+                                <= ERROR_RETRY_TOMBSTONE_MS) {
+                    DiagnosticsLog.log("RECONNECT", "2004 for \"" + vid
+                            + "\" — incident tombstoned, YT fallback now");
+                    return false;
+                }
+            }
             String failedUrl = failedItem.localConfiguration != null
                     && failedItem.localConfiguration.uri != null
                     ? failedItem.localConfiguration.uri.toString() : "";
             String failedClass = NewPipeAudio.formatClassOfUrl(failedUrl);
             if (failedClass.isEmpty()) {
+                // Audit 2026-12-19: trust the cache peek ONLY when
+                // it is the failed URL itself. A newer neighbour
+                // re-resolve may have replaced the entry with the
+                // other format — marking/purging that class on a
+                // guess punished a format that never failed.
                 StreamUrlCache.Entry cached = StreamUrlCache.peek(vid);
-                if (cached != null) failedClass = cached.formatClass;
+                if (cached != null
+                        && Uri.parse(cached.url).toString()
+                                .equals(failedUrl)) {
+                    failedClass = cached.formatClass;
+                }
             }
+            // Explicit = read off the failed URL (or its exact
+            // cache entry). Empty here lets markStreamFailed
+            // infer per-video-only from last-chosen; an inferred
+            // class must never purge cache/window by format.
+            boolean explicitClass = !failedClass.isEmpty();
             String marked = NewPipeAudio.markStreamFailed(vid, failedClass, true);
             // For the plain [PLAY] READY line's reason.
             if (sRecent403AtMs.size() > 128) {
@@ -5287,12 +5600,19 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             sRecent403AtMs.put(vid, System.currentTimeMillis());
             StreamUrlCache.invalidate(vid);
-            int purgedCache = StreamUrlCache.invalidateFormat(marked);
-            int purgedWindow = purgeDeadWindowItems(vid, marked);
+            int purgedCache = explicitClass
+                    ? StreamUrlCache.invalidateFormat(marked) : 0;
+            // Same-video window items purge either way; the
+            // by-format purge needs the explicit class too.
+            int purgedWindow = purgeDeadWindowItems(vid,
+                    explicitClass ? marked : "");
             long now = System.currentTimeMillis();
             long[] incident = sErrorRetryIncident.get(vid);
-            if (incident == null || now - incident[1] > ERROR_INCIDENT_RESET_MS) {
-                incident = new long[]{0, now};
+            if (incident == null || incident.length < 3
+                    || now - incident[1] > ERROR_INCIDENT_RESET_MS
+                    || (incident[2] > 0
+                        && now - incident[2] > ERROR_RETRY_TOMBSTONE_MS)) {
+                incident = new long[]{0, now, 0};
                 sErrorRetryIncident.put(vid, incident);
             }
             incident[1] = now;
@@ -5302,15 +5622,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         + MAX_ERROR_RETRIES + "), YT fallback now"
                         + " (purged cache=" + purgedCache
                         + " window=" + purgedWindow + ")");
-                // The incident is over (YT fallback takes this
-                // play): drop it so a later manual replay /
-                // seek-back gets a fresh budget instead of being
-                // stranded by an incident whose last-error time
-                // kept refreshing on every exhausted attempt. The
-                // 2s error dedupe prevents an immediate re-entry
-                // loop, and the web does not native-retry a plain
-                // error.
-                sErrorRetryIncident.remove(vid);
+                // Tombstone, do not remove (see helper): removal
+                // broke the dedupe key and restarted the budget
+                // on a double-fired error.
+                tombstoneErrorIncident(vid);
                 return false;
             }
             if (sErrorRetryIncident.size() > 128) {
@@ -5335,14 +5650,18 @@ public class FlutePlaybackService extends MediaSessionService {
             // the alternate also 2004s, the next attempt re-extracts
             // (stash is one-shot). Downloaded items never reach
             // here with a stream URL, so no offline path changes.
-            NewPipeAudio.AudioResult alt =
-                    NewPipeAudio.takeFreshAlternate(vid, marked);
-            if (alt != null && downloadedUrl(vid) == null) {
+            // Check download BEFORE taking: take is one-shot and
+            // destroys the stash even when we then refuse it.
+            NewPipeAudio.AudioResult alt = downloadedUrl(vid) == null
+                    ? NewPipeAudio.takeFreshAlternate(vid, marked) : null;
+            if (alt != null) {
                 MediaItem current = player.getCurrentMediaItem();
                 if (current != null && failedMediaId.equals(current.mediaId)) {
                     schedulePausedForegroundHold(true);
-                    StreamUrlCache.put(vid, alt.url, alt.bitrate,
-                            alt.mimeType, alt.formatName);
+                    // alt.mintedAtMs = first extraction's mint:
+                    // an alternate swapped in minutes later is
+                    // that old, not fresh (audit 2026-12-19).
+                    StreamUrlCache.putResult(vid, alt);
                     NewPipeAudio.noteChosenFormat(vid, alt.formatClass);
                     currentUserAgent = DEFAULT_UA;
                     if (sUserAgentByMediaId.size() > 64) sUserAgentByMediaId.clear();
@@ -5367,21 +5686,22 @@ public class FlutePlaybackService extends MediaSessionService {
                     return true;
                 }
             }
-            startErrorRetryExtraction(vid, failedMediaId, resumePosMs, false, marked);
+            startErrorRetryExtraction(vid, failedMediaId, resumePosMs, marked);
             return true;
         } catch (Throwable t) {
             DiagnosticsLog.log("ERROR", "2004 handler failed: " + t);
+            // A throw after the budget increment (instant-alt
+            // replace etc.) must not leave a half-spent incident
+            // stranding the next replay.
+            tombstoneErrorIncident(tombstoneVid);
             return false;
         }
     }
 
-    /** One in-place retry extraction (see handleStreamError2004).
-     *  reextracted=true on the single dead-format re-extract below —
-     *  it does not burn another budget attempt. */
+    /** One in-place retry extraction (see handleStreamError2004). */
     private void startErrorRetryExtraction(final String vid,
                                            final String failedMediaId,
                                            final long resumePosMs,
-                                           final boolean reextracted,
                                            final String failedClass) {
             // Fresh extraction, urgent: bypasses the stream-URL
             // cache entirely; format health picks the alternate.
@@ -5390,11 +5710,28 @@ public class FlutePlaybackService extends MediaSessionService {
             // extraction instead of the card vanishing until the
             // retry lands (~3s in the live report).
             schedulePausedForegroundHold(true);
+            final long gen = sErrorRetryGen.incrementAndGet();
             sErrorRetryInFlightMediaId = failedMediaId;
+            sErrorRetryStartedAtMs = System.currentTimeMillis();
+            sErrorRetrySeekPosMs = -1;
+            errorRetryTimeoutGen = gen;
+            mainHandler.removeCallbacks(errorRetryTimeoutRunnable);
+            mainHandler.postDelayed(errorRetryTimeoutRunnable,
+                    ERROR_RETRY_TIMEOUT_MS);
             NewPipeAudio.extractAudio(vid, result -> {
-                if (failedMediaId.equals(sErrorRetryInFlightMediaId)) {
-                    sErrorRetryInFlightMediaId = "";
+                if (gen != sErrorRetryGen.get()) {
+                    // Superseded (explicit play/advance, newer
+                    // retry, timeout): never land, never clear
+                    // the newer retry's flag.
+                    DiagnosticsLog.log("ERROR", "2004 retry discarded for \""
+                            + vid + "\" — superseded");
+                    return;
                 }
+                sErrorRetryInFlightMediaId = "";
+                sErrorRetryStartedAtMs = 0;
+                mainHandler.removeCallbacks(errorRetryTimeoutRunnable);
+                final long explicitSeekPosMs = sErrorRetrySeekPosMs;
+                sErrorRetrySeekPosMs = -1;
                 try {
                     if (player == null) return;
                     MediaItem current = player.getCurrentMediaItem();
@@ -5410,6 +5747,8 @@ public class FlutePlaybackService extends MediaSessionService {
                             || result.url.isEmpty()) {
                         DiagnosticsLog.log("ERROR", "2004 retry extraction failed for \""
                                 + vid + "\" — terminal");
+                        tombstoneErrorIncident(vid);
+                        disarmStallWatchdog(false);
                         handleTerminalError(
                                 "ExoPlayer: retry extraction failed (code 2004) yt-fallback");
                         return;
@@ -5435,42 +5774,32 @@ public class FlutePlaybackService extends MediaSessionService {
                         swapResultToLiveAlternate(vid, result,
                                 "2004 retry");
                     }
-                    if (!reextracted && result.formatClass != null
-                            && !result.formatClass.isEmpty()
-                            && NewPipeAudio.isFormatDeadForVideo(
-                                    vid, result.formatClass)
-                            && downloadedUrl(vid) == null) {
-                        // Re-check (2026-12-16): the retry JOINED an
-                        // extraction that started before the format
-                        // was marked dead FOR THIS VIDEO (neighbour
-                        // pre-resolve), so it handed back the dead
-                        // shape and no live alternate rode along.
-                        // Playing it would 2004 again and burn
-                        // budget attempt 2 on a known-dead URL.
-                        // Extract once more — the in-flight holder
-                        // is cleared by now, so health ranking picks
-                        // the alternate. (Both formats per-video
-                        // dead also lands here once; the re-extract
-                        // then alternates.) Await, never duplicate:
-                        // extractAudio joins any in-flight holder
-                        // for this video instead of starting a
-                        // parallel extraction.
-                        DiagnosticsLog.log("ERROR", "2004 retry joined dead-format "
-                                + result.formatClass + " extraction for \"" + vid
-                                + "\" — re-extracting alternate (no budget burn)");
-                        startErrorRetryExtraction(vid, failedMediaId,
-                                resumePosMs, true, failedClass);
-                        return;
-                    }
+                    // 2026-12-19 double-extraction fix: never reject
+                    // this brand-new extraction as "dead-format".
+                    // The dead mark describes the aged/failed URL,
+                    // not the URL minted seconds ago by this retry
+                    // (joined or not — an in-flight extraction's
+                    // URL was never handed out, so it cannot be
+                    // the failed one). The swap above already took
+                    // a live alternate from this same extraction
+                    // when one exists; what reaches here has no
+                    // live alternate, so a second extraction would
+                    // only mint an equivalent fresh URL (both-dead
+                    // ranking could even flip back to the class
+                    // that just 2004'd) for another ~2s — the
+                    // Abyss Watchers 5.4s recovery. Play it
+                    // directly: READY clears the dead flag
+                    // (markStreamSucceeded); if it 2004s again the
+                    // normal budget -> alternate -> yt-fallback
+                    // path decides, no silent dead-end.
                     if (result.formatClass != null
-                            && NewPipeAudio.isFormatDeadGlobally(
-                                    result.formatClass)
-                            && !NewPipeAudio.isFormatDeadForVideo(
-                                    vid, result.formatClass)) {
+                            && !result.formatClass.isEmpty()
+                            && NewPipeAudio.isFormatDead(vid,
+                                    result.formatClass)) {
                         DiagnosticsLog.log("RECONNECT", "2004 retry fresh "
                                 + result.formatClass + " for \"" + vid
-                                + "\" is only globally dead — playing it, "
-                                + "no duplicate extraction");
+                                + "\" carries a dead mark — playing the "
+                                + "fresh extraction, no duplicate extraction");
                     }
                     if (result.durationSec > 0) {
                         MainActivity act = MainActivity.getCurrent();
@@ -5480,8 +5809,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                     + (result.durationSec * 1000) + ", '" + vid + "')");
                         }
                     }
-                    StreamUrlCache.put(vid, result.url, result.bitrate,
-                            result.mimeType, result.formatName);
+                    StreamUrlCache.putResult(vid, result);
                     // The retry URL is NewPipe-fetched: default UA,
                     // whatever UA the failed item was fetched with.
                     currentUserAgent = DEFAULT_UA;
@@ -5499,7 +5827,13 @@ public class FlutePlaybackService extends MediaSessionService {
                     // instead of snapping back to the error point.
                     long landingPosMs = resumePosMs;
                     long seekedPosMs = player.getCurrentPosition();
-                    if (seekedPosMs > 0 && seekedPosMs != resumePosMs) {
+                    if (explicitSeekPosMs >= 0) {
+                        // Explicit ACTION_SEEK during extraction,
+                        // incl. seek-to-0 (position check below
+                        // cannot tell that from no-seek).
+                        landingPosMs = explicitSeekPosMs;
+                    } else if (seekedPosMs > 0
+                            && seekedPosMs != resumePosMs) {
                         landingPosMs = seekedPosMs;
                     }
                     player.replaceMediaItem(index, replacement);
@@ -5521,6 +5855,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     refillWindowFromQueue("2004+retry"); // "+" exempts it from refill coalescing
                 } catch (Throwable t) {
                     DiagnosticsLog.log("ERROR", "2004 in-place retry failed: " + t);
+                    tombstoneErrorIncident(vid);
+                    disarmStallWatchdog(false);
                     handleTerminalError(
                             "ExoPlayer: in-place retry failed (code 2004) yt-fallback");
                 }
@@ -6060,6 +6396,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     || ACTION_HARD_STOP.equals(intent.getAction()))) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
+                    // Explicit play supersedes a 2004 retry still
+                    // extracting (even for the same song: the URL
+                    // in hand is newer than the retry's landing).
+                    cancelErrorRetry("ACTION_PLAY");
                     // Audit fix (item 2): bump FIRST, before item
                     // build / any failure path — an explicit play
                     // cancels a pending advance even if this play
@@ -6393,6 +6733,17 @@ public class FlutePlaybackService extends MediaSessionService {
                         player.seekTo(0);
                         player.play();
                     } else if (player.getPlaybackState() == Player.STATE_IDLE) {
+                        if (player.getCurrentMediaItem() != null
+                                && errorRetryInFlightFor(
+                                        player.getCurrentMediaItem().mediaId)) {
+                            // 2004 retry extracting: resume is
+                            // playWhenReady only — reloading the
+                            // queue entry competed with the retry
+                            // (double extraction, retry landing
+                            // over the reload at the old position).
+                            player.play();
+                            break;
+                        }
                         // Errored player: play() alone does nothing.
                         int idx;
                         synchronized (sNativeQueueLock) { idx = sNativeQueueIndex; }
@@ -6409,6 +6760,14 @@ public class FlutePlaybackService extends MediaSessionService {
                     // advance, so resume-position seeks are safe.)
                     if (sPendingAdvanceIndex >= 0) {
                         cancelPendingLoad("ACTION_SEEK");
+                    }
+                    // Seek during a 2004 retry extraction: record
+                    // it (incl. 0) so the retry lands there, not
+                    // back at the error position.
+                    if (player.getCurrentMediaItem() != null) {
+                        noteErrorRetrySeek(
+                                player.getCurrentMediaItem().mediaId,
+                                intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     }
                     player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     // Seek-then-kill must restore at the seek point.
@@ -6440,6 +6799,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("STATE", "stop -> paused, session+card kept");
                     break;
                 case ACTION_HARD_STOP:
+                    cancelErrorRetry("ACTION_HARD_STOP");
                     cancelPendingLoad("ACTION_HARD_STOP");
                     cancelPausedForegroundHold();
                     persistPlaybackIntent(false, false, 0);
@@ -6565,6 +6925,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        cancelErrorRetry("onDestroy");
         disarmStallWatchdog(true);
         disarmFreshLinkRefresh();
         unregisterNetworkDiagnostics();
@@ -6630,6 +6991,7 @@ public class FlutePlaybackService extends MediaSessionService {
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         try {
             DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
+            cancelErrorRetry("task removed");
             cancelPendingLoad("task removed");
             cancelPausedForegroundHold();
             persistPlaybackIntent(false, false, 0);

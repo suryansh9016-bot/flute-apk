@@ -200,10 +200,57 @@ public class NewPipeAudio {
                 } catch (Throwable ignored) {}
             }
         }
-        String u = url.toLowerCase(java.util.Locale.ROOT);
-        if (u.contains("opus") || u.contains("webm")) return FORMAT_OPUS;
-        if (u.contains("mp4") || u.contains("m4a")) return FORMAT_M4A;
+        // Extraction audit 2026-12-19: parse the mime= PARAMETER
+        // only. The old whole-URL substring search could classify
+        // by chance bytes inside the signature/n params ("mp4" /
+        // "webm" appearing in an opaque token), marking/purging
+        // the wrong format class. googlevideo carries
+        // mime=audio%2Fwebm;+codecs%3D%22opus%22 or
+        // mime=audio%2Fmp4;+codecs%3D%22mp4a.40.2%22.
+        int m = url.indexOf("&mime=");
+        if (m < 0) m = url.indexOf("?mime=");
+        if (m >= 0) {
+            int start = m + 6;
+            int end = url.indexOf('&', start);
+            String mime = (end < 0 ? url.substring(start)
+                    : url.substring(start, end))
+                    .toLowerCase(java.util.Locale.ROOT);
+            if (mime.contains("opus") || mime.contains("webm")) {
+                return FORMAT_OPUS;
+            }
+            if (mime.contains("mp4") || mime.contains("m4a")) {
+                return FORMAT_M4A;
+            }
+        }
         return "";
+    }
+
+    /** When the live per-video dead mark for this class was set
+     *  (0 = no live mark). Derived from the expiry so there is no
+     *  second timestamp to keep in sync: ON in markStreamFailed,
+     *  OFF on markStreamSucceeded / 30m expiry. StreamUrlCache
+     *  uses it to tell a URL minted BEFORE the failure (pre-mark
+     *  shape, suspect) from a both-dead fresh mint made after it
+     *  (deliberately playable). */
+    public static long videoFormatDeadMarkAtMs(String videoId,
+                                               String formatClass) {
+        if (videoId == null || formatClass == null) return 0;
+        Long until = FORMAT_OPUS.equals(formatClass)
+                ? VIDEO_OPUS_DEAD_UNTIL.get(videoId)
+                : FORMAT_M4A.equals(formatClass)
+                        ? VIDEO_M4A_DEAD_UNTIL.get(videoId) : null;
+        if (until == null || System.currentTimeMillis() >= until) return 0;
+        return until - VIDEO_FORMAT_DEAD_MS;
+    }
+
+    /** Same, for the global (10m) mark of a class. */
+    public static long globalFormatDeadMarkAtMs(String formatClass) {
+        long until = FORMAT_OPUS.equals(formatClass)
+                ? sGlobalOpusDeadUntilMs
+                : FORMAT_M4A.equals(formatClass)
+                        ? sGlobalM4aDeadUntilMs : 0;
+        if (until == 0 || System.currentTimeMillis() >= until) return 0;
+        return until - GLOBAL_FORMAT_DEAD_MS;
     }
 
     private static boolean deadUntil(Long untilMs, long nowMs) {
@@ -271,6 +318,7 @@ public class NewPipeAudio {
                                           boolean globalScope) {
         if (videoId == null || videoId.isEmpty()) return "";
         String cls = failedClass == null ? "" : failedClass;
+        boolean inferred = false;
         if (cls.isEmpty()) {
             cls = LAST_CHOSEN_FORMAT.get(videoId);
             // Night hunt 2026-12-18: unknown class defaulted to opus,
@@ -278,14 +326,34 @@ public class NewPipeAudio {
             // video and the next extraction re-picked the same dead
             // m4a. Unknown stays unknown — no mark.
             if (cls == null) return "";
+            inferred = true;
         }
         if (!FORMAT_OPUS.equals(cls) && !FORMAT_M4A.equals(cls)) return "";
+        // Extraction audit 2026-12-19: an INFERRED class (last
+        // extraction choice — possibly a background prefetch that
+        // never played, while the item that actually failed was an
+        // InnerTube/download/unknown-class URL) is evidence for
+        // this video only. It must never set the GLOBAL mark:
+        // that punished every other song's format for 10m on a
+        // guess. Lifecycle: ON per-video 30m here; global ON only
+        // on an explicit failed class; both OFF on that class
+        // reaching READY (markStreamSucceeded) or expiry.
+        if (inferred && globalScope) {
+            globalScope = false;
+            DiagnosticsLog.log("ENGINE", "format health: inferred "
+                    + cls + " for \"" + videoId
+                    + "\" marked per-video only (no global mark on a guess)");
+        }
         long now = System.currentTimeMillis();
         if (VIDEO_OPUS_DEAD_UNTIL.size() > 256
                 || VIDEO_M4A_DEAD_UNTIL.size() > 256) {
-            // Session bookkeeping must not grow unboundedly.
-            VIDEO_OPUS_DEAD_UNTIL.entrySet().removeIf(e -> now >= e.getValue());
-            VIDEO_M4A_DEAD_UNTIL.entrySet().removeIf(e -> now >= e.getValue());
+            // Session bookkeeping must not grow unboundedly: drop
+            // expired first, then earliest-expiring live marks
+            // down to 192 (the old prune removed only expired, so
+            // >256 distinct failures inside 30m grew the maps —
+            // and every later mark rescanned them — forever).
+            trimDeadMap(VIDEO_OPUS_DEAD_UNTIL, now);
+            trimDeadMap(VIDEO_M4A_DEAD_UNTIL, now);
         }
         if (FORMAT_OPUS.equals(cls)) {
             VIDEO_OPUS_DEAD_UNTIL.put(videoId, now + VIDEO_FORMAT_DEAD_MS);
@@ -302,6 +370,23 @@ public class NewPipeAudio {
 
     public static void markStreamFailed(String videoId) {
         markStreamFailed(videoId, "", false);
+    }
+
+    private static void trimDeadMap(
+            ConcurrentHashMap<String, Long> map, long nowMs) {
+        map.entrySet().removeIf(e -> nowMs >= e.getValue());
+        while (map.size() > 192) {
+            String earliestKey = null;
+            long earliestUntil = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> e : map.entrySet()) {
+                if (e.getValue() < earliestUntil) {
+                    earliestUntil = e.getValue();
+                    earliestKey = e.getKey();
+                }
+            }
+            if (earliestKey == null) break;
+            map.remove(earliestKey);
+        }
     }
 
     /** Stale-flag fix 2026-12-18 22:02 log: opus played fine
@@ -395,7 +480,23 @@ public class NewPipeAudio {
                 long cutoff = System.currentTimeMillis()
                         - ALTERNATE_M4A_MAX_AGE_MS;
                 ALTERNATE_STASH.entrySet().removeIf(e -> e.getValue().atMs < cutoff);
-                if (ALTERNATE_STASH.size() > 128) ALTERNATE_STASH.clear();
+                // Extraction audit 2026-12-19: was clear()-all,
+                // wiping the CURRENT song's fresh alternate too —
+                // its next 403 paid the full re-extraction the
+                // stash exists to avoid. Drop oldest down to 96.
+                while (ALTERNATE_STASH.size() > 96) {
+                    String oldestKey = null;
+                    long oldestAt = Long.MAX_VALUE;
+                    for (Map.Entry<String, StashedAlternate> e
+                            : ALTERNATE_STASH.entrySet()) {
+                        if (e.getValue().atMs < oldestAt) {
+                            oldestAt = e.getValue().atMs;
+                            oldestKey = e.getKey();
+                        }
+                    }
+                    if (oldestKey == null) break;
+                    ALTERNATE_STASH.remove(oldestKey);
+                }
             }
             StashedAlternate s = new StashedAlternate();
             s.url = out.alternateUrl; s.bitrate = out.alternateBitrate;
@@ -403,7 +504,11 @@ public class NewPipeAudio {
             s.formatName = out.alternateFormatName;
             s.formatClass = out.alternateFormatClass;
             s.itag = out.alternateItag; s.durationSec = out.durationSec;
-            s.atMs = System.currentTimeMillis();
+            // Mint time, not stash time: the alternate URL was
+            // minted by the same extraction as the primary, so its
+            // age clock starts there (see AudioResult.mintedAtMs).
+            s.atMs = out.mintedAtMs > 0 ? out.mintedAtMs
+                    : System.currentTimeMillis();
             ALTERNATE_STASH.put(videoId, s);
         } catch (Throwable ignored) {}
     }
@@ -439,10 +544,32 @@ public class NewPipeAudio {
                     : FORMAT_M4A.equals(s.formatClass)
                             && deadUntil(VIDEO_M4A_DEAD_UNTIL.get(videoId), nowMs);
             if (altDeadForVideo) return null;
+            // Extraction audit 2026-12-19: global death alone does
+            // not condemn a FRESH stash (E58 above), but an AGED
+            // stash (past the fresh-link stale threshold) minted
+            // BEFORE another song marked this class globally dead
+            // is exactly the aged shape the global mark condemns —
+            // StreamUrlCache.get drops that entry, the stash must
+            // not resurrect it. A stash minted after the mark is a
+            // fresh mint and stays swappable. Rejecting here is
+            // one-shot; the caller re-extracts (no dead-end).
+            long staleMs = FORMAT_M4A.equals(s.formatClass)
+                    ? StreamUrlCache.PREFETCH_M4A_STALE_MS
+                    : StreamUrlCache.PREFETCH_OPUS_STALE_MS;
+            long globalMarkAt = globalFormatDeadMarkAtMs(s.formatClass);
+            if (globalMarkAt > 0 && s.atMs < globalMarkAt
+                    && nowMs - s.atMs > staleMs) {
+                DiagnosticsLog.log("ENGINE", "stashed alternate "
+                        + s.formatClass + " for \"" + videoId + "\" is "
+                        + ((nowMs - s.atMs) / 1000)
+                        + "s old and predates the global dead mark — re-extracting");
+                return null;
+            }
             AudioResult r = new AudioResult();
             r.url = s.url; r.bitrate = s.bitrate; r.mimeType = s.mimeType;
             r.formatName = s.formatName; r.formatClass = s.formatClass;
             r.itag = s.itag; r.durationSec = s.durationSec;
+            r.mintedAtMs = s.atMs;
             return r;
         } catch (Throwable t) {
             return null;
@@ -488,6 +615,16 @@ public class NewPipeAudio {
          *  cache/download hit): a fresh mint may pre-buffer even
          *  when its format carries a stale dead mark. */
         public boolean freshExtraction = false;
+        /** When this URL was minted (extraction audit 2026-12-19):
+         *  set just before StreamInfo.getInfo for an extraction
+         *  result (conservative — the player response lands after
+         *  this), carried from the stash for an instant alternate,
+         *  and from the cache entry for a cache hit. 0 = unknown
+         *  (download hit / legacy caller). Age checks must use
+         *  this, never the time a later put() happened to run —
+         *  an alternate swapped in 5 minutes later is a 5-minute
+         *  old URL, not a fresh mint. */
+        public long mintedAtMs = 0;
         public String error = "";
     }
 
@@ -693,6 +830,7 @@ public class NewPipeAudio {
                 if (!initialized) {
                     out.error = "NewPipe not initialized";
                 } else {
+                    out.mintedAtMs = System.currentTimeMillis();
                     StreamInfo info = StreamInfo.getInfo(
                             ServiceList.YouTube,
                             "https://www.youtube.com/watch?v=" + videoId);
@@ -746,6 +884,22 @@ public class NewPipeAudio {
                                 return Long.compare(b.getBitrate(), a.getBitrate());
                             }
                         });
+                        // Extraction audit 2026-12-19: a stream can
+                        // carry no URL (SABR/cipher-only shape).
+                        // Picking it as best failed the whole
+                        // extraction ("empty stream url" -> YT
+                        // fallback) even when the alternate format
+                        // in the same response was playable, and
+                        // stashAlternate discarded that alternate
+                        // because the primary URL was empty. Only
+                        // url-bearing streams can be best/alternate.
+                        sorted.removeIf(s -> s.getUrl() == null
+                                || s.getUrl().isEmpty());
+                        if (sorted.isEmpty()) {
+                            out.error = "no playable audio streams";
+                            finishExtraction(videoId, mine, out);
+                            return;
+                        }
                         AudioStream best = sorted.get(0);
                         out.url = best.getUrl() == null ? "" : best.getUrl();
                         out.bitrate = best.getBitrate();
@@ -771,12 +925,13 @@ public class NewPipeAudio {
                         out.itag = best.getItag();
                         out.formatClass = formatClassOf(
                                 out.itag, out.mimeType, out.formatName);
-                        if (!out.url.isEmpty() && !out.formatClass.isEmpty()) {
-                            if (LAST_CHOSEN_FORMAT.size() > 256) {
-                                trimChosenFormatMap();
-                            }
-                            LAST_CHOSEN_FORMAT.put(videoId, out.formatClass);
-                        }
+                        // LAST_CHOSEN_FORMAT is recorded in
+                        // finishExtraction, not here (extraction
+                        // audit 2026-12-19): a watchdog-timed-out
+                        // zombie extraction finishing AFTER a newer
+                        // extraction for the same video overwrote
+                        // the newer choice, so both-dead alternation
+                        // / failure inference used the stale class.
                         // Alternate format from the same extraction:
                         // first sorted stream of the other known
                         // class, same audio-track tier as best.
@@ -931,6 +1086,7 @@ public class NewPipeAudio {
         c.alternateFormatClass = r.alternateFormatClass;
         c.alternateItag = r.alternateItag; c.error = r.error;
         c.freshExtraction = r.freshExtraction;
+        c.mintedAtMs = r.mintedAtMs;
         return c;
     }
 
@@ -949,6 +1105,16 @@ public class NewPipeAudio {
         }
         if (watchdog != null) mainHandler.removeCallbacks(watchdog);
         IN_FLIGHT.remove(videoId, holder);
+        // Only the FIRST finisher records the chosen format (see
+        // the task body): a zombie extraction that lost to the
+        // watchdog returns at the done check above and can no
+        // longer overwrite a newer extraction's choice. Failure
+        // results record nothing — inference then stays unknown
+        // instead of guessing from a failed attempt.
+        if (out != null && out.url != null && !out.url.isEmpty()
+                && out.formatClass != null && !out.formatClass.isEmpty()) {
+            noteChosenFormat(videoId, out.formatClass);
+        }
         stashAlternate(videoId, out);
         mainHandler.post(() -> {
             for (AudioCallback c : copy) {
@@ -1022,7 +1188,8 @@ public class NewPipeAudio {
                     // empty body — truncation looked like a legit
                     // empty response. Surface it as the IOException
                     // it is.
-                    body = readAll(in);
+                    body = readAll(in, System.currentTimeMillis()
+                            + BODY_DEADLINE_MS);
                 }
                 return new Response(code, message == null ? "" : message, respHeaders, body,
                         conn.getURL().toString());
@@ -1031,12 +1198,36 @@ public class NewPipeAudio {
             }
         }
 
-        private static String readAll(InputStream in) throws IOException {
+        /** Extraction audit 2026-12-19: the read timeout is
+         *  PER-READ, so a slow-drip body (a byte every few
+         *  seconds) held this pool thread forever — the 25s
+         *  extraction watchdog answered the waiters, but two
+         *  zombie drips permanently occupied the 2-thread urgent
+         *  pool and every later tap timed out to the YT fallback
+         *  until process death. Absolute body deadline + size cap
+         *  (InnerTubeClient.readAll got the same fix 2026-12-18);
+         *  chunked reads so one endless line cannot grow memory
+         *  before a cap check. ON at body start, OFF on complete /
+         *  deadline / cap — all three free the thread. */
+        private static final long BODY_DEADLINE_MS = 15000;
+        private static final int BODY_MAX_CHARS = 32_000_000;
+
+        private static String readAll(InputStream in, long deadlineMs)
+                throws IOException {
             StringBuilder sb = new StringBuilder();
+            char[] buf = new char[8192];
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                int n;
+                while ((n = r.read(buf)) != -1) {
+                    sb.append(buf, 0, n);
+                    if (sb.length() > BODY_MAX_CHARS) {
+                        throw new IOException("response too large");
+                    }
+                    if (System.currentTimeMillis() > deadlineMs) {
+                        throw new IOException("read deadline exceeded");
+                    }
+                }
             }
             return sb.toString();
         }

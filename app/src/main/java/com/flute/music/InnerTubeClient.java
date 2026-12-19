@@ -960,6 +960,13 @@ public class InnerTubeClient {
     }
 
     public void getStream(final String videoId, final StreamCallback cb) {
+        if (cb == null) return;
+        if (videoId == null || videoId.isEmpty()) {
+            StreamResult failed = new StreamResult();
+            failed.error = "no video id";
+            mainHandler.post(() -> cb.onResult(failed));
+            return;
+        }
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             StreamResult best = null;
@@ -1004,11 +1011,21 @@ public class InnerTubeClient {
                                 || r.playabilityStatus.isEmpty()
                                 || "OK".equals(r.playabilityStatus);
                         if (playable) { best = r; break; }
-                        if (best == null) best = r;
+                        if (best == null
+                                || best.url == null || best.url.isEmpty()) {
+                            best = r;
+                        }
                     }
-                    // Remember the most informative failure (e.g. LOGIN_REQUIRED).
+                    // Remember the most informative failure (e.g.
+                    // LOGIN_REQUIRED) — but never overwrite a
+                    // url-bearing fallback with a url-less result
+                    // (extraction audit 2026-12-19: client 1
+                    // UNPLAYABLE-with-url, client 2 LOGIN_REQUIRED
+                    // without one discarded the only playable URL
+                    // and the caller fell back for nothing).
                     if (best == null) best = r;
-                    else if (!"OK".equals(r.playabilityStatus)) best = r;
+                    else if ((best.url == null || best.url.isEmpty())
+                            && !"OK".equals(r.playabilityStatus)) best = r;
                     lastErr = c.name + ": " + r.playabilityStatus
                             + (r.sabrOnly ? " SABR-only" : "")
                             + (r.cipherOnly ? " cipher-only" : "");
@@ -1187,6 +1204,7 @@ public class InnerTubeClient {
                                 ClientDef c, long deadlineMs) throws Exception {
         long remaining = deadlineMs;
         if (remaining <= 0) throw new Exception("deadline " + deadlineMs + "ms exceeded");
+        final long deadlineAbsMs = System.currentTimeMillis() + remaining;
         String urlStr = host + endpoint;
         if (!INNER_TUBE_API_KEY.isEmpty()) urlStr += "?key=" + INNER_TUBE_API_KEY;
         HttpURLConnection conn = null;
@@ -1210,8 +1228,13 @@ public class InnerTubeClient {
             try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
             int code = conn.getResponseCode();
             if (code != 200) throw new Exception("HTTP " + code + " from " + host + endpoint);
+            // Absolute deadline from postOnce entry (extraction
+            // audit 2026-12-19): now+remaining here re-granted the
+            // full budget after connect/write/response-code had
+            // already spent part of it, so a slow host could hold
+            // the call past its overall deadline.
             return new JSONObject(readAll(conn.getInputStream(),
-                    System.currentTimeMillis() + remaining));
+                    deadlineAbsMs));
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -1356,13 +1379,24 @@ public class InnerTubeClient {
                     // the opus shape that just 2004'd (per-video /
                     // global dead window) and burn the in-place
                     // retry budget on a known-dead format.
-                    boolean da = NewPipeAudio.isFormatDead(videoId,
-                            NewPipeAudio.formatClassOf(a.optInt("itag", 0),
-                                    a.optString("mimeType", ""), ""));
-                    boolean db = NewPipeAudio.isFormatDead(videoId,
-                            NewPipeAudio.formatClassOf(b.optInt("itag", 0),
-                                    b.optString("mimeType", ""), ""));
+                    String ca = NewPipeAudio.formatClassOf(a.optInt("itag", 0),
+                            a.optString("mimeType", ""), "");
+                    String cb2 = NewPipeAudio.formatClassOf(b.optInt("itag", 0),
+                            b.optString("mimeType", ""), "");
+                    boolean da = NewPipeAudio.isFormatDead(videoId, ca);
+                    boolean db = NewPipeAudio.isFormatDead(videoId, cb2);
                     if (da != db) return da ? 1 : -1;
+                    // Both dead (extraction audit 2026-12-19): this
+                    // fresh mint is the last native try and may sit
+                    // in a neighbour slot — m4a ages better there
+                    // (same rule as NewPipeAudio background
+                    // both-dead), instead of default ranking
+                    // re-picking opus.
+                    if (da && db) {
+                        boolean aM4a = NewPipeAudio.FORMAT_M4A.equals(ca);
+                        boolean bM4a = NewPipeAudio.FORMAT_M4A.equals(cb2);
+                        if (aM4a != bM4a) return aM4a ? -1 : 1;
+                    }
                     int ra = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
                     int rb = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
                     if (ra != rb) return Integer.compare(ra, rb);

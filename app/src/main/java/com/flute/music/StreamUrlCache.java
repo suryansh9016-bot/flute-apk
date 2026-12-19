@@ -63,17 +63,34 @@ public class StreamUrlCache {
         public final String formatName;
         /** Format-health class (opus/m4a/"") — see NewPipeAudio. */
         public final String formatClass;
+        /** When the URL was MINTED by its extraction (extraction
+         *  audit 2026-12-19) — not when put() happened to run.
+         *  An instant alternate swapped in minutes after its
+         *  extraction keeps its real age, so TTL / urgent-age /
+         *  dead-mark checks cannot be reset by a late put. */
         public final long fetchedAtMs;
+        /** Extraction-known itag/duration (0 = legacy put without
+         *  them) so a cache hit is a complete result, not a
+         *  url-only shell the caller must guess around. */
+        public final int itag;
+        public final long durationSec;
 
         public Entry(String url, long bitrate, String mimeType, String formatName, long fetchedAtMs) {
+            this(url, bitrate, mimeType, formatName, fetchedAtMs, 0, 0);
+        }
+
+        public Entry(String url, long bitrate, String mimeType, String formatName,
+                     long fetchedAtMs, int itag, long durationSec) {
             this.url = url;
             this.bitrate = bitrate;
             this.mimeType = mimeType;
             this.formatName = formatName;
-            String cls = NewPipeAudio.formatClassOf(0, mimeType, formatName);
+            String cls = NewPipeAudio.formatClassOf(itag, mimeType, formatName);
             this.formatClass = cls.isEmpty()
                     ? NewPipeAudio.formatClassOfUrl(url) : cls;
             this.fetchedAtMs = fetchedAtMs;
+            this.itag = itag;
+            this.durationSec = durationSec;
         }
 
         public boolean isExpired(long nowMs) {
@@ -147,6 +164,26 @@ public class StreamUrlCache {
         // dead neighbour refill can pre-buffer and re-serve the
         // fresh m4a it just extracted instead of backing off.
         long nowMs = System.currentTimeMillis();
+        // Extraction audit 2026-12-19: a per-video-dead entry
+        // MINTED BEFORE the dead mark is the pre-mark shape — an
+        // extraction that started before the 2004 and landed
+        // after the cache purge re-cached it, and the fresh-age
+        // exemption below then served it as a "fresh mint" even
+        // though this video's format had just failed. Drop it at
+        // any age. An entry minted AFTER the mark is the
+        // deliberate both-dead fresh mint and keeps the exemption
+        // until the stale threshold. Global-only death keeps the
+        // age rule only (Abyss Watchers: another song's 403 does
+        // not condemn this fresh URL).
+        long videoMarkAt = NewPipeAudio.videoFormatDeadMarkAtMs(
+                videoId, e.formatClass);
+        if (videoMarkAt > 0 && e.fetchedAtMs < videoMarkAt) {
+            CACHE.remove(videoId);
+            DiagnosticsLog.log("ENGINE", "stream URL cache dropped pre-mark "
+                    + e.formatClass + " entry for \"" + videoId
+                    + "\" (minted before this video's dead mark)");
+            return null;
+        }
         // Stale-flag fix 22:02: a FRESH mint is served even when
         // its format carries a dead mark (the mark is about the
         // aged URL that 403'd, not this one); only an aged
@@ -208,11 +245,47 @@ public class StreamUrlCache {
         return removed;
     }
 
-    public static synchronized void put(String videoId, String url, long bitrate,
-                                        String mimeType, String formatName) {
+    /** Cache an extraction result with its real mint time, itag
+     *  and duration. Preferred over put(): a result that lands
+     *  late (joined extraction, instant alternate) must not
+     *  reset the URL's age clock. */
+    public static synchronized void putResult(
+            String videoId, NewPipeAudio.AudioResult result) {
+        if (result == null) return;
+        putAt(videoId, result.url, result.bitrate, result.mimeType,
+                result.formatName,
+                result.mintedAtMs > 0 ? result.mintedAtMs
+                        : System.currentTimeMillis(),
+                result.itag, result.durationSec);
+    }
+
+    public static synchronized void putAt(String videoId, String url,
+                                          long bitrate, String mimeType,
+                                          String formatName, long fetchedAtMs,
+                                          int itag, long durationSec) {
         if (videoId == null || url == null || url.isEmpty()) return;
+        Entry existing = CACHE.get(videoId);
+        if (existing != null) {
+            if (existing.url.equals(url)) {
+                // Same URL re-put (several waiters, an alternate
+                // swap re-caching it): age never resets. Keep the
+                // earliest mint proof; only an earlier fetchedAt
+                // replaces the entry.
+                if (existing.fetchedAtMs <= fetchedAtMs) return;
+            } else if (existing.fetchedAtMs > fetchedAtMs) {
+                // Extraction audit 2026-12-19: an older extraction
+                // landing after a newer one (watchdog zombie
+                // callbacks are discarded, but a deferred/joined
+                // resolve can still deliver late) must not poison
+                // the cache by overwriting the fresher URL with
+                // its older one.
+                DiagnosticsLog.log("ENGINE", "stream URL cache kept newer entry for \""
+                        + videoId + "\" (late older extraction ignored)");
+                return;
+            }
+        }
         Entry e = new Entry(url, bitrate, mimeType, formatName,
-                System.currentTimeMillis());
+                fetchedAtMs, itag, durationSec);
         // Re-check (2026-12-16): an extraction that STARTED before a
         // 2004 marked this format dead FOR THIS VIDEO can land
         // AFTER the purge and re-cache the dead shape. get() would
@@ -221,14 +294,24 @@ public class StreamUrlCache {
         // (Abyss Watchers 2026-12-18): refusing it left the
         // both-globally-dead neighbour with no cache age proof,
         // so the window treated its fresh link as dead forever.
-        // Stale-flag fix 22:02: put() only ever receives a URL
-        // minted seconds ago by an extraction, so store it even
-        // when its format is dead-marked — refusing it left the
-        // window slot with no cache age proof, isDeadWindowItem
-        // treated the fresh link as dead forever, and refill
-        // backed off instead of pre-buffering. get() above
-        // still drops it once aged past the stale threshold.
+        // Stale-flag fix 22:02: store it even when its format is
+        // dead-marked — refusing it left the window slot with no
+        // cache age proof, isDeadWindowItem treated the fresh
+        // link as dead forever, and refill backed off instead of
+        // pre-buffering. get() above drops it once aged past the
+        // stale threshold, and (2026-12-19) at any age when it was
+        // minted before this video's dead mark. The entry is the
+        // age proof either way; serving is get()'s decision.
         CACHE.put(videoId, e);
+    }
+
+    /** Legacy put without mint proof: fetchedAt = now. Callers
+     *  holding an AudioResult should use putResult so a late
+     *  landing cannot reset the URL's age. */
+    public static synchronized void put(String videoId, String url, long bitrate,
+                                        String mimeType, String formatName) {
+        putAt(videoId, url, bitrate, mimeType, formatName,
+                System.currentTimeMillis(), 0, 0);
     }
 
     public static synchronized void invalidate(String videoId) {

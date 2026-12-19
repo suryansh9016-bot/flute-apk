@@ -514,8 +514,14 @@ public class FluteBridge {
                 return;
             }
             MainActivity a = activityRef.get();
+            // Per-video death only (audit 2026-12-19): this URL
+            // was minted seconds ago by getStream; a GLOBAL-only
+            // mark is evidence about other songs' aged urls and
+            // must not clear the slot (Abyss rule, same as the
+            // service refill). The service hint gate records the
+            // age proof on acceptance.
             boolean deadFormat = result.url != null && !result.url.isEmpty()
-                    && NewPipeAudio.isFormatDead(videoId,
+                    && NewPipeAudio.isFormatDeadForVideo(videoId,
                             NewPipeAudio.formatClassOfUrl(result.url));
             if (a != null && result.url != null && !result.url.isEmpty() && !deadFormat) {
                 a.setNativeNext(result.url, title, artist, artworkUrl, durationMs, videoId,
@@ -799,11 +805,27 @@ public class FluteBridge {
 
     private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
                               boolean urgent) {
-        resolveAudio(videoId, cb, urgent, 0);
+        resolveAudio(videoId, cb, urgent, 0, false);
     }
 
     private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
                               boolean urgent, int deferrals) {
+        resolveAudio(videoId, cb, urgent, deferrals, false);
+    }
+
+    /** refreshStaleForPrefetch (search prefetch only, extraction
+     *  audit 2026-12-19): a background cache hit aged past the
+     *  fresh-link stale threshold (opus 100s / m4a 240s) is NOT
+     *  tap-ready — the urgent tap path rejects opus >120s /
+     *  m4a >300s and pays a full extraction, so prefetching it
+     *  logged "link taiyaar" while doing nothing. Refresh it in
+     *  the background instead; the aged entry stays as the
+     *  last-resort fallback if the refresh extraction fails.
+     *  Neighbour resolves keep the full-TTL hit exactly as
+     *  before (the service's fresh-link tick owns their age). */
+    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
+                              boolean urgent, int deferrals,
+                              boolean refreshStaleForPrefetch) {
         // Audit fix (item 12): a fully-downloaded track resolves
         // from disk (stored URL + videoId cache key) with no
         // extraction — neighbour pre-resolve / play work offline.
@@ -818,6 +840,7 @@ public class FluteBridge {
                             + "\" — no extraction");
                     final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
                     hit.url = dl.url;
+                    hit.formatClass = NewPipeAudio.formatClassOfUrl(dl.url);
                     mainHandler.post(() -> cb.onResult(hit));
                     return;
                 }
@@ -835,6 +858,14 @@ public class FluteBridge {
         StreamUrlCache.Entry cached = urgent
                 ? StreamUrlCache.getForUrgent(videoId)
                 : StreamUrlCache.get(videoId);
+        if (cached != null && refreshStaleForPrefetch
+                && cached.isStaleForPrefetch(System.currentTimeMillis())) {
+            DiagnosticsLog.log("ENGINE", "search prefetch refreshing stale cached link for \""
+                    + videoId + "\" (" + (cached.ageMs(System.currentTimeMillis()) / 1000)
+                    + "s old, " + cached.formatClass
+                    + ") — tap would have re-extracted");
+            cached = null;
+        }
         if (cached != null) {
             DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
             final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
@@ -842,12 +873,23 @@ public class FluteBridge {
             hit.bitrate = cached.bitrate;
             hit.mimeType = cached.mimeType;
             hit.formatName = cached.formatName;
+            // Complete result (extraction audit 2026-12-19): the
+            // hit used to carry no formatClass/itag/duration/mint
+            // time, so callers guessed the format from the URL
+            // and a metadata-0 song showed 0:00 on a cache hit.
+            hit.formatClass = cached.formatClass;
+            hit.itag = cached.itag;
+            hit.durationSec = cached.durationSec;
+            hit.mintedAtMs = cached.fetchedAtMs;
             mainHandler.post(() -> cb.onResult(hit));
             return;
         }
         // Surviving entry after the urgent age guard = aged but
         // still inside TTL with a live format: only a fallback.
-        final StreamUrlCache.Entry agedFallback = urgent
+        // Same for a prefetch refresh: if the refresh extraction
+        // fails, the aged link is still better than nothing.
+        final StreamUrlCache.Entry agedFallback = (urgent
+                || refreshStaleForPrefetch)
                 ? StreamUrlCache.peek(videoId) : null;
         // Load-path fix (2026-12-16): background neighbour
         // extraction must not compete with the tapped song still
@@ -864,7 +906,8 @@ public class FluteBridge {
             // track may be downloaded, or the current song may STILL
             // be buffering (defer again, bounded at 3 x 2s).
             mainHandler.postDelayed(
-                    () -> resolveAudio(videoId, cb, false, deferrals + 1), 2000);
+                    () -> resolveAudio(videoId, cb, false, deferrals + 1,
+                            refreshStaleForPrefetch), 2000);
             return;
         }
         extractAndCache(videoId, cb, urgent, agedFallback);
@@ -876,8 +919,7 @@ public class FluteBridge {
                                  final StreamUrlCache.Entry agedFallback) {
         NewPipeAudio.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.put(videoId, result.url, result.bitrate,
-                        result.mimeType, result.formatName);
+                StreamUrlCache.putResult(videoId, result);
                 cb.onResult(result);
                 return;
             }
@@ -897,6 +939,10 @@ public class FluteBridge {
                 hit.bitrate = agedFallback.bitrate;
                 hit.mimeType = agedFallback.mimeType;
                 hit.formatName = agedFallback.formatName;
+                hit.formatClass = agedFallback.formatClass;
+                hit.itag = agedFallback.itag;
+                hit.durationSec = agedFallback.durationSec;
+                hit.mintedAtMs = agedFallback.fetchedAtMs;
                 cb.onResult(hit);
                 return;
             }
@@ -1002,7 +1048,10 @@ public class FluteBridge {
     public void prefetchStreamUrl(final String videoId, final String title) {
         try {
             if (videoId == null || videoId.isEmpty()) return;
-            resolveAudioBg(videoId, result -> {
+            // refreshStaleForPrefetch: an already-cached but aged
+            // link is refreshed now, or the tap re-extracts and
+            // this prefetch was a no-op (see resolveAudio).
+            resolveAudio(videoId, result -> {
                 if (result.url != null && !result.url.isEmpty()) {
                     DiagnosticsLog.log("ENGINE", "search prefetch ready: \""
                             + (title == null ? videoId : title)
@@ -1012,7 +1061,7 @@ public class FluteBridge {
                             + (title == null ? videoId : title)
                             + "\" — tap par dobara try hoga");
                 }
-            });
+            }, false, 0, true);
         } catch (Throwable ignored) {
             // Prefetch is best-effort; it must never throw across
             // the bridge or disturb playback.
