@@ -130,6 +130,11 @@ public final class MixSongPlayer {
     private boolean paused = false;
     private float pendingSeekSec = -1f; // < 0 = none
     private long extractedDurationSec = 0;
+    private String currentTitle = "";
+    private String currentArtist = "";
+    private String currentArtworkUrl = "";
+    private String currentFormatClass = "";
+    private int streamRetryAttempts = 0;
     private int tickCount = 0;
 
     private MixSongPlayer(Context appContext) {
@@ -210,6 +215,11 @@ public final class MixSongPlayer {
             paused = false;
             pendingSeekSec = -1f;
             extractedDurationSec = 0;
+            streamRetryAttempts = 0;
+            currentFormatClass = "";
+            currentTitle = title == null ? "" : title;
+            currentArtist = artist == null ? "" : artist;
+            currentArtworkUrl = artworkUrl == null ? "" : artworkUrl;
             currentVideoId = videoId;
             stopItemLocked();
             applyGainsLocked();
@@ -414,7 +424,7 @@ public final class MixSongPlayer {
                     && FluteAudioCache.isFullyCached(appContext, videoId, dl.bytes)) {
                 DiagnosticsLog.log("MIX", "download cache hit for \""
                         + videoId + "\" — no extraction");
-                playUrlLocked(gen, videoId, dl.url, title, artist, artworkUrl, 0);
+                playUrlLocked(gen, videoId, dl.url, title, artist, artworkUrl, 0, "");
                 return;
             }
         } catch (Throwable ignored) {
@@ -427,7 +437,7 @@ public final class MixSongPlayer {
         if (cached != null) {
             DiagnosticsLog.log("MIX", "stream URL cache hit for \"" + videoId + "\"");
             playUrlLocked(gen, videoId, cached.url, title, artist,
-                    artworkUrl, cached.durationSec);
+                    artworkUrl, cached.durationSec, cached.formatClass);
             return;
         }
         final StreamUrlCache.Entry agedFallback = StreamUrlCache.peek(videoId);
@@ -439,7 +449,7 @@ public final class MixSongPlayer {
                 StreamUrlCache.putResult(videoId, result);
                 if (gen != generation.get() || !active) return;
                 playUrlLocked(gen, videoId, result.url, title, artist,
-                        artworkUrl, result.durationSec);
+                        artworkUrl, result.durationSec, result.formatClass);
                 return;
             }
             if (gen != generation.get() || !active) return;
@@ -450,7 +460,7 @@ public final class MixSongPlayer {
                 DiagnosticsLog.log("MIX", "fresh extraction failed for \""
                         + videoId + "\" — aged cached link as last resort");
                 playUrlLocked(gen, videoId, agedFallback.url, title, artist,
-                        artworkUrl, agedFallback.durationSec);
+                        artworkUrl, agedFallback.durationSec, agedFallback.formatClass);
                 return;
             }
             String err = result != null && result.error != null
@@ -462,7 +472,8 @@ public final class MixSongPlayer {
 
     private void playUrlLocked(int gen, String videoId, String url,
                                String title, String artist,
-                               String artworkUrl, long durationSec) {
+                               String artworkUrl, long durationSec,
+                               String formatClass) {
         if (gen != generation.get() || !active) return;
         if (url == null || url.isEmpty()) {
             failLocked(gen, "empty stream url");
@@ -471,6 +482,7 @@ public final class MixSongPlayer {
         try {
             ExoPlayer p = ensurePlayerLocked();
             extractedDurationSec = durationSec;
+            currentFormatClass = formatClass == null ? "" : formatClass;
             if (durationSec > 0) durationSnapSec = durationSec;
             MediaMetadata.Builder meta = new MediaMetadata.Builder()
                     .setTitle(title == null ? "" : title)
@@ -506,6 +518,56 @@ public final class MixSongPlayer {
         } catch (Throwable t) {
             failLocked(gen, "mix player failed: " + t.getMessage());
         }
+    }
+
+
+    /** Source error (2000/2004, e.g. opus 403 at 0:05): the mix
+     *  used to die here while the main engine swapped format.
+     *  Retry up to twice: instant stashed alternate first, else
+     *  fresh extraction (failed format marked per-video so the
+     *  extractor picks the other class). Resume at error pos. */
+    private boolean retryStreamLocked(PlaybackException error) {
+        if (streamRetryAttempts >= 2 || currentVideoId.isEmpty()) return false;
+        if (error.errorCode != 2000 && error.errorCode != 2004) return false;
+        streamRetryAttempts++;
+        final int gen = generation.get();
+        final String videoId = currentVideoId;
+        final float resumeSec = (float) Math.max(0, positionSnapSec);
+        String failedClass = currentFormatClass;
+        if (failedClass.isEmpty()) {
+            // Infer from cache entry format if known via URL class
+            failedClass = "";
+        }
+        String marked = NewPipeAudio.markStreamFailed(videoId, failedClass, false);
+        StreamUrlCache.invalidate(videoId);
+        DiagnosticsLog.log("MIX", "second song stream error " + error.errorCode
+                + " at " + resumeSec + "s — retry " + streamRetryAttempts
+                + "/2 alternate format (failed=" + marked + ")");
+        pendingSeekSec = resumeSec;
+        NewPipeAudio.AudioResult alt =
+                NewPipeAudio.takeFreshAlternate(videoId, marked);
+        if (alt != null && alt.url != null && !alt.url.isEmpty()) {
+            StreamUrlCache.putResult(videoId, alt);
+            NewPipeAudio.noteChosenFormat(videoId, alt.formatClass);
+            playUrlLocked(gen, videoId, alt.url, currentTitle, currentArtist,
+                    currentArtworkUrl, alt.durationSec, alt.formatClass);
+            return true;
+        }
+        stopItemLocked();
+        NewPipeAudio.extractAudio(videoId, result -> {
+            if (gen != generation.get() || !active) return;
+            if (result != null && result.url != null && !result.url.isEmpty()) {
+                StreamUrlCache.putResult(videoId, result);
+                pendingSeekSec = resumeSec;
+                playUrlLocked(gen, videoId, result.url, currentTitle,
+                        currentArtist, currentArtworkUrl,
+                        result.durationSec, result.formatClass);
+                return;
+            }
+            failLocked(gen, "mix stream error " + error.errorCode
+                    + ": retry extraction failed");
+        }, true);
+        return true;
     }
 
     private ExoPlayer ensurePlayerLocked() {
@@ -584,6 +646,12 @@ public final class MixSongPlayer {
                 // again from the cache on the next mixStart. Only
                 // this video's entry — no global format-health
                 // marks, those belong to the main engine.
+                try {
+                    if (player != null && player.getCurrentPosition() > 0) {
+                        positionSnapSec = player.getCurrentPosition() / 1000.0;
+                    }
+                } catch (Throwable ignored) {}
+                if (retryStreamLocked(error)) return;
                 if (!currentVideoId.isEmpty()) {
                     StreamUrlCache.invalidate(currentVideoId);
                 }
@@ -600,7 +668,7 @@ public final class MixSongPlayer {
                 long endMs = (long) (rangeEndSec * 1000f);
                 long durMs = player != null ? player.getDuration()
                         : C.TIME_UNSET;
-                if (((endMs > startMs) || (endMs <= 0 && startMs > 0)) && durMs != C.TIME_UNSET
+                if (durMs != C.TIME_UNSET
                         && startMs < durMs) {
                     // A loop segment whose end sits past the track
                     // end: the segment is the intent, loop it.
