@@ -779,10 +779,43 @@ public class FlutePlaybackService extends MediaSessionService {
      *  honours it before the web re-sends the toggle. */
     public static final String NATIVE_QUEUE_KEY_PARALLEL = "parallel_play";
     /** Half Volume (2026-12-19, user request): ON = main gain
-     *  x0.5 so even system volume step 1 is quiet. Persisted. */
+     *  x0.5 so even system volume step 1 is quiet. Persisted.
+     *  Ruler (same night): ON ke andar level 10..50% (default
+     *  50 = aadha), left = aur dheema. OFF = gain x1 normal. */
     public static final String NATIVE_QUEUE_KEY_HALF_VOLUME = "half_volume";
+    public static final String NATIVE_QUEUE_KEY_HALF_VOLUME_LEVEL = "half_volume_level";
+    public static final int HALF_VOLUME_LEVEL_MIN = 10;
+    public static final int HALF_VOLUME_LEVEL_MAX = 50;
+    public static final int HALF_VOLUME_LEVEL_DEFAULT = 50;
     private static volatile boolean sHalfVolume = false;
     private static volatile boolean sHalfVolumeLoaded = false;
+    private static volatile int sHalfVolumeLevel = HALF_VOLUME_LEVEL_DEFAULT;
+    private static volatile boolean sHalfVolumeLevelLoaded = false;
+    public static int clampHalfVolumeLevel(int percent) {
+        int snapped = Math.round(percent / 5f) * 5;
+        return Math.max(HALF_VOLUME_LEVEL_MIN,
+                Math.min(HALF_VOLUME_LEVEL_MAX, snapped));
+    }
+    public static int getHalfVolumeLevel(Context ctx) {
+        if (!sHalfVolumeLevelLoaded && ctx != null) {
+            try { sHalfVolumeLevel = clampHalfVolumeLevel(ctx
+                    .getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                    .getInt(NATIVE_QUEUE_KEY_HALF_VOLUME_LEVEL,
+                            HALF_VOLUME_LEVEL_DEFAULT)); }
+            catch (Throwable ignored) {}
+            sHalfVolumeLevelLoaded = true;
+        }
+        return sHalfVolumeLevel;
+    }
+    public static void setHalfVolumeLevel(Context ctx, int percent) {
+        try {
+            sHalfVolumeLevel = clampHalfVolumeLevel(percent);
+            sHalfVolumeLevelLoaded = true;
+            if (ctx != null) ctx.getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                    .edit().putInt(NATIVE_QUEUE_KEY_HALF_VOLUME_LEVEL, sHalfVolumeLevel).apply();
+            DiagnosticsLog.log("VOLUME", "half volume level " + sHalfVolumeLevel + "%");
+        } catch (Throwable ignored) {}
+    }
     public static boolean isHalfVolume(Context ctx) {
         if (!sHalfVolumeLoaded && ctx != null) {
             try { sHalfVolume = ctx.getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
@@ -791,13 +824,16 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         return sHalfVolume;
     }
-    public static float halfGainFactor(Context ctx) { return isHalfVolume(ctx) ? 0.5f : 1f; }
+    public static float halfGainFactor(Context ctx) {
+        return isHalfVolume(ctx) ? getHalfVolumeLevel(ctx) / 100f : 1f;
+    }
     public static void setHalfVolume(Context ctx, boolean on) {
         try {
             sHalfVolume = on; sHalfVolumeLoaded = true;
             if (ctx != null) ctx.getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
                     .edit().putBoolean(NATIVE_QUEUE_KEY_HALF_VOLUME, on).apply();
-            DiagnosticsLog.log("VOLUME", "half volume " + (on ? "ON x0.5" : "OFF"));
+            DiagnosticsLog.log("VOLUME", "half volume " + (on
+                    ? "ON " + getHalfVolumeLevel(ctx) + "%" : "OFF"));
         } catch (Throwable ignored) {}
     }
     private static volatile boolean sParallelPlay = false;
