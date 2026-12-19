@@ -966,16 +966,21 @@ public class MainActivity extends Activity {
     /** v1.6: volume for native (ExoPlayer) playback, 0..1. The
      *  MediaController is null until a native play connects it, so a
      *  volume call before any native play is a silent no-op. */
+    private float lastRequestedNativeVolume = 1f;
     void setNativeVolume(float volume) {
         try {
+            float v = Float.isNaN(volume) ? 1f
+                    : Math.max(0f, Math.min(1f, volume));
+            lastRequestedNativeVolume = v;
             if (mediaController != null) {
-                float v = Float.isNaN(volume) ? 1f
-                        : Math.max(0f, Math.min(1f, volume));
-                mediaController.setVolume(v);
+                // Half Volume choke point: web repin(1)/mix gains
+                // all land here, factor can never be clobbered.
+                mediaController.setVolume(v * FlutePlaybackService.halfGainFactor(this));
             }
         } catch (Exception ignored) {
         }
     }
+    void reapplyNativeVolume() { setNativeVolume(lastRequestedNativeVolume); }
 
     void stopNative() {
         // Crash fix (2026-12-04): a bridge call must never kill the app.

@@ -170,8 +170,13 @@ public final class MixSongPlayer {
     }
 
     private float effectiveSecondGain() {
-        return clamp01(secondVolume01 * secondFactor(), 1f);
+        // Half Volume: second song halves too, else it shouts
+        // over the halved main song.
+        return clamp01(secondVolume01 * secondFactor()
+                * FlutePlaybackService.halfGainFactor(appContext), 1f);
     }
+    /** Half Volume toggled: reapply both gains live. */
+    public void refreshGains() { postApplyGains(); }
 
     public boolean isActive() {
         return active;

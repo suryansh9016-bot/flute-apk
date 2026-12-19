@@ -778,6 +778,28 @@ public class FlutePlaybackService extends MediaSessionService {
      *  Persisted here so a notification play after process death
      *  honours it before the web re-sends the toggle. */
     public static final String NATIVE_QUEUE_KEY_PARALLEL = "parallel_play";
+    /** Half Volume (2026-12-19, user request): ON = main gain
+     *  x0.5 so even system volume step 1 is quiet. Persisted. */
+    public static final String NATIVE_QUEUE_KEY_HALF_VOLUME = "half_volume";
+    private static volatile boolean sHalfVolume = false;
+    private static volatile boolean sHalfVolumeLoaded = false;
+    public static boolean isHalfVolume(Context ctx) {
+        if (!sHalfVolumeLoaded && ctx != null) {
+            try { sHalfVolume = ctx.getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(NATIVE_QUEUE_KEY_HALF_VOLUME, false); } catch (Throwable ignored) {}
+            sHalfVolumeLoaded = true;
+        }
+        return sHalfVolume;
+    }
+    public static float halfGainFactor(Context ctx) { return isHalfVolume(ctx) ? 0.5f : 1f; }
+    public static void setHalfVolume(Context ctx, boolean on) {
+        try {
+            sHalfVolume = on; sHalfVolumeLoaded = true;
+            if (ctx != null) ctx.getSharedPreferences(NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(NATIVE_QUEUE_KEY_HALF_VOLUME, on).apply();
+            DiagnosticsLog.log("VOLUME", "half volume " + (on ? "ON x0.5" : "OFF"));
+        } catch (Throwable ignored) {}
+    }
     private static volatile boolean sParallelPlay = false;
     private static volatile boolean sParallelPlayLoaded = false;
 
@@ -5416,6 +5438,8 @@ public class FlutePlaybackService extends MediaSessionService {
         // Playback speed the web asked for (or the persisted copy
         // after a service recreate — the web also re-sends it).
         try { player.setPlaybackSpeed(sPlaybackSpeed); } catch (Throwable ignored) {}
+        // Half Volume before web repin / notification play.
+        try { player.setVolume(halfGainFactor(this)); } catch (Throwable ignored) {}
         buildSession();
     }
 

@@ -2171,6 +2171,22 @@ public class FluteBridge {
         return FlutePlaybackService.isParallelPlay(appContext);
     }
 
+    /** Half Volume toggle: persist + reapply live gains. */
+    @JavascriptInterface
+    public void setHalfVolume(final boolean on) {
+        mainHandler.post(() -> {
+            FlutePlaybackService.setHalfVolume(appContext, on);
+            MainActivity a = activityRef.get();
+            if (a != null) a.reapplyNativeVolume();
+            MixSongPlayer mix = MixSongPlayer.peek();
+            if (mix != null) mix.refreshGains();
+        });
+    }
+    @JavascriptInterface
+    public boolean getHalfVolume() {
+        return FlutePlaybackService.isHalfVolume(appContext);
+    }
+
     /** v1.8.29: Android system media volume (STREAM_MUSIC), like
      *  the hardware buttons — cover drag controls this now, not
      *  ExoPlayer gain. Percent 0..100. No FLAG_SHOW_UI: the web
