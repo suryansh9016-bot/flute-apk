@@ -171,3 +171,5 @@ flute-apk/
     flute-native-bridge.js   the one-file web hook
     PATCH-NOTES.md           how to apply the hook to the hosted site
 ```
+
+<!-- build retry 1.8.48 code66 after Maven Central 429 (run 117) -->
