@@ -2183,6 +2183,23 @@ public class FluteBridge {
         return FlutePlaybackService.isParallelPlay(appContext);
     }
 
+    /** Stage 2 full-queue timeline flag (separate checkpoint,
+     *  default OFF, not live). Persisted natively; applies at
+     *  player build, or immediately when the live player was
+     *  built with the resolver factory. No UI toggle yet —
+     *  bridge-only until Suryansh approves enabling it. */
+    @JavascriptInterface
+    public void setQueueOwnerStage2(final boolean on) {
+        DiagnosticsLog.log("STATE", "bridge setQueueOwnerStage2: " + on);
+        mainHandler.post(() ->
+                FlutePlaybackService.setQueueOwnerStage2(appContext, on));
+    }
+
+    @JavascriptInterface
+    public boolean getQueueOwnerStage2() {
+        return FlutePlaybackService.isQueueOwnerStage2(appContext);
+    }
+
     /** Half Volume toggle: persist + reapply live gains. */
     @JavascriptInterface
     public void setHalfVolume(final boolean on) {
