@@ -4818,10 +4818,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     // Stage 1 owner protocol echo: web adopts the
                     // native revision as its next sync's base.
                     out.put("queueRevision", sNativeQueueRevision);
-                    out.put("queueOwnerStage", isStage2Active()
+                    out.put("queueOwnerStage", (s != null && s.isStage2Active())
                         ? FluteQueueTimeline.STAGE : FluteQueueOwner.STAGE);
                     out.put("queueStage2Enabled", sQueueOwnerStage2);
-                    out.put("queueStage2Active", isStage2Active());
+                    out.put("queueStage2Active", s != null && s.isStage2Active());
                     out.put("queueWebRevision", sQueueWebRevision);
                     // Audit Part B: let the web loading watchdog tell
                     // a user pause/Next during load (stamp) apart
@@ -4858,10 +4858,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 out.put("queue", nativeQueueJsonLocked());
                 out.put("index", idx);
                 out.put("queueRevision", sNativeQueueRevision);
-                out.put("queueOwnerStage", isStage2Active()
+                out.put("queueOwnerStage", (s != null && s.isStage2Active())
                         ? FluteQueueTimeline.STAGE : FluteQueueOwner.STAGE);
                     out.put("queueStage2Enabled", sQueueOwnerStage2);
-                    out.put("queueStage2Active", isStage2Active());
+                    out.put("queueStage2Active", s != null && s.isStage2Active());
                 out.put("queueWebRevision", sQueueWebRevision);
                 out.put("supersededAtMs", sExplicitPlaySupersededAtMs);
                 out.put("supersededReason", sExplicitPlaySupersededReason);
