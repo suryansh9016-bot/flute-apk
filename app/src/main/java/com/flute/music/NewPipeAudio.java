@@ -455,6 +455,7 @@ public class NewPipeAudio {
     private static class StashedAlternate {
         String url; long bitrate; String mimeType; String formatName;
         String formatClass; int itag; long durationSec; long atMs;
+        String userAgent; String source;
     }
     private static final ConcurrentHashMap<String, StashedAlternate>
             ALTERNATE_STASH = new ConcurrentHashMap<>();
@@ -504,6 +505,7 @@ public class NewPipeAudio {
             s.formatName = out.alternateFormatName;
             s.formatClass = out.alternateFormatClass;
             s.itag = out.alternateItag; s.durationSec = out.durationSec;
+            s.userAgent = out.userAgent; s.source = out.source;
             // Mint time, not stash time: the alternate URL was
             // minted by the same extraction as the primary, so its
             // age clock starts there (see AudioResult.mintedAtMs).
@@ -570,6 +572,8 @@ public class NewPipeAudio {
             r.formatName = s.formatName; r.formatClass = s.formatClass;
             r.itag = s.itag; r.durationSec = s.durationSec;
             r.mintedAtMs = s.atMs;
+            r.userAgent = s.userAgent == null ? "" : s.userAgent;
+            r.source = s.source == null ? "" : s.source;
             return r;
         } catch (Throwable t) {
             return null;
@@ -625,6 +629,14 @@ public class NewPipeAudio {
          *  an alternate swapped in 5 minutes later is a 5-minute
          *  old URL, not a fresh mint. */
         public long mintedAtMs = 0;
+        /** UA this URL was fetched with; "" = NewPipe's Chrome UA
+         *  (= FlutePlaybackService.DEFAULT_UA). InnerTube fast-path
+         *  URLs carry the ANDROID_VR/TVHTML5 UA and MUST be played /
+         *  downloaded with that same UA or the CDN 403s (2004).
+         *  The alternate shares the same extraction, hence same UA. */
+        public String userAgent = "";
+        /** "InnerTube/ANDROID_VR" etc; "" = NewPipe extraction. */
+        public String source = "";
         public String error = "";
     }
 
@@ -688,6 +700,33 @@ public class NewPipeAudio {
         String cls = formatClassOf(s.getItag(), mimeOf(s), "");
         if (preferClass.equals(cls)) return 0;
         return cls.isEmpty() ? 2 : 1;
+    }
+
+    // --- InnerTube fast-path state (see task body) ---
+    private static final InnerTubeClient FAST_CLIENT = new InnerTubeClient();
+    private static final long FAST_DEADLINE_MS = 1500;
+    private static final long FAST_SKIP_MS = 10 * 60 * 1000;
+    private static int sFastConsecutiveFailures = 0;
+    private static long sFastSkipUntilMs = 0;
+
+    private static synchronized boolean fastPathAllowed() {
+        return System.currentTimeMillis() >= sFastSkipUntilMs;
+    }
+
+    private static synchronized void noteFastPathSuccess() {
+        sFastConsecutiveFailures = 0;
+        sFastSkipUntilMs = 0;
+    }
+
+    private static synchronized void noteFastPathFailure() {
+        sFastConsecutiveFailures++;
+        if (sFastConsecutiveFailures >= 2) {
+            sFastConsecutiveFailures = 0;
+            sFastSkipUntilMs = System.currentTimeMillis() + FAST_SKIP_MS;
+            DiagnosticsLog.log("ENGINE", "InnerTube fast path skipped"
+                    + " for 10m after 2 consecutive failures"
+                    + " (NewPipe only meanwhile)");
+        }
     }
 
     /**
@@ -825,6 +864,71 @@ public class NewPipeAudio {
                 preferClass = ""; preferReason = "default (opus first)";
             }
             AudioResult out = new AudioResult();
+            // InnerTube fast path (2026-12-20): an URGENT extraction
+            // (tap / advance / 2004 retry / mix — the unbuffered-song
+            // case) first tries ONE direct /player POST, the
+            // RiMusic shape, instead of full NewPipeExtractor.
+            // Background neighbour/download extractions keep
+            // NewPipe exactly as before (m4a-first aging rule +
+            // download UA). Any fast failure falls through to the
+            // unchanged NewPipe extraction below in the same task —
+            // same in-flight join, watchdog, format preference and
+            // alternate stash. Circuit breaker: 2 consecutive fast
+            // failures skip the fast path for 10 minutes so a
+            // blocked InnerTube can never tax every tap; a success
+            // resets it. Lifecycle: ON at urgent task start, OFF on
+            // success (reset) / 2nd failure (skip window) / expiry.
+            if (effectiveUrgent && fastPathAllowed()) {
+                long fastStartMs = System.currentTimeMillis();
+                try {
+                    InnerTubeClient.StreamResult fast =
+                            FAST_CLIENT.getStreamFastSync(
+                                    videoId, preferClass, FAST_DEADLINE_MS);
+                    if (fast != null && fast.url != null
+                            && !fast.url.isEmpty()) {
+                        out.url = fast.url;
+                        out.bitrate = fast.bitrate;
+                        out.mimeType = fast.mimeType;
+                        out.formatName = fast.mimeType != null
+                                && fast.mimeType.contains("opus")
+                                ? "WebM Opus" : "M4A";
+                        out.audioTrackName = fast.audioTrackName;
+                        out.itag = fast.itag;
+                        out.formatClass = formatClassOf(
+                                fast.itag, fast.mimeType, "");
+                        out.durationSec = fast.durationSec;
+                        out.alternateUrl = fast.alternateUrl;
+                        out.alternateBitrate = fast.alternateBitrate;
+                        out.alternateMimeType = fast.alternateMimeType;
+                        out.alternateFormatName =
+                                fast.alternateMimeType != null
+                                && fast.alternateMimeType.contains("opus")
+                                ? "WebM Opus" : "M4A";
+                        out.alternateFormatClass = formatClassOf(
+                                fast.alternateItag,
+                                fast.alternateMimeType, "");
+                        out.alternateItag = fast.alternateItag;
+                        out.userAgent = fast.userAgent;
+                        out.source = "InnerTube/" + fast.clientUsed;
+                        out.mintedAtMs = fastStartMs;
+                        out.freshExtraction = true;
+                        noteFastPathSuccess();
+                        DiagnosticsLog.log("ENGINE", "InnerTube fast OK \""
+                                + videoId + "\": " + out.formatClass
+                                + " itag=" + out.itag + " via "
+                                + fast.clientUsed + " in "
+                                + (System.currentTimeMillis() - fastStartMs)
+                                + "ms (" + preferReason + ")");
+                        finishExtraction(videoId, mine, out);
+                        return;
+                    }
+                } catch (Throwable t) {
+                    DiagnosticsLog.log("ENGINE",
+                            "InnerTube fast path threw for \"" + videoId
+                            + "\": " + t + " — NewPipe fallback");
+                }
+                noteFastPathFailure();
+            }
             try {
                 if (!initialized) init();
                 if (!initialized) {
@@ -1087,6 +1191,7 @@ public class NewPipeAudio {
         c.alternateItag = r.alternateItag; c.error = r.error;
         c.freshExtraction = r.freshExtraction;
         c.mintedAtMs = r.mintedAtMs;
+        c.userAgent = r.userAgent; c.source = r.source;
         return c;
     }
 

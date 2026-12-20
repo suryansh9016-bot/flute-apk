@@ -255,6 +255,15 @@ public class InnerTubeClient {
          *  MUST send this same UA, or YouTube's CDN rejects it with 403
          *  (ExoPlayer code 2004). */
         public String userAgent = "";
+        /** Fast-path parity with NewPipeAudio.AudioResult: best
+         *  other-format stream from the SAME /player response, so a
+         *  2004 can swap instantly instead of re-extracting. */
+        public String alternateUrl = "";
+        public int alternateItag = 0;
+        public String alternateMimeType = "";
+        public long alternateBitrate = 0;
+        public long durationSec = 0;
+        public String audioTrackName = "";
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -1040,6 +1049,69 @@ public class InnerTubeClient {
         });
     }
 
+    /** Fast path (2026-12-20, RiMusic-style): ONE direct /player
+     *  POST on the caller's (background) thread — no executor hop,
+     *  no 3-host ladder, no 4-client ladder. ANDROID_VR first; if it
+     *  answers unplayable/cipher/SABR and >350ms of budget remains,
+     *  TVHTML5 embedded gets the rest. Returns null on any failure
+     *  so the caller falls back to NewPipe extraction unchanged.
+     *  preferClass is NewPipeAudio's format-health decision
+     *  ("" = default opus-first); it is honoured exactly, including
+     *  the urgent fresh-mint rule that ignores GLOBAL dead marks. */
+    public StreamResult getStreamFastSync(String videoId,
+                                          String preferClass,
+                                          long deadlineMs) {
+        long start = System.currentTimeMillis();
+        ClientDef[] ladder = {ANDROID_VR, TVHTML5};
+        String lastErr = "";
+        for (ClientDef c : ladder) {
+            long remaining = deadlineMs - (System.currentTimeMillis() - start);
+            if (remaining < 250) break;
+            try {
+                JSONObject body = baseContext(c);
+                body.put("videoId", videoId);
+                body.put("contentCheckOk", true);
+                body.put("racyCheckOk", true);
+                JSONObject playback = new JSONObject();
+                playback.put("html5Preference", "HTML5_PREF_WANTS");
+                playback.put("signatureTimestamp", 20110);
+                JSONObject contentCtx = new JSONObject();
+                contentCtx.put("contentPlaybackContext", playback);
+                body.put("playbackContext", contentCtx);
+                if (!poToken.isEmpty()) {
+                    JSONObject sid = new JSONObject();
+                    sid.put("poToken", poToken);
+                    body.put("serviceIntegrityDimensions", sid);
+                }
+                if ("TVHTML5_SIMPLY_EMBEDDED_PLAYER".equals(c.name)) {
+                    JSONObject thirdParty = new JSONObject();
+                    thirdParty.put("embedUrl", "https://www.youtube.com/");
+                    body.put("thirdParty", thirdParty);
+                }
+                JSONObject res = postOnce(HOSTS[0], "player", body, c, remaining);
+                StreamResult r = parsePlayer(res, c.name, videoId,
+                        preferClass == null ? "" : preferClass);
+                r.userAgent = c.userAgent;
+                boolean playable = r.playabilityStatus == null
+                        || r.playabilityStatus.isEmpty()
+                        || "OK".equals(r.playabilityStatus);
+                if (playable && r.url != null && !r.url.isEmpty()) return r;
+                lastErr = c.name + ": " + r.playabilityStatus
+                        + (r.sabrOnly ? " SABR-only" : "")
+                        + (r.cipherOnly ? " cipher-only" : "")
+                        + (r.error != null && !r.error.isEmpty()
+                                ? " " + r.error : "");
+            } catch (Exception e) {
+                lastErr = c.name + ": " + e.getMessage();
+            }
+        }
+        DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
+                + videoId + "\" (" + lastErr + ") in "
+                + (System.currentTimeMillis() - start)
+                + "ms — NewPipe fallback");
+        return null;
+    }
+
     /** v2.4 RDAMVM Song Radio (RiMusic/Kreate method): POST /next with
      *  clientName WEB_REMIX, videoId AND playlistId "RDAMVM"+videoId, parse
      *  playlistPanelRenderer.contents, skip the currently playing song,
@@ -1310,6 +1382,15 @@ public class InnerTubeClient {
 
     static StreamResult parsePlayer(JSONObject res, String clientName,
                                     String videoId) {
+        return parsePlayer(res, clientName, videoId, null);
+    }
+
+    /** preferClass null = legacy getStream ranking (dead-format
+     *  aware). Non-null (fast path) = NewPipeAudio already decided
+     *  from format health; honour it exactly and do NOT re-apply
+     *  the global dead marks the urgent fresh-mint rule ignores. */
+    static StreamResult parsePlayer(JSONObject res, String clientName,
+                                    String videoId, String preferClass) {
         StreamResult r = new StreamResult();
         r.clientUsed = clientName;
         try {
@@ -1331,6 +1412,7 @@ public class InnerTubeClient {
                 String vdId = vd != null ? vd.optString("videoId", "") : "";
                 String vdTitle = vd != null ? vd.optString("title", "") : "";
                 long vdLen = vd != null ? vd.optLong("lengthSeconds", 0) : 0;
+                if (vdLen > 0) r.durationSec = vdLen;
                 DiagnosticsLog.log("ADGUARD", "player response for \"" + videoId
                         + "\": videoDetails=\"" + vdTitle + "\" (" + vdId + ", "
                         + vdLen + "s), adPlacements "
@@ -1383,6 +1465,19 @@ public class InnerTubeClient {
                             a.optString("mimeType", ""), "");
                     String cb2 = NewPipeAudio.formatClassOf(b.optInt("itag", 0),
                             b.optString("mimeType", ""), "");
+                    if (preferClass != null) {
+                        if (!preferClass.isEmpty()) {
+                            int pa = preferClass.equals(ca) ? 0
+                                    : ca.isEmpty() ? 2 : 1;
+                            int pb = preferClass.equals(cb2) ? 0
+                                    : cb2.isEmpty() ? 2 : 1;
+                            if (pa != pb) return Integer.compare(pa, pb);
+                        }
+                        int ra2 = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
+                        int rb2 = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
+                        if (ra2 != rb2) return Integer.compare(ra2, rb2);
+                        return Long.compare(b.optLong("bitrate", 0), a.optLong("bitrate", 0));
+                    }
                     boolean da = NewPipeAudio.isFormatDead(videoId, ca);
                     boolean db = NewPipeAudio.isFormatDead(videoId, cb2);
                     if (da != db) return da ? 1 : -1;
@@ -1408,6 +1503,30 @@ public class InnerTubeClient {
             r.itag = best.optInt("itag", 0);
             r.mimeType = best.optString("mimeType", "");
             r.bitrate = best.optLong("bitrate", 0);
+            try {
+                JSONObject at = best.optJSONObject("audioTrack");
+                if (at != null) r.audioTrackName = at.optString("displayName", "");
+            } catch (Throwable ignored) {}
+            // Alternate other-format stream, same response (2004
+            // instant swap parity with NewPipe extraction). Same
+            // audio-track tier rule as NewPipeAudio: untagged (1)
+            // matches anything, a dub never becomes the alternate
+            // for an original best.
+            String bestClass = NewPipeAudio.formatClassOf(
+                    r.itag, r.mimeType, "");
+            for (JSONObject f : audio) {
+                String cls = NewPipeAudio.formatClassOf(
+                        f.optInt("itag", 0), f.optString("mimeType", ""), "");
+                if (cls.isEmpty() || cls.equals(bestClass)) continue;
+                int tierF = audioTrackTier(f);
+                int tierBest = audioTrackTier(best);
+                if (tierF != 1 && tierBest != 1 && tierF != tierBest) continue;
+                r.alternateUrl = f.optString("url", "");
+                r.alternateItag = f.optInt("itag", 0);
+                r.alternateMimeType = f.optString("mimeType", "");
+                r.alternateBitrate = f.optLong("bitrate", 0);
+                break;
+            }
             if (r.url.isEmpty() && best.has("signatureCipher")) {
                 // signatureCipher holds a url= param; the "s" signature
                 // needs the player JS to decipher, which we do NOT do in

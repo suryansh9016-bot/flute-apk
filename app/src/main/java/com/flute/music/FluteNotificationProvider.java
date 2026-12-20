@@ -175,7 +175,12 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         // provider. Artwork loads async; the callback re-posts the
         // notification with the art once it arrives.
         if (player != null && player.isCommandAvailable(Player.COMMAND_GET_METADATA)) {
-            MediaMetadata metadata = player.getMediaMetadata();
+            // Optimistic card (2026-12-20): while a Next/Prev
+            // target resolves, show ITS title/artist/art at 0ms
+            // instead of the old song's. Display-only; expires /
+            // clears in the service (see optimisticCardMetadata).
+            MediaMetadata metadata = service.optimisticCardMetadata();
+            if (metadata == null) metadata = player.getMediaMetadata();
             builder
                     .setContentTitle(metadata.title)
                     .setContentText(metadata.artist);
@@ -195,7 +200,9 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                             builder,
                             onNotificationChangedCallback,
                             mediaSession,
-                            service);
+                            service,
+                            metadata.title != null
+                                    ? metadata.title.toString() : "");
                     Futures.addCallback(bitmapFuture, pendingBitmapCallback,
                             command -> mainHandler.post(command));
                 }
@@ -327,6 +334,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         private final MediaNotification.Provider.Callback onNotificationChangedCallback;
         private final MediaSession mediaSession;
         private final FlutePlaybackService service;
+        private final String expectedTitle;
 
         private boolean discarded;
 
@@ -335,12 +343,14 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 NotificationCompat.Builder builder,
                 MediaNotification.Provider.Callback onNotificationChangedCallback,
                 MediaSession mediaSession,
-                FlutePlaybackService service) {
+                FlutePlaybackService service,
+                String expectedTitle) {
             this.notificationId = notificationId;
             this.builder = builder;
             this.onNotificationChangedCallback = onNotificationChangedCallback;
             this.mediaSession = mediaSession;
             this.service = service;
+            this.expectedTitle = expectedTitle == null ? "" : expectedTitle;
         }
 
         void discardIfPending() {
@@ -360,6 +370,13 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     return;
                 }
             } catch (Throwable ignored) {
+                return;
+            }
+            // O2: artwork for a discarded/expired optimistic
+            // card must not re-post its stale builder over the
+            // real song's card.
+            if (service != null && !expectedTitle.isEmpty()
+                    && !expectedTitle.equals(service.currentCardTitle())) {
                 return;
             }
             if (!discarded) {

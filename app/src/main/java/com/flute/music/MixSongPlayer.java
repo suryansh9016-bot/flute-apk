@@ -424,7 +424,7 @@ public final class MixSongPlayer {
                     && FluteAudioCache.isFullyCached(appContext, videoId, dl.bytes)) {
                 DiagnosticsLog.log("MIX", "download cache hit for \""
                         + videoId + "\" — no extraction");
-                playUrlLocked(gen, videoId, dl.url, title, artist, artworkUrl, 0, "");
+                playUrlLocked(gen, videoId, dl.url, title, artist, artworkUrl, 0, "", null);
                 return;
             }
         } catch (Throwable ignored) {
@@ -437,7 +437,8 @@ public final class MixSongPlayer {
         if (cached != null) {
             DiagnosticsLog.log("MIX", "stream URL cache hit for \"" + videoId + "\"");
             playUrlLocked(gen, videoId, cached.url, title, artist,
-                    artworkUrl, cached.durationSec, cached.formatClass);
+                    artworkUrl, cached.durationSec, cached.formatClass,
+                    cached.userAgent);
             return;
         }
         final StreamUrlCache.Entry agedFallback = StreamUrlCache.peek(videoId);
@@ -449,7 +450,8 @@ public final class MixSongPlayer {
                 StreamUrlCache.putResult(videoId, result);
                 if (gen != generation.get() || !active) return;
                 playUrlLocked(gen, videoId, result.url, title, artist,
-                        artworkUrl, result.durationSec, result.formatClass);
+                        artworkUrl, result.durationSec, result.formatClass,
+                        result.userAgent);
                 return;
             }
             if (gen != generation.get() || !active) return;
@@ -460,7 +462,8 @@ public final class MixSongPlayer {
                 DiagnosticsLog.log("MIX", "fresh extraction failed for \""
                         + videoId + "\" — aged cached link as last resort");
                 playUrlLocked(gen, videoId, agedFallback.url, title, artist,
-                        artworkUrl, agedFallback.durationSec, agedFallback.formatClass);
+                        artworkUrl, agedFallback.durationSec, agedFallback.formatClass,
+                        agedFallback.userAgent);
                 return;
             }
             String err = result != null && result.error != null
@@ -470,10 +473,16 @@ public final class MixSongPlayer {
         }, true);
     }
 
+    /** UA the current second-song URL was fetched with; read by
+     *  the data-source factory at request time (InnerTube fast
+     *  path URLs 403 under the default Chrome UA). */
+    private volatile String currentUserAgent =
+            FlutePlaybackService.getDefaultUserAgent();
+
     private void playUrlLocked(int gen, String videoId, String url,
                                String title, String artist,
                                String artworkUrl, long durationSec,
-                               String formatClass) {
+                               String formatClass, String userAgent) {
         if (gen != generation.get() || !active) return;
         if (url == null || url.isEmpty()) {
             failLocked(gen, "empty stream url");
@@ -502,6 +511,9 @@ public final class MixSongPlayer {
                     .setCustomCacheKey(videoId)
                     .setMediaMetadata(meta.build())
                     .build();
+            currentUserAgent = userAgent != null && !userAgent.isEmpty()
+                    ? userAgent
+                    : FlutePlaybackService.getDefaultUserAgent();
             itemGeneration = gen;
             itemSet = true;
             p.setVolume(effectiveSecondGain());
@@ -550,7 +562,8 @@ public final class MixSongPlayer {
             StreamUrlCache.putResult(videoId, alt);
             NewPipeAudio.noteChosenFormat(videoId, alt.formatClass);
             playUrlLocked(gen, videoId, alt.url, currentTitle, currentArtist,
-                    currentArtworkUrl, alt.durationSec, alt.formatClass);
+                    currentArtworkUrl, alt.durationSec, alt.formatClass,
+                    alt.userAgent);
             return true;
         }
         stopItemLocked();
@@ -561,7 +574,8 @@ public final class MixSongPlayer {
                 pendingSeekSec = resumeSec;
                 playUrlLocked(gen, videoId, result.url, currentTitle,
                         currentArtist, currentArtworkUrl,
-                        result.durationSec, result.formatClass);
+                        result.durationSec, result.formatClass,
+                        result.userAgent);
                 return;
             }
             failLocked(gen, "mix stream error " + error.errorCode
@@ -574,12 +588,12 @@ public final class MixSongPlayer {
         if (player != null) return player;
         // Mirror FlutePlaybackService.buildPlayer's data source:
         // fresh DefaultHttpDataSource per request stamped with the
-        // UA the URL was extracted with (NewPipe's Chrome UA =
-        // the service default), cross-protocol redirects allowed,
-        // wrapped in the shared audio cache.
+        // UA the URL was fetched with (currentUserAgent, set in
+        // playUrlLocked before prepare), cross-protocol redirects
+        // allowed, wrapped in the shared audio cache.
         DataSource.Factory httpFactory =
                 () -> new DefaultHttpDataSource.Factory()
-                        .setUserAgent(FlutePlaybackService.getDefaultUserAgent())
+                        .setUserAgent(currentUserAgent)
                         .setAllowCrossProtocolRedirects(true)
                         .createDataSource();
         DataSource.Factory cacheFactory =

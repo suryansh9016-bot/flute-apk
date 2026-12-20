@@ -493,6 +493,9 @@ public class FluteBridge {
                 out.put("sabrOnly", result.sabrOnly);
                 out.put("cipherOnly", result.cipherOnly);
                 out.put("error", result.error == null ? "" : result.error);
+                // U4: URL without its fetch UA 403s if played
+                // natively under the default UA.
+                out.put("userAgent", result.userAgent == null ? "" : result.userAgent);
                 callJs("window.__fluteInnerTubeStreamResult && window.__fluteInnerTubeStreamResult("
                         + jsString(out.toString()) + ")");
             } catch (Exception ignored) {}
@@ -881,6 +884,7 @@ public class FluteBridge {
             hit.itag = cached.itag;
             hit.durationSec = cached.durationSec;
             hit.mintedAtMs = cached.fetchedAtMs;
+            hit.userAgent = cached.userAgent;
             mainHandler.post(() -> cb.onResult(hit));
             return;
         }
@@ -943,6 +947,7 @@ public class FluteBridge {
                 hit.itag = agedFallback.itag;
                 hit.durationSec = agedFallback.durationSec;
                 hit.mintedAtMs = agedFallback.fetchedAtMs;
+                hit.userAgent = agedFallback.userAgent;
                 cb.onResult(hit);
                 return;
             }
@@ -1006,7 +1011,9 @@ public class FluteBridge {
                             ? result.durationSec * 1000
                             : Math.max(0, durationMs);
                     out.put("durationMs", knownDurationMs);
-                    DiagnosticsLog.log("ENGINE", "NewPipe OK: " + (result.formatName == null ? "" : result.formatName)
+                    DiagnosticsLog.log("ENGINE", (result.source != null
+                            && !result.source.isEmpty() ? result.source : "NewPipe")
+                            + " OK: " + (result.formatName == null ? "" : result.formatName)
                             + " bitrate=" + result.bitrate
                             + " track=" + (result.audioTrackName == null ? "" : result.audioTrackName)
                             + " (" + (result.audioTrackType == null ? "" : result.audioTrackType) + ")"
@@ -1016,7 +1023,7 @@ public class FluteBridge {
                     MainActivity a = activityRef.get();
                     if (a != null) {
                         a.playNative(result.url, title, artist, artworkUrl,
-                                knownDurationMs, videoId);
+                                knownDurationMs, videoId, result.userAgent);
                     }
                 } else {
                     out.put("ok", false);
@@ -1302,8 +1309,9 @@ public class FluteBridge {
                 }
             }
             final String url = result.url;
+            final String urlUa = result.userAgent;
             sCacheExecutor.execute(() -> downloadToCache(
-                    appCtx, videoId, url, title, artist, artworkUrl, durationMs, generation));
+                    appCtx, videoId, url, title, artist, artworkUrl, durationMs, generation, urlUa));
         });
     }
 
@@ -1315,12 +1323,14 @@ public class FluteBridge {
      *  java:71-84; ProgressListener.onProgress(requestLength,
      *  bytesCached, newBytesCached) :34-45; cache() :111 skips spans
      *  already cached, so a half-streamed song only fetches its tail.
-     *  The upstream stamps FlutePlaybackService.DEFAULT_UA — the URL
-     *  was extracted with NewPipe's Chrome UA, which is that same
-     *  string, and the CDN 403s a mismatched UA. */
+     *  The upstream stamps the UA the URL was fetched with
+     *  (NewPipe's Chrome UA = DEFAULT_UA, or the InnerTube
+     *  fast-path UA for a cached urgent result) — the CDN 403s a
+     *  mismatched UA. */
     private void downloadToCache(Context appCtx, String videoId, String url,
                                  String title, String artist, String artworkUrl,
-                                 long durationMs, int generation) {
+                                 long durationMs, int generation,
+                                 String userAgent) {
         if (!isCurrentCacheGeneration(videoId, generation)) return; // superseded attempt
         synchronized (sCacheLock) {
             if (sCachePaused.contains(videoId)) { finishCachePaused(videoId); return; }
@@ -1329,7 +1339,9 @@ public class FluteBridge {
         CacheDataSource cds = null;
         try {
             cds = FluteAudioCache.buildCacheDataSourceForDownload(
-                    appCtx, FlutePlaybackService.getDefaultUserAgent());
+                    appCtx, userAgent != null && !userAgent.isEmpty()
+                            ? userAgent
+                            : FlutePlaybackService.getDefaultUserAgent());
             DataSpec spec = FluteAudioCache.buildDownloadDataSpec(url, videoId);
             if (spec == null) {
                 finishCacheDownload(videoId, generation, false, 0, "bad download url");
@@ -1681,10 +1693,10 @@ public class FluteBridge {
                 // if the WebView/activity died during extraction.
                 if (a != null) {
                     a.setNativeNext(result.url, title, artist, artworkUrl,
-                            durationMs, videoId, null, instanceId);
+                            durationMs, videoId, result.userAgent, instanceId);
                 } else {
                     FlutePlaybackService.startSetNext(appContext, result.url, title,
-                            artist, artworkUrl, videoId, null, instanceId);
+                            artist, artworkUrl, videoId, result.userAgent, instanceId);
                 }
             } else {
                 // Audit: resolve failed — clear the slot, or the
@@ -1716,10 +1728,10 @@ public class FluteBridge {
                 // if the WebView/activity died during extraction.
                 if (a != null) {
                     a.setNativePrev(result.url, title, artist, artworkUrl,
-                            durationMs, videoId, null, instanceId);
+                            durationMs, videoId, result.userAgent, instanceId);
                 } else {
                     FlutePlaybackService.startSetPrev(appContext, result.url, title,
-                            artist, artworkUrl, videoId, null, instanceId);
+                            artist, artworkUrl, videoId, result.userAgent, instanceId);
                 }
             } else {
                 if (a != null) a.clearNativePrev();
@@ -1748,10 +1760,10 @@ public class FluteBridge {
                 // if the WebView/activity died during extraction.
                 if (a != null) {
                     a.setNativeNext2(result.url, title, artist, artworkUrl,
-                            durationMs, videoId, null, instanceId);
+                            durationMs, videoId, result.userAgent, instanceId);
                 } else {
                     FlutePlaybackService.startSetNext2(appContext, result.url, title,
-                            artist, artworkUrl, videoId, null, instanceId);
+                            artist, artworkUrl, videoId, result.userAgent, instanceId);
                 }
             } else {
                 if (a != null) a.clearNativeNext2();

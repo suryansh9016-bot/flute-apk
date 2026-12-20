@@ -19,11 +19,12 @@ import java.util.Map;
  *
  * Safety: YouTube googlevideo URLs are signed and expire after
  * hours; an 8-minute TTL (3 for opus, see below) plus the URL's
- * own expire= guard is safely inside that. The cache holds
- * URLs only — the User-Agent never varies here (NewPipe's Chrome
- * UA is the same string as FlutePlaybackService.DEFAULT_UA, and
- * playNativeTrack passes no explicit UA), so a cached URL is
- * always played with the UA it was fetched with. LRU-capped at
+ * own expire= guard is safely inside that. Each entry also
+ * carries the User-Agent its URL was fetched with ("" = NewPipe's
+ * Chrome UA = FlutePlaybackService.DEFAULT_UA; InnerTube
+ * fast-path entries carry the ANDROID_VR/TVHTML5 UA) so a cached
+ * URL is always played with the UA it was fetched with — a
+ * mismatched UA is a CDN 403 (ExoPlayer 2004). LRU-capped at
  * 50 entries so a long session can't grow it unboundedly.
  * Threading: all access is synchronized; FluteBridge calls it
  * from the main thread and from extraction callbacks (also main
@@ -74,6 +75,8 @@ public class StreamUrlCache {
          *  url-only shell the caller must guess around. */
         public final int itag;
         public final long durationSec;
+        /** UA the URL was fetched with; "" = default Chrome UA. */
+        public final String userAgent;
 
         public Entry(String url, long bitrate, String mimeType, String formatName, long fetchedAtMs) {
             this(url, bitrate, mimeType, formatName, fetchedAtMs, 0, 0);
@@ -81,6 +84,13 @@ public class StreamUrlCache {
 
         public Entry(String url, long bitrate, String mimeType, String formatName,
                      long fetchedAtMs, int itag, long durationSec) {
+            this(url, bitrate, mimeType, formatName, fetchedAtMs, itag,
+                    durationSec, "");
+        }
+
+        public Entry(String url, long bitrate, String mimeType, String formatName,
+                     long fetchedAtMs, int itag, long durationSec,
+                     String userAgent) {
             this.url = url;
             this.bitrate = bitrate;
             this.mimeType = mimeType;
@@ -91,6 +101,7 @@ public class StreamUrlCache {
             this.fetchedAtMs = fetchedAtMs;
             this.itag = itag;
             this.durationSec = durationSec;
+            this.userAgent = userAgent == null ? "" : userAgent;
         }
 
         public boolean isExpired(long nowMs) {
@@ -252,17 +263,38 @@ public class StreamUrlCache {
     public static synchronized void putResult(
             String videoId, NewPipeAudio.AudioResult result) {
         if (result == null) return;
+        // Recheck 2026-12-20 (U1): InnerTube fast-path URLs are
+        // NOT cached. ExoPlayer pre-buffers the next window item
+        // before transition, while the single volatile
+        // currentUserAgent still holds the current song's UA —
+        // a cached InnerTube neighbour would pre-buffer under
+        // the wrong UA and 403. Uncached, the neighbour refill
+        // re-extracts via background NewPipe (default UA) and a
+        // repeat tap just pays the ~300ms fast path again. The
+        // instant-alternate stash still covers 2004 recovery
+        // for the song actually playing (its UA is set).
+        if (result.source != null
+                && result.source.startsWith("InnerTube")) return;
         putAt(videoId, result.url, result.bitrate, result.mimeType,
                 result.formatName,
                 result.mintedAtMs > 0 ? result.mintedAtMs
                         : System.currentTimeMillis(),
-                result.itag, result.durationSec);
+                result.itag, result.durationSec, result.userAgent);
     }
 
     public static synchronized void putAt(String videoId, String url,
                                           long bitrate, String mimeType,
                                           String formatName, long fetchedAtMs,
                                           int itag, long durationSec) {
+        putAt(videoId, url, bitrate, mimeType, formatName, fetchedAtMs,
+                itag, durationSec, "");
+    }
+
+    public static synchronized void putAt(String videoId, String url,
+                                          long bitrate, String mimeType,
+                                          String formatName, long fetchedAtMs,
+                                          int itag, long durationSec,
+                                          String userAgent) {
         if (videoId == null || url == null || url.isEmpty()) return;
         Entry existing = CACHE.get(videoId);
         if (existing != null) {
@@ -285,7 +317,7 @@ public class StreamUrlCache {
             }
         }
         Entry e = new Entry(url, bitrate, mimeType, formatName,
-                fetchedAtMs, itag, durationSec);
+                fetchedAtMs, itag, durationSec, userAgent);
         // Re-check (2026-12-16): an extraction that STARTED before a
         // 2004 marked this format dead FOR THIS VIDEO can land
         // AFTER the purge and re-cache the dead shape. get() would

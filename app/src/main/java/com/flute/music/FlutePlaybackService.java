@@ -655,10 +655,10 @@ public class FlutePlaybackService extends MediaSessionService {
                                 "paused restore resolve failed for \"" + videoId + "\"");
                         return; // cleanup runnable removes placeholder
                     }
-                    MediaItem item = toMediaItem(result.url, entry);
+                    MediaItem item = toMediaItem(result.url, entry, uaOf(result));
                     if (item == null) return;
                     sCurrentVideoId = videoId;
-                    currentUserAgent = DEFAULT_UA;
+                    currentUserAgent = uaOf(result);
                     player.setMediaItem(item, Math.max(0, positionMs));
                     player.pause();
                     player.prepare();
@@ -1147,6 +1147,17 @@ public class FlutePlaybackService extends MediaSessionService {
         sNativeAdvanceGen.incrementAndGet();
         clearPendingAdvance();
         clearLastAdvanceGrace();
+        // Recheck 2026-12-20 (O1): an explicit tap discards any
+        // pending advance — its optimistic card title must go too,
+        // or the discarded Next target shows through the whole
+        // explicit extraction (and pins if that fails).
+        FlutePlaybackService s = sInstance;
+        if (s != null) {
+            s.mainHandler.post(() -> {
+                try { s.clearOptimisticCardAndRepost(); }
+                catch (Throwable ignored) {}
+            });
+        }
     }
 
     /** Tap-a-new-song silence (2026-12-16 live report: tapped
@@ -1496,6 +1507,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // Audit fix (item 25): optional playlist context — see
             // sQueueIsPlaylist. Absent in current payloads.
             boolean heartBeforeSync = isNotificationHeartRed();
+            boolean acceptedSyncDiscardedAdvance = false;
             boolean payloadNoRefill = payload.optBoolean("noRefillAtEnd", false);
             boolean payloadIsPlaylist = payload.optBoolean("isPlaylist", false)
                     || "playlist".equals(payload.optString("queueContext", ""))
@@ -1610,6 +1622,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     // stale and the pointer stayed stuck.
                     clearPendingAdvance();
                     clearLastAdvanceGrace();
+                    // Recheck 2026-12-20 (O1): same for the
+                    // optimistic card — the discarded advance's
+                    // title must not pin. Cleared after the lock.
+                    acceptedSyncDiscardedAdvance = true;
                 }
                 // Audit fix (item 18): the synced pointer entry is
                 // the current track for heart purposes — including
@@ -1640,6 +1656,12 @@ public class FlutePlaybackService extends MediaSessionService {
             // Rebuild the neighbours around the loaded item (no-op
             // when nothing is loaded).
             FlutePlaybackService svc = sInstance;
+            if (svc != null && acceptedSyncDiscardedAdvance) {
+                svc.mainHandler.post(() -> {
+                    try { svc.clearOptimisticCardAndRepost(); }
+                    catch (Throwable ignored) {}
+                });
+            }
             if (svc != null) svc.refillWindowFromQueue("queue sync");
         } catch (Throwable t) {
             DiagnosticsLog.log("STATE", "syncNativeQueue failed: " + t);
@@ -1794,6 +1816,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // hit of a per-video-dead format instead of
                 // backing off (freshExtraction stays false).
                 hit.mintedAtMs = cached.fetchedAtMs;
+                hit.userAgent = cached.userAgent;
                 new android.os.Handler(android.os.Looper.getMainLooper())
                         .post(() -> cb.onResult(hit));
                 return;
@@ -1829,6 +1852,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.itag = fallback.itag;
                 hit.durationSec = fallback.durationSec;
                 hit.mintedAtMs = fallback.fetchedAtMs;
+                hit.userAgent = fallback.userAgent;
                 cb.onResult(hit);
                 return;
             }
@@ -1966,6 +1990,107 @@ public class FlutePlaybackService extends MediaSessionService {
      *  does not hold the target, the format is dead, or the player
      *  is ENDED/IDLE/errored (a window seek there is unreliable —
      *  the queue resolve reloads fresh). Main thread only. */
+    // ---- Optimistic card metadata (2026-12-20 speed audit) ----
+    // When Next/Prev cannot window-seek, the target resolves in
+    // the background while the card kept showing the OLD song —
+    // perceived slowness even when audio landed fast. The queue
+    // entry's title/artist/artwork are known at the tap, so the
+    // notification provider shows them at 0ms until the real item
+    // loads. Lifecycle: ON in playQueueEntryAt (entry known,
+    // resolve starting); OFF on landing (onAdvanceResolved
+    // success), on give-up, on cancelPendingLoad, on any real
+    // media-item transition, on window seek (real metadata is
+    // already instant there) and onDestroy; expiry 15s in the
+    // getter so a stuck resolve can never pin a wrong title.
+    // Readers: FluteNotificationProvider only (card title/artist/
+    // artwork). Playback, queue pointer, heart and session
+    // metadata are untouched — this is display-only.
+    private MediaMetadata optimisticCardMetadata = null;
+    private long optimisticCardAtMs = 0;
+    private String optimisticVideoId = "";
+    // Recheck 2026-12-20 (O2): expiry must RE-POST the card, not
+    // just lazily clear in the getter — with old audio paused no
+    // player event fires, so the wrong title stayed posted.
+    private final Runnable optimisticExpiryRunnable = () -> {
+        try { clearOptimisticCardAndRepost(); }
+        catch (Throwable ignored) {}
+    };
+
+    private void setOptimisticCard(JSONObject entry) {
+        try {
+            String title = entry != null ? entry.optString("title", "") : "";
+            if (title.isEmpty()) { clearOptimisticCard(); return; }
+            MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist(entry.optString("artist", ""));
+            String artwork = entry.optString("artworkUrl", "");
+            if (artwork.isEmpty()) {
+                artwork = ytThumbnailUrl(entry.optString("videoId", ""));
+            }
+            if (artwork != null && !artwork.isEmpty()) {
+                meta.setArtworkUri(Uri.parse(artwork));
+            }
+            optimisticCardMetadata = meta.build();
+            optimisticCardAtMs = System.currentTimeMillis();
+            optimisticVideoId = entry.optString("videoId", "");
+            mainHandler.removeCallbacks(optimisticExpiryRunnable);
+            mainHandler.postDelayed(optimisticExpiryRunnable, 15_000);
+        } catch (Throwable ignored) {
+            clearOptimisticCard();
+        }
+    }
+
+    private void clearOptimisticCard() {
+        optimisticCardMetadata = null;
+        optimisticCardAtMs = 0;
+        optimisticVideoId = "";
+        try { mainHandler.removeCallbacks(optimisticExpiryRunnable); }
+        catch (Throwable ignored) {}
+    }
+
+    /** Clear + re-post the card with the real item's metadata.
+     *  For clear paths NOT followed by a transition (give-up,
+     *  stale discard, expiry, explicit tap, accepted sync) —
+     *  otherwise the optimistic title stays on the posted card. */
+    private void clearOptimisticCardAndRepost() {
+        boolean had = optimisticCardMetadata != null;
+        clearOptimisticCard();
+        if (had) updateCustomLayout(showPauseIcon());
+    }
+
+    boolean optimisticCardLive() {
+        return optimisticCardMetadata() != null;
+    }
+
+    /** Title the card should show right now (optimistic target
+     *  while resolving, else the real item's). Bitmap callbacks
+     *  compare against this so late artwork for a discarded
+     *  optimistic card cannot re-post the wrong builder (O2). */
+    String currentCardTitle() {
+        try {
+            MediaMetadata opt = optimisticCardMetadata();
+            if (opt != null && opt.title != null) return opt.title.toString();
+            if (player != null) {
+                MediaMetadata real = player.getMediaMetadata();
+                if (real != null && real.title != null) {
+                    return real.title.toString();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    /** Card metadata to display right now, or null for the real
+     *  player's. Expired optimistic data self-clears. */
+    @Nullable
+    public MediaMetadata optimisticCardMetadata() {
+        if (optimisticCardMetadata != null
+                && System.currentTimeMillis() - optimisticCardAtMs > 15_000) {
+            clearOptimisticCard();
+        }
+        return optimisticCardMetadata;
+    }
+
     private boolean tryWindowSeekToQueueIndex(int targetIndex, int step) {
         try {
             if (player == null || step == 0) return false;
@@ -1996,6 +2121,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 return false;
             }
             // Latest tap wins over a pending advance / radio refill.
+            clearOptimisticCard();
             cancelPendingLoad(step > 0 ? "window seek next" : "window seek prev");
             if (step > 0) player.seekToNextMediaItem();
             else player.seekToPreviousMediaItem();
@@ -2116,8 +2242,12 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         final String videoId = entry.optString("videoId", "");
         if (videoId.isEmpty()) return; // unreachable — findPlayableIndexLocked guarantees non-empty
-        // Fallback (no live window slot): old item/card stay up
-        // while resolving — reassert the card, never stop/clear.
+        // Optimistic card: new title/artist/art at 0ms while the
+        // stream resolves (provider reads optimisticCardMetadata).
+        setOptimisticCard(entry);
+        // Fallback (no live window slot): old item stays loaded
+        // while resolving — reassert the card (now showing the
+        // target), never stop/clear.
         try { updateCustomLayout(showPauseIcon()); }
         catch (Throwable ignored) {}
         resolveQueueStream(videoId, result -> onAdvanceResolved(
@@ -2158,6 +2288,12 @@ public class FlutePlaybackService extends MediaSessionService {
                         && videoId.equals(sPendingAdvanceVideoId)
                         && instanceId.equals(sPendingAdvanceInstanceId)) {
                     clearPendingAdvance();
+                    // Recheck 2026-12-20: a sync-discarded advance
+                    // has no newer tap to replace the optimistic
+                    // card — clear it or the wrong title pins for
+                    // the 15s expiry. (Newer-tap discards do not
+                    // match pending, so their card survives.)
+                    clearOptimisticCard();
                 }
                 return;
             }
@@ -2171,6 +2307,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     // retry so the stale-sync guard still holds.
                     if (sPendingAdvanceIndex == playableIndex) {
                         sPendingAdvanceAtMs = System.currentTimeMillis();
+                    }
+                    // O5: retry gets a fresh optimistic window.
+                    if (optimisticCardMetadata != null) {
+                        optimisticCardAtMs = System.currentTimeMillis();
+                        mainHandler.removeCallbacks(optimisticExpiryRunnable);
+                        mainHandler.postDelayed(optimisticExpiryRunnable, 15_000);
                     }
                     resolveQueueStream(videoId, true, true, retry -> onAdvanceResolved(
                             entry, playableIndex, step, skipsLeft, true, gen, retry,
@@ -2197,6 +2339,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     return;
                 }
                 clearPendingAdvance();
+                clearOptimisticCardAndRepost();
                 sLastAdvanceIndex = playableIndex;
                 sLastAdvanceVideoId = videoId;
                 sLastAdvanceInstanceId = instanceId;
@@ -2206,12 +2349,18 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             clearPendingAdvance();
+            clearOptimisticCard();
             sLastAdvanceIndex = playableIndex;
             sLastAdvanceVideoId = videoId;
             sLastAdvanceInstanceId = instanceId;
             sLastAdvanceAtMs = System.currentTimeMillis();
             if (player == null) return;
-            MediaItem item = toMediaItem(result.url, entry);
+            // U5: toMediaItem writes the UA map before the
+            // already-playing dedupe decides to keep the OLD
+            // item — capture and restore on dedupe.
+            String prevUaAdvance = sUserAgentByMediaId.get(
+                    queueEntryMediaId(entry));
+            MediaItem item = toMediaItem(result.url, entry, uaOf(result));
             if (item == null) return;
             synchronized (sNativeQueueLock) {
                 sNativeQueueIndex = playableIndex;
@@ -2234,14 +2383,15 @@ public class FlutePlaybackService extends MediaSessionService {
                         || isSameSongAlreadyStarting(item.mediaId))) {
                 DiagnosticsLog.log("ENGINE", "native advance already playing \""
                         + entry.optString("title", "") + "\" — no reload");
+                restoreUa(item.mediaId, prevUaAdvance);
                 player.play();
                 refillWindowFromQueue("native advance");
                 return;
             }
-            // Queue advances resolve via NewPipe/download, both
-            // fetched with the default UA — never keep a previous
-            // InnerTube track's UA for them (CDN 403 / 2004).
-            currentUserAgent = DEFAULT_UA;
+            // Play with the UA THIS result was fetched with
+            // (InnerTube fast path or NewPipe/download default) —
+            // never keep a previous track's UA (CDN 403 / 2004).
+            currentUserAgent = uaOf(result);
             if (startPositionMs > 0) {
                 player.setMediaItem(item, startPositionMs);
             } else {
@@ -2262,6 +2412,9 @@ public class FlutePlaybackService extends MediaSessionService {
             // count=1 (this also pre-warms the next URL).
             refillWindowFromQueue("native advance");
         } catch (Throwable t) {
+            // O6: an early throw must not pin the optimistic title.
+            try { clearOptimisticCardAndRepost(); }
+            catch (Throwable ignored) {}
             DiagnosticsLog.log("ENGINE", "native advance failed: " + t);
         }
     }
@@ -2274,6 +2427,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *  reverts to the entry actually loaded in the player, so
      *  resume/Next do not skip an extra track. */
     private void cancelPendingLoad(String reason) {
+        clearOptimisticCard();
         // Pause/stop/restart/window-seek also supersede a bridge tap
         // extraction still in flight (see sExplicitPlaySupersededAtMs).
         noteExplicitPlaySuperseded(reason);
@@ -2579,8 +2733,76 @@ public class FlutePlaybackService extends MediaSessionService {
      *  landing refills). Repeat-all neighbours wrap, mirroring the
      *  web's preResolveNeighbors. Empty-videoId placeholders get
      *  no slot — the queue-advance paths skip them at play time. */
+    // Deferred refill (2026-12-20 speed audit): a tap-triggered
+    // refill (window seek / transition / native advance / queue
+    // sync) used to run its trims + slot checks + cache-hit fills
+    // on the main thread in the same millisecond as the switch.
+    // Now it runs 400ms after the LAST such trigger, so audio
+    // start owns the tap moment; extraction slots additionally
+    // still wait for READY via pendingRefillReason below.
+    // Lifecycle: ON at a tap-triggered refill call; latest reason
+    // replaces (rapid taps coalesce, timer re-arms); OFF when the
+    // runnable fires (reason re-enters with +deferred, exempt),
+    // onDestroy cancels; expiry is the 400ms itself. Immediate
+    // next-tap safety: the window already holds next2/prev, so a
+    // second tap inside 400ms still window-seeks; a refill owed
+    // at natural end is covered by the ENDED advance path.
+    private String deferredRefillReason = null;
+    private long deferredRefillFirstAtMs = 0;
+    private int deferredRefillRearms = 0;
+    private final Runnable deferredRefillRunnable = new Runnable() {
+        @Override public void run() {
+        String reason = deferredRefillReason;
+        if (reason == null) return;
+        // R3: firing into a pending advance / ENDED / IDLE used
+        // to lose the refill silently (early return, no re-arm)
+        // and drain the window. Re-arm bounded (5 x 400ms).
+        boolean blocked = player == null
+                || player.getCurrentMediaItem() == null
+                || player.getPlaybackState() == Player.STATE_ENDED
+                || player.getPlaybackState() == Player.STATE_IDLE
+                || sPendingAdvanceIndex >= 0;
+        if (blocked && deferredRefillRearms < 5) {
+            deferredRefillRearms++;
+            mainHandler.postDelayed(this, 400);
+            return;
+        }
+        deferredRefillReason = null;
+        deferredRefillFirstAtMs = 0;
+        deferredRefillRearms = 0;
+        refillWindowFromQueue(reason + "+deferred");
+        }
+    };
+
     private void refillWindowFromQueue(String reason) {
         try {
+            // R1: "window seek+next" contains "+" — the old
+            // !contains("+") gate never deferred the common fast
+            // path. Exempt only our own suffixes. R2: "queue sync"
+            // is NOT deferred — a shuffle/queue-edit sync must
+            // trim stale neighbours NOW or natural end inside
+            // 400ms auto-advances into a removed song.
+            if (reason != null
+                    && !reason.contains("+deferred")
+                    && !reason.contains("+chain")
+                    && !reason.contains("+ready")
+                    && (reason.startsWith("window seek")
+                        || reason.startsWith("transition")
+                        || reason.equals("native advance"))) {
+                long now = System.currentTimeMillis();
+                if (deferredRefillReason == null) {
+                    deferredRefillFirstAtMs = now;
+                    deferredRefillRearms = 0;
+                }
+                deferredRefillReason = reason;
+                mainHandler.removeCallbacks(deferredRefillRunnable);
+                // R4/R5: cap at first-trigger +400ms — rapid taps
+                // / repeated triggers cannot starve the refill.
+                long delay = Math.max(0,
+                        400 - (now - deferredRefillFirstAtMs));
+                mainHandler.postDelayed(deferredRefillRunnable, delay);
+                return;
+            }
             if (refillChainDepth(reason) > MAX_REFILL_CHAIN) {
                 DiagnosticsLog.log("ENGINE", "window refill chain capped ("
                         + reason + ")");
@@ -2885,7 +3107,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // extraction needed at all.
             if (cacheUsable && !cached.isStaleForPrefetch(now)
                     && !urlMatchesCache) {
-                MediaItem item = toMediaItem(cached.url, entry);
+                MediaItem item = toMediaItem(cached.url, entry, cached.userAgent);
                 if (item == null) continue;
                 player.replaceMediaItem(target, item);
                 DiagnosticsLog.log("ENGINE", "fresh-link " + slot
@@ -2982,7 +3204,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (slotNow == null
                             || !expectedId.equals(slotNow.mediaId)
                             || !itemUrl.equals(slotUrlNow)) return;
-                    MediaItem item = toMediaItem(result.url, entryCopy);
+                    MediaItem item = toMediaItem(result.url, entryCopy, uaOf(result));
                     if (item == null) return;
                     player.replaceMediaItem(t, item);
                     sWindowRefillFailedAt.remove(expectedId);
@@ -3163,7 +3385,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (nowCurrent == null || !currentMediaId.equals(nowCurrent.mediaId)) {
                     return; // pointer moved while resolving — its refill owns the window
                 }
-                MediaItem item = toMediaItem(result.url, entry);
+                MediaItem item = toMediaItem(result.url, entry, uaOf(result));
                 if (item == null) return;
                 int c = player.getCurrentMediaItemIndex();
                 if (c < 0) return;
@@ -3585,7 +3807,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                     "resumption resolve failed"));
                             return;
                         }
-                        MediaItem item = toMediaItem(result.url, entry);
+                        MediaItem item = toMediaItem(result.url, entry, uaOf(result));
                         if (item == null) {
                             future.setException(new IllegalStateException(
                                     "resumption item build failed"));
@@ -3596,7 +3818,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             persistNativeQueueLocked(getApplicationContext());
                         }
                         sCurrentVideoId = videoId;
-                        currentUserAgent = DEFAULT_UA;
+                        currentUserAgent = uaOf(result);
                         future.set(new MediaSession.MediaItemsWithStartPosition(
                                 Collections.singletonList(item), 0,
                                 persistedPositionMs()));
@@ -3718,8 +3940,15 @@ public class FlutePlaybackService extends MediaSessionService {
                 // native advance is still extracting must still
                 // cancel the pending load, or its callback calls
                 // play() and overrides the pause.
-                if (player.getPlayWhenReady()) {
+                if (player.getPlayWhenReady()
+                        || sPendingAdvanceIndex >= 0) {
+                    // O4: manual advance paused the old audio, so
+                    // playWhenReady is false while a resolve is
+                    // pending — a headphone tap then meant "pause
+                    // the incoming song", not resume the old one
+                    // under the new title.
                     cancelPendingLoad("session pause/stop");
+                    try { player.pause(); } catch (Throwable ignored) {}
                 }
                 return SessionResult.RESULT_SUCCESS;
             }
@@ -4491,6 +4720,8 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
+            // Real item is current now — its own metadata wins.
+            clearOptimisticCard();
             String id = mediaItem != null && mediaItem.mediaId != null
                     ? mediaItem.mediaId : "(none)";
             String reasonName;
@@ -5075,6 +5306,16 @@ public class FlutePlaybackService extends MediaSessionService {
                 playQueueEntryAt(idx, +1);
                 return;
             }
+            // O4: toggle during a pending advance (old audio
+            // paused by the tap, card shows Play + new title)
+            // cancels the advance and stays paused — it must not
+            // resume the old song under the new title.
+            if (sPendingAdvanceIndex >= 0
+                    && !player.getPlayWhenReady()) {
+                cancelPendingLoad("notification toggle during advance");
+                player.pause();
+                return;
+            }
             // ENDED first: playWhenReady stays true at ENDED, so
             // checking it first would misread this Play tap as a
             // pause and need a second tap to restart.
@@ -5302,6 +5543,16 @@ public class FlutePlaybackService extends MediaSessionService {
     /** v1.8.24: notification + — web toggles Liked for the current
      *  song and toasts. Playback untouched. */
     void onNotificationAdd() {
+        // O3: while the optimistic card shows the NEXT song, the
+        // heart/web 'add' still target the OLD song — tapping
+        // would like the wrong track under the new title. Ignore
+        // until landing (a second or less); heart then targets
+        // the song on the card.
+        if (optimisticCardLive()) {
+            DiagnosticsLog.log("NOTIF",
+                    "notification + ignored during advance resolve");
+            return;
+        }
         DiagnosticsLog.log("NOTIF", "notification + tapped — toggling Liked "
                 + DiagnosticsLog.clickSurface(getApplicationContext()));
         optimisticHeartFlip(getApplicationContext());
@@ -5451,6 +5702,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 // instant. It does NOT preload the previous TRACK
                 // (that is the queued prev item's job — a common
                 // misreading of this API, corrected here).
+                // Speed audit 2026-12-20 (RiMusic comparison):
+                // bufferForPlayback is ALREADY 500ms here — below
+                // the 650ms an outside diagnosis proposed, and
+                // after-rebuffer already 1000ms. Raising to 650
+                // or cutting maxBuffer to 50s would make Next
+                // SLOWER (50s max stops the loader reaching the
+                // next item early — see above). Verified, kept.
                 .setLoadControl(new DefaultLoadControl.Builder()
                         .setBufferDurationsMs(15_000, 180_000, 500, 1_000)
                         .setBackBuffer(30_000, true)
@@ -5780,9 +6038,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     // that old, not fresh (audit 2026-12-19).
                     StreamUrlCache.putResult(vid, alt);
                     NewPipeAudio.noteChosenFormat(vid, alt.formatClass);
-                    currentUserAgent = DEFAULT_UA;
-                    if (sUserAgentByMediaId.size() > 64) sUserAgentByMediaId.clear();
-                    sUserAgentByMediaId.put(failedMediaId, DEFAULT_UA);
+                    currentUserAgent = uaOf(alt);
+                    putUa(failedMediaId, uaOf(alt));
                     MediaItem replacement = new MediaItem.Builder()
                             .setMediaId(current.mediaId)
                             .setUri(Uri.parse(alt.url))
@@ -5927,11 +6184,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                     }
                     StreamUrlCache.putResult(vid, result);
-                    // The retry URL is NewPipe-fetched: default UA,
+                    // The retry URL carries its own fetch UA
+                    // (InnerTube fast path or NewPipe default),
                     // whatever UA the failed item was fetched with.
-                    currentUserAgent = DEFAULT_UA;
-                    if (sUserAgentByMediaId.size() > 64) sUserAgentByMediaId.clear();
-                    sUserAgentByMediaId.put(failedMediaId, DEFAULT_UA);
+                    currentUserAgent = uaOf(result);
+                    putUa(failedMediaId, uaOf(result));
                     MediaItem replacement = new MediaItem.Builder()
                             .setMediaId(current.mediaId)
                             .setUri(Uri.parse(result.url))
@@ -6532,6 +6789,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     sNativePlaying = true;
                     persistPlaybackIntent(true, true, 0);
                     String ua = intent.getStringExtra(EXTRA_USER_AGENT);
+                    // U5: capture pre-dedupe UA state; if the
+                    // already-starting item is kept, its UA (not
+                    // this intent's) must stay in force.
+                    final String prevCurrentUa = currentUserAgent;
+                    final String prevItemUa = sUserAgentByMediaId.get(
+                            expectedMediaId(intent));
                     // No UA extra = NewPipe/download URL fetched
                     // with the default UA. Keeping a previous
                     // InnerTube track's UA here 403'd (2004) every
@@ -6582,6 +6845,8 @@ public class FlutePlaybackService extends MediaSessionService {
                             persistPlaybackIntent(true, true,
                                     Math.max(0, player.getCurrentPosition()));
                             updateCustomLayout(true);
+                            currentUserAgent = prevCurrentUa;
+                            restoreUa(item.mediaId, prevItemUa);
                             DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY deduped — \""
                                     + intent.getStringExtra(EXTRA_TITLE)
                                     + "\" already starting, no reload");
@@ -6639,6 +6904,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                         break;
                     }
+                    // U5: capture slot UA before toMediaItem
+                    // overwrites it; dedupe-skip keeps the old
+                    // item, so its UA must be restored.
+                    final String prevSlotUa = sUserAgentByMediaId.get(
+                            expectedMediaId(intent));
                     MediaItem item = toMediaItem(intent);
                     if (rejectDeadHintItem(item, "NEXT")) {
                         int cDead = player.getCurrentMediaItemIndex();
@@ -6678,6 +6948,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                 if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
                                         && expectedMediaId(intent).equals(existing.mediaId)
                                         && !isDeadWindowItem(existing)) {
+                                    restoreUa(expectedMediaId(intent), prevSlotUa);
                                     DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
                                 }
@@ -6719,6 +6990,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                         break;
                     }
+                    // U5: capture slot UA before toMediaItem
+                    // overwrites it; dedupe-skip keeps the old
+                    // item, so its UA must be restored.
+                    final String prevSlotUa = sUserAgentByMediaId.get(
+                            expectedMediaId(intent));
                     MediaItem item = toMediaItem(intent);
                     if (rejectDeadHintItem(item, "NEXT2")) {
                         int cDead = player.getCurrentMediaItemIndex();
@@ -6741,6 +7017,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                 if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
                                         && expectedMediaId(intent).equals(existing.mediaId)
                                         && !isDeadWindowItem(existing)) {
+                                    restoreUa(expectedMediaId(intent), prevSlotUa);
                                     DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
                                 }
@@ -6783,6 +7060,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                         break;
                     }
+                    // U5: capture slot UA before toMediaItem
+                    // overwrites it; dedupe-skip keeps the old
+                    // item, so its UA must be restored.
+                    final String prevSlotUa = sUserAgentByMediaId.get(
+                            expectedMediaId(intent));
                     MediaItem item = toMediaItem(intent);
                     if (rejectDeadHintItem(item, "PREV")) {
                         int cDead = player.getCurrentMediaItemIndex();
@@ -6803,6 +7085,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                 // SET_NEXT (see above).
                                 if (existing != null && videoId != null && expectedMediaId(intent).equals(existing.mediaId)
                                         && !isDeadWindowItem(existing)) {
+                                    restoreUa(expectedMediaId(intent), prevSlotUa);
                                     DiagnosticsLog.log("ENGINE", "SET_PREV skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
                                 }
@@ -6961,9 +7244,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // auto-advance into it switches currentUserAgent at
         // transition time (see sUserAgentByMediaId).
         String itemUa = intent.getStringExtra(EXTRA_USER_AGENT);
-        if (sUserAgentByMediaId.size() > 64) sUserAgentByMediaId.clear();
-        sUserAgentByMediaId.put(expectedMediaId(intent),
-                itemUa != null && !itemUa.isEmpty() ? itemUa : DEFAULT_UA);
+        putUa(expectedMediaId(intent), itemUa);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .setTitle(intent.getStringExtra(EXTRA_TITLE))
                 .setArtist(intent.getStringExtra(EXTRA_ARTIST));
@@ -7009,16 +7290,62 @@ public class FlutePlaybackService extends MediaSessionService {
      *  an intent — mediaId "videoId#instanceId" (stacked copies stay
      *  distinct, v1.8.13 invariant) and custom cache key the BARE
      *  videoId (signed-URL-proof, shared across copies). */
+    /** U2: record a mediaId's fetch UA without wiping the whole
+     *  map on overflow — clear() dropped the CURRENT and
+     *  neighbour entries too, so the next transition defaulted
+     *  an InnerTube item to the Chrome UA (403). Window items'
+     *  entries survive the trim. */
+    private void putUa(String mediaId, String ua) {
+        if (mediaId == null || mediaId.isEmpty()) return;
+        if (sUserAgentByMediaId.size() > 64) {
+            java.util.Map<String, String> keep =
+                    new java.util.HashMap<>();
+            try {
+                if (player != null) {
+                    for (int i = 0; i < player.getMediaItemCount(); i++) {
+                        MediaItem mi = player.getMediaItemAt(i);
+                        if (mi != null && mi.mediaId != null) {
+                            String v = sUserAgentByMediaId.get(mi.mediaId);
+                            if (v != null) keep.put(mi.mediaId, v);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            sUserAgentByMediaId.clear();
+            sUserAgentByMediaId.putAll(keep);
+        }
+        sUserAgentByMediaId.put(mediaId,
+                ua != null && !ua.isEmpty() ? ua : DEFAULT_UA);
+    }
+
+    private void restoreUa(String mediaId, String prevUa) {
+        if (mediaId == null || mediaId.isEmpty()) return;
+        if (prevUa == null) sUserAgentByMediaId.remove(mediaId);
+        else sUserAgentByMediaId.put(mediaId, prevUa);
+    }
+
+    /** UA a resolved result must be played with: its own fetch UA
+     *  (InnerTube fast path), else the NewPipe/download default. */
+    private static String uaOf(NewPipeAudio.AudioResult result) {
+        return result != null && result.userAgent != null
+                && !result.userAgent.isEmpty()
+                ? result.userAgent : DEFAULT_UA;
+    }
+
     @Nullable
     private MediaItem toMediaItem(String url, JSONObject entry) {
+        return toMediaItem(url, entry, null);
+    }
+
+    @Nullable
+    private MediaItem toMediaItem(String url, JSONObject entry,
+                                  String userAgent) {
         if (url == null || url.isEmpty() || entry == null) return null;
         String videoId = entry.optString("videoId", "");
         if (videoId.isEmpty()) return null;
         String instanceId = entry.optString("instanceId", "");
-        if (sUserAgentByMediaId.size() > 64) sUserAgentByMediaId.clear();
-        sUserAgentByMediaId.put(
-                instanceId.isEmpty() ? videoId : videoId + "#" + instanceId,
-                DEFAULT_UA);
+        putUa(instanceId.isEmpty() ? videoId : videoId + "#" + instanceId,
+                userAgent);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .setTitle(entry.optString("title", ""))
                 .setArtist(entry.optString("artist", ""));
@@ -7071,6 +7398,11 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             mainHandler.removeCallbacks(pendingRefillRunnable);
             pendingRefillReason = null;
+            mainHandler.removeCallbacks(deferredRefillRunnable);
+            deferredRefillReason = null;
+            deferredRefillFirstAtMs = 0;
+            deferredRefillRearms = 0;
+            clearOptimisticCard();
         } catch (Throwable ignored) {
         }
         try {
