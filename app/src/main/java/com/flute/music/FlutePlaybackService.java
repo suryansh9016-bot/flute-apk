@@ -309,7 +309,13 @@ public class FlutePlaybackService extends MediaSessionService {
         return System.currentTimeMillis() - webEnginePositionMs();
     }
 
-    private final Runnable webEngineWakeRenewRunnable = () -> {
+    // Method reference, not a lambda: the body re-posts itself, and a
+    // lambda field initializer cannot reference its own field
+    // (self-reference in initializer — 1.8.59 CI compile failure).
+    private final Runnable webEngineWakeRenewRunnable =
+            this::renewWebEngineWakeLock;
+
+    private void renewWebEngineWakeLock() {
         try {
             if (!isWebEnginePlaying()) return;
             if (webEngineWakeLock == null || !webEngineWakeLock.isHeld()
@@ -325,7 +331,7 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         } catch (Throwable ignored) {
         }
-    };
+    }
 
     private void acquireWebEngineWakeLock() {
         try {
