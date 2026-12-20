@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -143,6 +144,10 @@ public class InnerTubeClient {
     public void setVisitorData(String v) { visitorData = v == null ? "" : v; }
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    // Typing cancellation: a newer search/artist/browse request
+    // supersedes older in-flight ones; stale results never callback.
+    private final AtomicInteger searchGen = new AtomicInteger();
+    private final AtomicInteger artistGen = new AtomicInteger();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     // ------------------------------------------------------------------
@@ -433,6 +438,7 @@ public class InnerTubeClient {
     // ------------------------------------------------------------------
 
     public void search(final String query, final SearchCallback cb) {
+        final int gen = searchGen.incrementAndGet();
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             List<Track> out = null;
@@ -455,10 +461,11 @@ public class InnerTubeClient {
                     Log.w(TAG, "search " + c.name + " failed", e);
                 }
             }
+            if (gen != searchGen.get()) return; // superseded while typing
             final List<Track> fOut = out;
             final String fUsed = used, fErr = lastErr;
-            mainHandler.post(() -> cb.onResult(
-                    fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+            mainHandler.post(() -> { if (gen == searchGen.get()) cb.onResult(
+                    fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr); });
         });
     }
 
@@ -477,6 +484,7 @@ public class InnerTubeClient {
      *  search() (tracks, clientUsed, error). The existing search()
      *  is untouched — the web side still uses it for Songs. */
     public void searchVideos(final String query, final SearchCallback cb) {
+        final int gen = searchGen.incrementAndGet();
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             List<Track> out = null;
@@ -509,10 +517,11 @@ public class InnerTubeClient {
                     Log.w(TAG, "searchVideos " + c.name + " failed", e);
                 }
             }
+            if (gen != searchGen.get()) return; // superseded while typing
             final List<Track> fOut = out;
             final String fUsed = used, fErr = lastErr;
-            mainHandler.post(() -> cb.onResult(
-                    fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+            mainHandler.post(() -> { if (gen == searchGen.get()) cb.onResult(
+                    fOut == null ? new ArrayList<>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr); });
         });
     }
 
@@ -523,6 +532,7 @@ public class InnerTubeClient {
      *  navigationEndpoint browseId ("UC...") and a thumbnail. First
      *  non-empty shelf wins; same callback shape as search(). */
     public void searchArtists(final String query, final ArtistCallback cb) {
+        final int gen = artistGen.incrementAndGet();
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             List<Artist> out = null;
@@ -547,10 +557,11 @@ public class InnerTubeClient {
                     Log.w(TAG, "searchArtists " + c.name + " failed", e);
                 }
             }
+            if (gen != artistGen.get()) return;
             final List<Artist> fOut = out;
             final String fUsed = used, fErr = lastErr;
-            mainHandler.post(() -> cb.onResult(
-                    fOut == null ? new ArrayList<Artist>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr));
+            mainHandler.post(() -> { if (gen == artistGen.get()) cb.onResult(
+                    fOut == null ? new ArrayList<Artist>() : fOut, fUsed, fOut != null && !fOut.isEmpty() ? "" : fErr); });
         });
     }
 
@@ -1924,7 +1935,14 @@ public class InnerTubeClient {
             String url = t.optString("url", "");
             if (url.isEmpty()) continue;
             int w = t.optInt("width", 0);
-            if (w >= bestW) { bestW = w; best = url; }
+            int h = t.optInt("height", 0);
+            // Prefer square art over a wider 16:9 frame.
+            int score = (h > 0 && w == h) ? w + 100000 : w;
+            if (score >= bestW) { bestW = score; best = url; }
+        }
+        if ((best.contains("lh3.googleusercontent.com") || best.contains("yt3.googleusercontent.com"))
+                && best.contains("=w")) {
+            best = best.replaceAll("=w\\d+-h\\d+[^/]*", "=w544-h544-l90-rj");
         }
         return best;
     }
