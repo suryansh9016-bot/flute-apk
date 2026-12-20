@@ -1762,15 +1762,22 @@ public class FlutePlaybackService extends MediaSessionService {
 
     private void resolveQueueStream(final String videoId,
                                     final NewPipeAudio.AudioCallback cb) {
-        resolveQueueStream(videoId, false, true, cb);
+        resolveQueueStream(videoId, false, true, false, cb);
     }
 
     private void resolveQueueStreamBg(final String videoId,
                                       final NewPipeAudio.AudioCallback cb) {
-        resolveQueueStream(videoId, false, false, cb);
+        // Stale-slot fix (2026-12-20, Wanting You): a background
+        // neighbour refill must NOT re-serve a cache hit aged past
+        // the fresh-link stale threshold (opus 100s / m4a 240s)
+        // into the window slot — the slot was then born stale and
+        // only aged further. Refresh it in the background; the
+        // aged entry stays as last-resort fallback below.
+        resolveQueueStream(videoId, false, false, true, cb);
     }
 
     private void resolveQueueStream(final String videoId, boolean forceFresh, boolean urgent,
+                                    boolean refreshStaleForPrefetch,
                                     final NewPipeAudio.AudioCallback cb) {
         // Item 12: downloaded tracks advance from disk first —
         // before the stream-URL cache (which can hold a stale,
@@ -1802,6 +1809,16 @@ public class FlutePlaybackService extends MediaSessionService {
             StreamUrlCache.Entry cached = urgent
                     ? StreamUrlCache.getForUrgent(videoId)
                     : StreamUrlCache.get(videoId);
+            if (cached != null && refreshStaleForPrefetch
+                    && cached.isStaleForPrefetch(
+                            System.currentTimeMillis())) {
+                DiagnosticsLog.log("ENGINE", "window refill refreshing stale cached link for \""
+                        + videoId + "\" ("
+                        + (cached.ageMs(System.currentTimeMillis()) / 1000)
+                        + "s old, " + cached.formatClass
+                        + ") — slot must not be born stale");
+                cached = null;
+            }
             if (cached != null) {
                 DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
                 final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
@@ -1821,7 +1838,9 @@ public class FlutePlaybackService extends MediaSessionService {
                         .post(() -> cb.onResult(hit));
                 return;
             }
-            if (urgent) agedFallback = StreamUrlCache.peek(videoId);
+            if (urgent || refreshStaleForPrefetch) {
+                agedFallback = StreamUrlCache.peek(videoId);
+            }
         }
         final StreamUrlCache.Entry fallback = agedFallback;
         NewPipeAudio.extractAudio(videoId, result -> {
@@ -2120,6 +2139,16 @@ public class FlutePlaybackService extends MediaSessionService {
                         + entry.optString("videoId", "") + "\" — resolving fresh alternate");
                 return false;
             }
+            // Stale-slot fix: never seek into an aged prefetched
+            // link (Wanting You 403) — miss on purpose so the
+            // urgent queue resolve re-extracts fresh.
+            if (isStaleWindowItem(slotItem, true)) {
+                DiagnosticsLog.log("ENGINE", "window seek miss: slot link stale for \""
+                        + entry.optString("videoId", "") + "\" (age="
+                        + windowItemAgeSec(slotItem)
+                        + "s) — resolving fresh");
+                return false;
+            }
             // Latest tap wins over a pending advance / radio refill.
             clearOptimisticCard();
             cancelPendingLoad(step > 0 ? "window seek next" : "window seek prev");
@@ -2314,7 +2343,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         mainHandler.removeCallbacks(optimisticExpiryRunnable);
                         mainHandler.postDelayed(optimisticExpiryRunnable, 15_000);
                     }
-                    resolveQueueStream(videoId, true, true, retry -> onAdvanceResolved(
+                    resolveQueueStream(videoId, true, true, false, retry -> onAdvanceResolved(
                             entry, playableIndex, step, skipsLeft, true, gen, retry,
                             startPositionMs));
                     return;
@@ -2644,6 +2673,108 @@ public class FlutePlaybackService extends MediaSessionService {
                 : StreamUrlCache.PREFETCH_M4A_STALE_MS;
     }
 
+    /** Urgent-use age limit for a window slot (same values
+     *  StreamUrlCache.Entry.isTooOldForUrgent uses): a manual
+     *  Next/Prev must not seek into a link older than this. */
+    private static long urgentThresholdMs(String formatClass) {
+        return NewPipeAudio.FORMAT_OPUS.equals(formatClass)
+                ? StreamUrlCache.URGENT_OPUS_MAX_AGE_MS
+                : StreamUrlCache.URGENT_M4A_MAX_AGE_MS;
+    }
+
+    private static String windowItemUrl(MediaItem item) {
+        return item != null && item.localConfiguration != null
+                && item.localConfiguration.uri != null
+                ? item.localConfiguration.uri.toString() : "";
+    }
+
+    /** Record when a window item's link was minted (see
+     *  sFreshHintProofAtMs lifecycle). Called from both
+     *  toMediaItem overloads, so hints, refills, fresh-link
+     *  swaps and the current item (tomorrow's prev slot) all
+     *  carry proof. A cache-matching URL records the cache
+     *  mint time; an uncached URL (InnerTube mint / aged
+     *  fallback whose cache entry is gone) records now ONLY if
+     *  no proof exists yet — the earliest proof wins. */
+    private static void noteWindowItemAgeProof(String videoId, String url) {
+        try {
+            if (videoId == null || videoId.isEmpty()
+                    || url == null || url.isEmpty()) return;
+            String normUrl = Uri.parse(url).toString();
+            String key = videoId + "|" + normUrl;
+            long nowMs = System.currentTimeMillis();
+            long proof = nowMs;
+            StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
+            if (cached != null
+                    && Uri.parse(cached.url).toString().equals(normUrl)) {
+                proof = cached.fetchedAtMs;
+            }
+            Long existing = sFreshHintProofAtMs.get(key);
+            if (existing != null && existing <= proof) return;
+            if (sFreshHintProofAtMs.size() > 128) {
+                sFreshHintProofAtMs.entrySet().removeIf(
+                        e -> nowMs - e.getValue()
+                                >= StreamUrlCache.URGENT_M4A_MAX_AGE_MS);
+            }
+            sFreshHintProofAtMs.put(key, proof);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Mint time of a window slot's link, or 0 when unknown:
+     *  cache entry carrying the same URL first (real mint),
+     *  else the acceptance proof. */
+    private long windowItemMintedAtMs(MediaItem item) {
+        if (item == null || item.mediaId == null) return 0;
+        String videoId = videoIdOf(item.mediaId);
+        String url = windowItemUrl(item);
+        if (url.isEmpty()) return 0;
+        StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
+        if (cached != null
+                && Uri.parse(cached.url).toString().equals(url)) {
+            return cached.fetchedAtMs;
+        }
+        Long proof = sFreshHintProofAtMs.get(videoId + "|" + url);
+        return proof != null ? proof : 0;
+    }
+
+    /** Stale-slot fix (2026-12-20, Wanting You both-format 403):
+     *  the refill / match / seek checks were age-blind — a slot
+     *  holding the right mediaId with a live format counted as
+     *  correct forever, so a link prefetched 10-14 min earlier
+     *  (cache long expired, fresh-link tick gated on playing)
+     *  was seeked into and 403'd on both formats. A slot is
+     *  stale when its link's age passes the prefetch threshold
+     *  (background correctness: refill/match, opus 100s /
+     *  m4a 240s) or the urgent threshold (manual seek, opus
+     *  120s / m4a 300s). Unknown age counts as stale: every
+     *  insertion path records proof now, so an unproven slot
+     *  predates the proof or outlived it — either way its link
+     *  cannot be trusted, and the caller re-extracts instead
+     *  of gambling. Downloaded / local-file items are exempt
+     *  (bytes from disk cannot 403). */
+    private boolean isStaleWindowItem(MediaItem item, boolean forUrgentUse) {
+        if (item == null || item.mediaId == null) return false;
+        String url = windowItemUrl(item);
+        if (url.isEmpty() || url.startsWith("file:")
+                || url.startsWith("content:")) return false;
+        if (downloadedUrl(videoIdOf(item.mediaId)) != null) return false;
+        long mintedAt = windowItemMintedAtMs(item);
+        if (mintedAt <= 0) return true;
+        String cls = NewPipeAudio.formatClassOfUrl(url);
+        long limit = forUrgentUse ? urgentThresholdMs(cls)
+                : staleThresholdMs(cls);
+        return System.currentTimeMillis() - mintedAt > limit;
+    }
+
+    /** Age of a slot link in seconds for logs (-1 = unknown). */
+    private long windowItemAgeSec(MediaItem item) {
+        long mintedAt = windowItemMintedAtMs(item);
+        return mintedAt > 0
+                ? Math.max(0, (System.currentTimeMillis() - mintedAt) / 1000)
+                : -1;
+    }
+
     /** True when a resolve result is a fresh mint for refill
      *  purposes: minted by this extraction, OR a cache hit whose
      *  mint age is inside the stale threshold and postdates this
@@ -2663,13 +2794,18 @@ public class FlutePlaybackService extends MediaSessionService {
                         .videoFormatDeadMarkAtMs(videoId, formatClass);
     }
 
-    /** Acceptance-time age proof for fresh hints with no cache
+    /** Acceptance-time age proof for window items with no cache
      *  entry (InnerTube mint — its URL carries a different UA
      *  and must never enter StreamUrlCache). Key videoId|url.
-     *  Lifecycle: ON in rejectDeadHintItem when a global-only-
-     *  dead fresh hint is accepted; OFF by stale-threshold age
-     *  in isDeadWindowItem (its only reader) + prune here;
-     *  a later per-video mark also voids it there. */
+     *  Lifecycle: ON in noteWindowItemAgeProof, called from both
+     *  toMediaItem overloads at construction (cache-matching URL
+     *  records the cache mint time, never construction time; an
+     *  existing proof for the same URL is never refreshed — the
+     *  earliest proof wins, so re-sending an aged URL cannot
+     *  reset its age clock); OFF by age in isDeadWindowItem /
+     *  isStaleWindowItem (past the urgent threshold the slot is
+     *  stale with or without proof) + prune on insert; a later
+     *  per-video dead mark also voids it in isDeadWindowItem. */
     private static final java.util.Map<String, Long> sFreshHintProofAtMs =
             new java.util.HashMap<>();
 
@@ -2702,9 +2838,9 @@ public class FlutePlaybackService extends MediaSessionService {
             if (sFreshHintProofAtMs.size() > 128) {
                 sFreshHintProofAtMs.entrySet().removeIf(
                         e -> nowMs - e.getValue()
-                                >= StreamUrlCache.PREFETCH_M4A_STALE_MS);
+                                >= StreamUrlCache.URGENT_M4A_MAX_AGE_MS);
             }
-            sFreshHintProofAtMs.put(videoId + "|" + url, nowMs);
+            sFreshHintProofAtMs.put(videoId + "|" + Uri.parse(url).toString(), nowMs);
             DiagnosticsLog.log("ENGINE", "SET_" + slot
                     + " accepted fresh hint for \"" + videoId
                     + "\" (" + cls + " globally dead only, no aged"
@@ -2980,10 +3116,14 @@ public class FlutePlaybackService extends MediaSessionService {
             if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
                 return; // disarmed; READY/resume re-arms
             }
-            // Extraction only while READY + actually playing —
-            // never competing with the current load (BUFFERING)
-            // and never for a paused song (resume re-checks).
-            if (state == Player.STATE_READY && player.isPlaying()) {
+            // Extraction only while READY — never competing with
+            // the current load (BUFFERING). Paused READY counts
+            // too (stale-slot fix 2026-12-20): neighbour links
+            // age through a long pause, and gating on isPlaying
+            // meant the first Next after resume seeked into the
+            // aged slot before any tick could refresh it. One
+            // stale slot per tick, same backoff, while paused.
+            if (state == Player.STATE_READY) {
                 refreshOneStaleNeighbour();
             }
         } catch (Throwable t) {
@@ -3225,7 +3365,9 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     /** Slot already holds exactly this neighbour (or correctly
-     *  holds nothing) with a live stream format. */
+     *  holds nothing) with a live, FRESH stream link. Age-blind
+     *  matching was the Wanting You root cause: a 10-14 min old
+     *  slot link counted as correct and was never refreshed. */
     private boolean windowSlotMatches(int index, JSONObject neighbour) {
         int count = player.getMediaItemCount();
         if (neighbour == null) return index < 0 || index >= count;
@@ -3233,7 +3375,8 @@ public class FlutePlaybackService extends MediaSessionService {
         MediaItem existing = player.getMediaItemAt(index);
         return existing != null
                 && queueEntryMediaId(neighbour).equals(existing.mediaId)
-                && !isDeadWindowItem(existing);
+                && !isDeadWindowItem(existing)
+                && !isStaleWindowItem(existing, false);
     }
 
     private void refillWindowSlot(final String slot, final JSONObject entry,
@@ -3250,14 +3393,28 @@ public class FlutePlaybackService extends MediaSessionService {
         if (target >= 0 && target < player.getMediaItemCount()) {
             MediaItem existing = player.getMediaItemAt(target);
             if (existing != null && expectedId.equals(existing.mediaId)
-                    && !isDeadWindowItem(existing)) return;
+                    && !isDeadWindowItem(existing)
+                    && !isStaleWindowItem(existing, false)) return;
+            if (existing != null && expectedId.equals(existing.mediaId)
+                    && isStaleWindowItem(existing, false)) {
+                DiagnosticsLog.log("ENGINE", "window refill " + slot
+                        + " slot link stale for \""
+                        + entry.optString("title", "") + "\" (age="
+                        + windowItemAgeSec(existing)
+                        + "s) — re-extracting");
+            }
         }
         // Current still buffering: only neighbours that resolve
-        // with no extraction (download / stream-URL cache hit)
-        // fill now; the rest wait for the deferred refill.
-        if (cacheOnly && StreamUrlCache.get(videoId) == null
-                && downloadedUrl(videoId) == null) {
-            return;
+        // with no extraction (download / FRESH stream-URL cache
+        // hit) fill now; a stale cache hit would need the
+        // refresh extraction, so it waits for the deferred
+        // refill at READY like any other extraction slot.
+        if (cacheOnly && downloadedUrl(videoId) == null) {
+            StreamUrlCache.Entry cacheHit = StreamUrlCache.get(videoId);
+            if (cacheHit == null || cacheHit.isStaleForPrefetch(
+                    System.currentTimeMillis())) {
+                return;
+            }
         }
         Long failedAt = sWindowRefillFailedAt.get(expectedId);
         if (failedAt != null
@@ -3385,6 +3542,40 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (nowCurrent == null || !currentMediaId.equals(nowCurrent.mediaId)) {
                     return; // pointer moved while resolving — its refill owns the window
                 }
+                // Aged-fallback land (refresh extraction failed,
+                // aged cached link served): the slot stays stale,
+                // so without a backoff the chain refill would
+                // re-extract in a loop. Back off 60s; if the slot
+                // already holds this entry keep the old item
+                // untouched, else still land the aged link (it
+                // beats an empty slot at natural end, and the
+                // seek age gate re-extracts on a manual tap).
+                boolean agedResult = result.mintedAtMs > 0
+                        && System.currentTimeMillis() - result.mintedAtMs
+                                > staleThresholdMs(resultClass)
+                        && downloadedUrl(videoId) == null;
+                if (agedResult) {
+                    sWindowRefillFailedAt.put(expectedId,
+                            System.currentTimeMillis());
+                    int ca = player.getCurrentMediaItemIndex();
+                    int ta = "prev".equals(slot) ? ca - 1
+                            : "next".equals(slot) ? ca + 1 : ca + 2;
+                    if (ta >= 0 && ta < player.getMediaItemCount()) {
+                        MediaItem exa = player.getMediaItemAt(ta);
+                        if (exa != null
+                                && expectedId.equals(exa.mediaId)) {
+                            DiagnosticsLog.log("ENGINE", "window refill " + slot
+                                    + " refresh failed for \""
+                                    + entry.optString("title", "")
+                                    + "\" — aged slot kept, backoff 60s");
+                            return;
+                        }
+                    }
+                } else {
+                    // Fresh land clears any earlier backoff so the
+                    // next stale cycle refreshes immediately.
+                    sWindowRefillFailedAt.remove(expectedId);
+                }
                 MediaItem item = toMediaItem(result.url, entry, uaOf(result));
                 if (item == null) return;
                 int c = player.getCurrentMediaItemIndex();
@@ -3396,7 +3587,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 } else if (t >= 0 && t < player.getMediaItemCount()) {
                     MediaItem existing = player.getMediaItemAt(t);
                     if (existing != null && expectedId.equals(existing.mediaId)
-                            && !isDeadWindowItem(existing)) return;
+                            && !isDeadWindowItem(existing)
+                            && !isStaleWindowItem(existing, false)) return;
                     player.replaceMediaItem(t, item);
                 } else if (t == player.getMediaItemCount()) {
                     player.addMediaItem(item);
@@ -3488,6 +3680,14 @@ public class FlutePlaybackService extends MediaSessionService {
                 // instead of seeking into a 2004.
                 DiagnosticsLog.log("ENGINE", "advance NEXT miss: slot item format dead for "
                         + videoId + " — resolving fresh alternate");
+                return false;
+            }
+            if (s.isStaleWindowItem(next, true)) {
+                // Aged prefetched link: miss so the caller
+                // re-extracts fresh instead of seeking into a 403.
+                DiagnosticsLog.log("ENGINE", "advance NEXT miss: slot link stale for "
+                        + videoId + " (age=" + s.windowItemAgeSec(next)
+                        + "s) — resolving fresh");
                 return false;
             }
             // An explicit window seek wins over any native
@@ -3639,6 +3839,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 // fresh alternate format instead.
                 DiagnosticsLog.log("ENGINE", "advance PREV miss: slot item format dead for "
                         + videoId + " — resolving fresh alternate");
+                return false;
+            }
+            if (s.isStaleWindowItem(prev, true)) {
+                DiagnosticsLog.log("ENGINE", "advance PREV miss: slot link stale for "
+                        + videoId + " (age=" + s.windowItemAgeSec(prev)
+                        + "s) — resolving fresh");
                 return false;
             }
             s.cancelPendingLoad("window advance prev");
@@ -6040,6 +6246,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     NewPipeAudio.noteChosenFormat(vid, alt.formatClass);
                     currentUserAgent = uaOf(alt);
                     putUa(failedMediaId, uaOf(alt));
+                    noteWindowItemAgeProof(vid, alt.url);
                     MediaItem replacement = new MediaItem.Builder()
                             .setMediaId(current.mediaId)
                             .setUri(Uri.parse(alt.url))
@@ -6189,6 +6396,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // whatever UA the failed item was fetched with.
                     currentUserAgent = uaOf(result);
                     putUa(failedMediaId, uaOf(result));
+                    noteWindowItemAgeProof(vid, result.url);
                     MediaItem replacement = new MediaItem.Builder()
                             .setMediaId(current.mediaId)
                             .setUri(Uri.parse(result.url))
@@ -6947,7 +7155,8 @@ public class FlutePlaybackService extends MediaSessionService {
                                 MediaItem existing = player.getMediaItemAt(target);
                                 if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
                                         && expectedMediaId(intent).equals(existing.mediaId)
-                                        && !isDeadWindowItem(existing)) {
+                                        && !isDeadWindowItem(existing)
+                                        && !isStaleWindowItem(existing, false)) {
                                     restoreUa(expectedMediaId(intent), prevSlotUa);
                                     DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
@@ -7016,7 +7225,8 @@ public class FlutePlaybackService extends MediaSessionService {
                                 MediaItem existing = player.getMediaItemAt(target);
                                 if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
                                         && expectedMediaId(intent).equals(existing.mediaId)
-                                        && !isDeadWindowItem(existing)) {
+                                        && !isDeadWindowItem(existing)
+                                        && !isStaleWindowItem(existing, false)) {
                                     restoreUa(expectedMediaId(intent), prevSlotUa);
                                     DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
@@ -7084,7 +7294,8 @@ public class FlutePlaybackService extends MediaSessionService {
                                 // v1.8.13: instance-aware dedup, same as
                                 // SET_NEXT (see above).
                                 if (existing != null && videoId != null && expectedMediaId(intent).equals(existing.mediaId)
-                                        && !isDeadWindowItem(existing)) {
+                                        && !isDeadWindowItem(existing)
+                                        && !isStaleWindowItem(existing, false)) {
                                     restoreUa(expectedMediaId(intent), prevSlotUa);
                                     DiagnosticsLog.log("ENGINE", "SET_PREV skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
                                     break;
@@ -7245,6 +7456,9 @@ public class FlutePlaybackService extends MediaSessionService {
         // transition time (see sUserAgentByMediaId).
         String itemUa = intent.getStringExtra(EXTRA_USER_AGENT);
         putUa(expectedMediaId(intent), itemUa);
+        // Stale-slot fix: age proof for the slot this item lands
+        // in (cache mint time when the URL is cached, else now).
+        noteWindowItemAgeProof(intent.getStringExtra(EXTRA_VIDEO_ID), url);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .setTitle(intent.getStringExtra(EXTRA_TITLE))
                 .setArtist(intent.getStringExtra(EXTRA_ARTIST));
@@ -7346,6 +7560,7 @@ public class FlutePlaybackService extends MediaSessionService {
         String instanceId = entry.optString("instanceId", "");
         putUa(instanceId.isEmpty() ? videoId : videoId + "#" + instanceId,
                 userAgent);
+        noteWindowItemAgeProof(videoId, url);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .setTitle(entry.optString("title", ""))
                 .setArtist(entry.optString("artist", ""));
