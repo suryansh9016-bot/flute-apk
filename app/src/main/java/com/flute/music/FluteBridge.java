@@ -3223,19 +3223,27 @@ public class FluteBridge {
      */
     @JavascriptInterface
     public void keepAliveStart(String title, String artist) {
-        DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title + "\" (YT engine)");
+        DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title
+                + "\" (YT engine, unified card)");
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(() -> a.keepAliveStart(title, artist));
+        if (a != null) a.runOnUiThread(() -> a.keepAliveStart(title, artist));
+        else FlutePlaybackService.startWebEngine(
+                appContext, title, artist, "", 0);
     }
 
     /** v1.4: artwork + duration so the media card shows the cover. */
     @JavascriptInterface
     public void keepAliveStart(String title, String artist, String artworkUrl, long durationMs) {
-        DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title + "\" (YT engine)");
+        DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title
+                + "\" (YT engine, unified card)");
         MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(() -> a.keepAliveStart(title, artist, artworkUrl, durationMs));
+        if (a != null) {
+            a.runOnUiThread(() -> a.keepAliveStart(
+                    title, artist, artworkUrl, durationMs));
+        } else {
+            FlutePlaybackService.startWebEngine(
+                    appContext, title, artist, artworkUrl, durationMs);
+        }
     }
 
     /** v1.4: pause (false) / resume (true) without killing the service,
@@ -3248,7 +3256,7 @@ public class FluteBridge {
         DiagnosticsLog.log("NOTIFY", "keepAliveState " + (playing ? "PLAYING" : "paused"));
         MainActivity a = activityRef.get();
         if (a != null) a.runOnUiThread(() -> a.keepAliveState(playing));
-        else KeepAliveService.updateState(appContext, playing);
+        else FlutePlaybackService.startWebEngineState(appContext, playing);
     }
 
     @JavascriptInterface
@@ -3256,6 +3264,6 @@ public class FluteBridge {
         DiagnosticsLog.log("NOTIFY", "keepAliveStop");
         MainActivity a = activityRef.get();
         if (a != null) a.runOnUiThread(a::keepAliveStop);
-        else KeepAliveService.stop(appContext);
+        else FlutePlaybackService.startWebEngineStop(appContext);
     }
 }

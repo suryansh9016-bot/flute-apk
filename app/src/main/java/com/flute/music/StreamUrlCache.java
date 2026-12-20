@@ -22,7 +22,7 @@ import java.util.Map;
  * own expire= guard is safely inside that. Each entry also
  * carries the User-Agent its URL was fetched with ("" = NewPipe's
  * Chrome UA = FlutePlaybackService.DEFAULT_UA; InnerTube
- * fast-path entries carry the ANDROID_VR/TVHTML5 UA) so a cached
+ * fast-path entries carry the InnerTube client UA) so a cached
  * URL is always played with the UA it was fetched with — a
  * mismatched UA is a CDN 403 (ExoPlayer 2004). LRU-capped at
  * 50 entries so a long session can't grow it unboundedly.

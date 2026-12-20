@@ -17,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
@@ -107,6 +108,16 @@ public class FlutePlaybackService extends MediaSessionService {
      *  is ACTION_STOP = pause-and-keep (2026-12-16 requirement:
      *  controls never turn off while the app is running). */
     public static final String ACTION_HARD_STOP = "com.flute.music.HARD_STOP";
+    /** Unified web-engine mode (2026-12-20): YT iframe fallback /
+     *  downloaded WebView playback uses THIS service, session,
+     *  channel and notification id. ExoPlayer is paused silently;
+     *  it is never released/cleared and no second card is posted. */
+    public static final String ACTION_WEB_ENGINE_START =
+            "com.flute.music.WEB_ENGINE_START";
+    public static final String ACTION_WEB_ENGINE_STATE =
+            "com.flute.music.WEB_ENGINE_STATE";
+    public static final String ACTION_WEB_ENGINE_STOP =
+            "com.flute.music.WEB_ENGINE_STOP";
 
     public static final String EXTRA_URL = "url";
     /** v1.8.5: with a SET_NEXT / SET_PREV intent — drop that slot's
@@ -130,6 +141,8 @@ public class FlutePlaybackService extends MediaSessionService {
      *  videoIdOf). */
     public static final String EXTRA_INSTANCE_ID = "instanceId";
     public static final String EXTRA_POSITION_MS = "positionMs";
+    public static final String EXTRA_DURATION_MS = "durationMs";
+    public static final String EXTRA_PLAYING = "playing";
 
     /** v1.8.13: split a "videoId#instanceId" mediaId back into its
      *  parts. Bare videoIds (old APKs, ACTION_PLAY items) pass
@@ -241,6 +254,300 @@ public class FlutePlaybackService extends MediaSessionService {
         return sNativePlaying;
     }
 
+    // ---- Unified web-engine notification mode ----
+    // ON: keepAliveStart from the web (YT fallback/downloaded).
+    // OFF: a native item actually lands (ACTION_PLAY, advance,
+    // window seek, restart/resumption), hard stop, task removal
+    // or destroy. Soft web stop only flips playing=false; the
+    // same Media3 card/session/foreground service stay up.
+    // Readers: SessionPlayer, notification provider, transport
+    // routing, foreground hold and FluteActionReceiver.
+    private static volatile boolean sWebEngineActive = false;
+    private static volatile boolean sWebEnginePlaying = false;
+    private String webEngineTitle = "";
+    private String webEngineArtist = "";
+    private String webEngineArtworkUrl = "";
+    private long webEngineDurationMs = 0;
+    private long webEnginePositionBaseMs = 0;
+    private long webEnginePositionUpdatedAtMs = 0;
+    private MediaMetadata webEngineMetadata = null;
+    private PowerManager.WakeLock webEngineWakeLock = null;
+    private long webEngineWakeLockAcquiredAtMs = 0;
+    private static final String KEY_WEB_ACTIVE = "web_engine_active";
+    private static final String KEY_WEB_TITLE = "web_engine_title";
+    private static final String KEY_WEB_ARTIST = "web_engine_artist";
+    private static final String KEY_WEB_ARTWORK = "web_engine_artwork";
+    private static final String KEY_WEB_DURATION = "web_engine_duration_ms";
+
+    public static boolean isWebEngineActive() {
+        return sWebEngineActive;
+    }
+
+    public static boolean isWebEnginePlaying() {
+        return sWebEngineActive && sWebEnginePlaying;
+    }
+
+    @Nullable
+    MediaMetadata webEngineMetadata() {
+        return sWebEngineActive ? webEngineMetadata : null;
+    }
+
+    long webEnginePositionMs() {
+        long pos = webEnginePositionBaseMs;
+        if (sWebEnginePlaying && webEnginePositionUpdatedAtMs > 0) {
+            pos += Math.max(0,
+                    System.currentTimeMillis() - webEnginePositionUpdatedAtMs);
+        }
+        if (webEngineDurationMs > 0) {
+            pos = Math.min(pos, webEngineDurationMs);
+        }
+        return Math.max(0, pos);
+    }
+
+    long cardPlaybackStartTimeMs() {
+        if (!isWebEnginePlaying()) return C.TIME_UNSET;
+        return System.currentTimeMillis() - webEnginePositionMs();
+    }
+
+    private final Runnable webEngineWakeRenewRunnable = () -> {
+        try {
+            if (!isWebEnginePlaying()) return;
+            if (webEngineWakeLock == null || !webEngineWakeLock.isHeld()
+                    || System.currentTimeMillis()
+                            - webEngineWakeLockAcquiredAtMs
+                            > 3 * 60 * 60 * 1000L) {
+                releaseWebEngineWakeLock(false);
+                acquireWebEngineWakeLock();
+            } else {
+                mainHandler.removeCallbacks(webEngineWakeRenewRunnable);
+                mainHandler.postDelayed(webEngineWakeRenewRunnable,
+                        30 * 60 * 1000L);
+            }
+        } catch (Throwable ignored) {
+        }
+    };
+
+    private void acquireWebEngineWakeLock() {
+        try {
+            if (webEngineWakeLock == null) {
+                PowerManager pm = getSystemService(PowerManager.class);
+                if (pm != null) {
+                    webEngineWakeLock = pm.newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK,
+                            "Flute::UnifiedWebEngine");
+                    webEngineWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (webEngineWakeLock != null
+                    && !webEngineWakeLock.isHeld()) {
+                // Bounded like the old KeepAlive lock; the renew
+                // runnable re-acquires before the 4h expiry while
+                // web audio is still playing.
+                webEngineWakeLock.acquire(4 * 60 * 60 * 1000L);
+                webEngineWakeLockAcquiredAtMs =
+                        System.currentTimeMillis();
+            }
+            mainHandler.removeCallbacks(webEngineWakeRenewRunnable);
+            mainHandler.postDelayed(webEngineWakeRenewRunnable,
+                    30 * 60 * 1000L);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void releaseWebEngineWakeLock(boolean cancelRenew) {
+        try {
+            if (cancelRenew) {
+                mainHandler.removeCallbacks(webEngineWakeRenewRunnable);
+            }
+            webEngineWakeLockAcquiredAtMs = 0;
+            if (webEngineWakeLock != null
+                    && webEngineWakeLock.isHeld()) {
+                webEngineWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistWebEngineCard() {
+        try {
+            getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_WEB_ACTIVE, true)
+                    .putString(KEY_WEB_TITLE, webEngineTitle)
+                    .putString(KEY_WEB_ARTIST, webEngineArtist)
+                    .putString(KEY_WEB_ARTWORK, webEngineArtworkUrl)
+                    .putLong(KEY_WEB_DURATION, webEngineDurationMs)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void clearPersistedWebEngineCard() {
+        try {
+            getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_WEB_ACTIVE, false)
+                    .remove(KEY_WEB_TITLE)
+                    .remove(KEY_WEB_ARTIST)
+                    .remove(KEY_WEB_ARTWORK)
+                    .remove(KEY_WEB_DURATION)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private MediaMetadata buildWebEngineMetadata() {
+        MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                .setTitle(webEngineTitle.isEmpty() ? "Flute" : webEngineTitle)
+                .setArtist(webEngineArtist);
+        if (!webEngineArtworkUrl.isEmpty()) {
+            meta.setArtworkUri(Uri.parse(webEngineArtworkUrl));
+        }
+        if (webEngineDurationMs > 0) {
+            meta.setDurationMs(webEngineDurationMs);
+        }
+        return meta.build();
+    }
+
+    /** Enter/update web-engine mode without tearing down the
+     *  player, session, foreground service or card. Main thread. */
+    private void enterWebEngine(String title, String artist,
+                                String artworkUrl, long durationMs,
+                                boolean playing) {
+        try {
+            try { buildPlayer(null); } catch (Throwable ignored) {}
+            String nextTitle = title != null && !title.isEmpty()
+                    ? title : "Flute";
+            boolean sameTrack = sWebEngineActive
+                    && nextTitle.equals(webEngineTitle);
+            long now = System.currentTimeMillis();
+            if (!sameTrack) {
+                webEnginePositionBaseMs = 0;
+            } else if (sWebEnginePlaying) {
+                webEnginePositionBaseMs = webEnginePositionMs();
+            }
+            webEngineTitle = nextTitle;
+            webEngineArtist = artist != null ? artist : "";
+            webEngineArtworkUrl = artworkUrl != null ? artworkUrl : "";
+            if (durationMs > 0) webEngineDurationMs = durationMs;
+            else if (!sameTrack) webEngineDurationMs = 0;
+            webEngineMetadata = buildWebEngineMetadata();
+            webEnginePositionUpdatedAtMs = now;
+            sWebEngineActive = true;
+            sWebEnginePlaying = playing;
+            sNativePlaying = false;
+            persistPlaybackIntent(false, false, 0);
+            persistWebEngineCard();
+            // A late native advance/retry must not fight the web
+            // audio. Cancelling the load is not a teardown: the
+            // player/session/card all stay exactly where they are.
+            cancelErrorRetry("web engine fallback");
+            cancelPendingLoad("web engine fallback");
+            clearOptimisticCard();
+            try { disarmStallWatchdog(false); } catch (Throwable ignored) {}
+            try { disarmFreshLinkRefresh(); } catch (Throwable ignored) {}
+            if (player != null) {
+                try { player.pause(); } catch (Throwable ignored) {}
+                if (player.getCurrentMediaItem() == null) {
+                    // Media3 will not post a card for an empty
+                    // timeline. This metadata-only placeholder is
+                    // never prepared/played; SessionPlayer feeds
+                    // the real web state to the one session.
+                    MediaItem placeholder = new MediaItem.Builder()
+                            .setMediaId("flute-web-engine")
+                            .setMediaMetadata(webEngineMetadata)
+                            .build();
+                    player.setMediaItem(placeholder);
+                    player.pause();
+                }
+            }
+            if (playing) acquireWebEngineWakeLock();
+            else releaseWebEngineWakeLock(true);
+            updateCustomLayout(playing);
+            schedulePausedForegroundHold(true);
+            DiagnosticsLog.log("NOTIFY",
+                    "unified media card — web engine \"" + webEngineTitle
+                    + "\" " + (playing ? "PLAYING" : "paused")
+                    + " on flute_media_playback_v2 id=1001"
+                    + " (same session, no channel swap)");
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIFY",
+                    "unified web-engine card failed: " + t);
+        }
+    }
+
+    private void setWebEnginePlaying(boolean playing, boolean softStop) {
+        if (!sWebEngineActive) {
+            // State/stop can arrive after a process restart before
+            // the start intent: restore the persisted card paused
+            // rather than starting a second service/card.
+            if (!restorePersistedWebEngineCard()) return;
+        }
+        webEnginePositionBaseMs = webEnginePositionMs();
+        webEnginePositionUpdatedAtMs = System.currentTimeMillis();
+        sWebEnginePlaying = playing;
+        sNativePlaying = false;
+        if (player != null) {
+            try { player.pause(); } catch (Throwable ignored) {}
+        }
+        if (playing) acquireWebEngineWakeLock();
+        else releaseWebEngineWakeLock(true);
+        updateCustomLayout(playing);
+        schedulePausedForegroundHold(true);
+        DiagnosticsLog.log("NOTIFY",
+                "unified media card updated ("
+                + (playing ? "PLAYING" : "paused")
+                + ") — same session/channel"
+                + (softStop ? ", soft stop kept card" : ""));
+    }
+
+    /** Native audio is landing: web mode ends, same card/session
+     *  immediately starts describing the native item. */
+    private void clearWebEngineMode(String reason) {
+        if (!sWebEngineActive) return;
+        sWebEngineActive = false;
+        sWebEnginePlaying = false;
+        releaseWebEngineWakeLock(true);
+        clearPersistedWebEngineCard();
+        DiagnosticsLog.log("NOTIFY",
+                "unified media card — native engine resumed ("
+                + reason + "), same session/channel");
+    }
+
+    private boolean restorePersistedWebEngineCard() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(
+                    NATIVE_QUEUE_PREFS, MODE_PRIVATE);
+            if (!prefs.getBoolean(KEY_WEB_ACTIVE, false)
+                    || persistedNativeActive()) return false;
+            enterWebEngine(
+                    prefs.getString(KEY_WEB_TITLE, "Flute"),
+                    prefs.getString(KEY_WEB_ARTIST, ""),
+                    prefs.getString(KEY_WEB_ARTWORK, ""),
+                    prefs.getLong(KEY_WEB_DURATION, 0),
+                    false);
+            return sWebEngineActive;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean persistedWebEngineActive() {
+        try {
+            return getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                    .getBoolean(KEY_WEB_ACTIVE, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void routeWebTransport(String cmd) {
+        DiagnosticsLog.log("NOTIF",
+                "unified web-engine transport " + cmd
+                + " -> web queue (same card/session)");
+        MainActivity a = MainActivity.getCurrent();
+        if (a != null) a.onNotificationAction(cmd);
+        else queueWebCommandAndRelaunch(getApplicationContext(), cmd);
+    }
+
     // ---- Disconnect audit (2026-12-16): paused foreground hold +
     // restart restore. Media3 1.4.1's MediaNotificationManager only
     // runs the service in the foreground while playWhenReady &&
@@ -287,6 +594,10 @@ public class FlutePlaybackService extends MediaSessionService {
         if (notification == null) return;
         lastMediaNotification = notification;
         try {
+            if (sWebEngineActive) {
+                schedulePausedForegroundHold(false);
+                return;
+            }
             if (!sNativePlaying || player == null
                     || player.getCurrentMediaItem() == null) return;
             int state = player.getPlaybackState();
@@ -349,12 +660,18 @@ public class FlutePlaybackService extends MediaSessionService {
 
     private void runPausedForegroundHold(boolean repost, boolean armVerify) {
         try {
-            if (sInstance != this || !sNativePlaying || player == null
-                    || player.getCurrentMediaItem() == null) {
+            if (sInstance != this || player == null
+                    || (!sWebEngineActive
+                            && (!sNativePlaying
+                                    || player.getCurrentMediaItem() == null))) {
                 return;
             }
             int state = player.getPlaybackState();
-            boolean media3Foreground = player.getPlayWhenReady()
+            // In web mode ExoPlayer is deliberately paused, so
+            // Media3 may demote even though web audio is playing.
+            // Re-promote with the exact same card instead.
+            boolean media3Foreground = !sWebEngineActive
+                    && player.getPlayWhenReady()
                     && (state == Player.STATE_READY
                             || state == Player.STATE_BUFFERING);
             if (media3Foreground) return; // Media3 owns foreground now
@@ -659,6 +976,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (item == null) return;
                     sCurrentVideoId = videoId;
                     currentUserAgent = uaOf(result);
+                    clearWebEngineMode("native restart restore");
+                    sNativePlaying = true;
                     player.setMediaItem(item, Math.max(0, positionMs));
                     player.pause();
                     player.prepare();
@@ -880,7 +1199,6 @@ public class FlutePlaybackService extends MediaSessionService {
                                 .build(),
                         /* handleAudioFocus= */ !on);
             }
-            if (on) KeepAliveService.abandonFocusIfRunning();
             DiagnosticsLog.log("FOCUS", "parallel play " + (on
                     ? "ON — no focus request, no pause/duck for other apps"
                     : "OFF — normal audio focus handling"));
@@ -929,7 +1247,7 @@ public class FlutePlaybackService extends MediaSessionService {
     /** v1.9.46: notification heart colour — web syncs whether the
      *  current song is liked / in its source playlist; red heart
      *  when true, white otherwise. Read by buildCustomLayout and
-     *  KeepAliveService's media notification.
+     *  the unified media notification.
      *  v1.9.47: a lone boolean went stale whenever the WebView was
      *  dead (notification Next / auto-advance / service restart kept
      *  the PREVIOUS song's heart). Web now also syncs the full set
@@ -999,13 +1317,12 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private static void refreshHeartNotifications(Context ctx) {
+        // One card/session for native and web-engine playback:
+        // refreshing the Media3 layout is the only heart path.
         FlutePlaybackService s = sInstance;
         if (s != null) {
             try { s.updateCustomLayout(s.showPauseIcon()); }
             catch (Throwable ignored) {}
-        }
-        if (ctx != null) {
-            try { KeepAliveService.refreshHeart(ctx); } catch (Throwable ignored) {}
         }
     }
 
@@ -2089,6 +2406,9 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             MediaMetadata opt = optimisticCardMetadata();
             if (opt != null && opt.title != null) return opt.title.toString();
+            if (sWebEngineActive && !webEngineTitle.isEmpty()) {
+                return webEngineTitle;
+            }
             if (player != null) {
                 MediaMetadata real = player.getMediaMetadata();
                 if (real != null && real.title != null) {
@@ -2152,6 +2472,8 @@ public class FlutePlaybackService extends MediaSessionService {
             // Latest tap wins over a pending advance / radio refill.
             clearOptimisticCard();
             cancelPendingLoad(step > 0 ? "window seek next" : "window seek prev");
+            clearWebEngineMode("native window seek");
+            sNativePlaying = true;
             if (step > 0) player.seekToNextMediaItem();
             else player.seekToPreviousMediaItem();
             player.play();
@@ -2233,8 +2555,9 @@ public class FlutePlaybackService extends MediaSessionService {
         // restore) supersedes any 2004 retry still extracting.
         cancelErrorRetry("queue play");
         // Any native queue play makes native the active engine
-        // (restart restore / foreground hold guards read this).
-        sNativePlaying = true;
+        // once it lands. While resolving over web audio, web
+        // mode remains authoritative until onAdvanceResolved.
+        sNativePlaying = !sWebEngineActive;
         if (player == null) {
             if (sInstance != this) return; // destroyed service
             // A failed onCreate build must not strand every later
@@ -2396,6 +2719,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 persistNativeQueueLocked(getApplicationContext());
             }
             sCurrentVideoId = videoId;
+            clearWebEngineMode("native advance landed");
+            sNativePlaying = true;
             // The old song ended while this advance was resolving
             // and the window (or a web advance) already started
             // this song — reloading it as a singleton would
@@ -2911,6 +3236,11 @@ public class FlutePlaybackService extends MediaSessionService {
     };
 
     private void refillWindowFromQueue(String reason) {
+        // Web audio owns playback in unified mode; neighbour
+        // extraction would compete with the fallback/network
+        // retry. Native landing clears web mode first, then the
+        // normal +1/+2 refill resumes unchanged.
+        if (sWebEngineActive) return;
         try {
             // R1: "window seek+next" contains "+" — the old
             // !contains("+") gate never deferred the common fast
@@ -3694,6 +4024,8 @@ public class FlutePlaybackService extends MediaSessionService {
             // advance / radio refill still resolving — otherwise
             // its callback lands afterwards and reloads/skips.
             s.cancelPendingLoad("window advance next");
+            s.clearWebEngineMode("native window advance next");
+            sNativePlaying = true;
             s.player.seekToNextMediaItem();
             s.player.play();
             s.updateCustomLayout(true);
@@ -3715,7 +4047,7 @@ public class FlutePlaybackService extends MediaSessionService {
     public static org.json.JSONObject getCurrentStateJson() {
         try {
             FlutePlaybackService s = sInstance;
-            if (s != null && s.player != null) {
+            if (s != null && s.player != null && !sWebEngineActive) {
                 MediaItem item = s.player.getCurrentMediaItem();
                 if (item != null) {
                     org.json.JSONObject out = new org.json.JSONObject();
@@ -3848,6 +4180,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 return false;
             }
             s.cancelPendingLoad("window advance prev");
+            s.clearWebEngineMode("native window advance prev");
+            sNativePlaying = true;
             s.player.seekToPreviousMediaItem();
             s.player.play();
             s.updateCustomLayout(true);
@@ -3990,12 +4324,25 @@ public class FlutePlaybackService extends MediaSessionService {
                 // transient placeholder still satisfies the
                 // startForegroundService deadline; cleanup removes
                 // it and stops this service seconds later.
+                if (sWebEngineActive || persistedWebEngineActive()) {
+                    // Web engine owns the card; headphone Play is
+                    // routed to the web by the session callback.
+                    // Do not schedule resurrection cleanup — it
+                    // would stop the unified foreground service.
+                    if (!sWebEngineActive) restorePersistedWebEngineCard();
+                    schedulePausedForegroundHold(true);
+                    DiagnosticsLog.log("NOTIF",
+                            "playback resumption refused — unified web engine owns card");
+                    future.setException(new UnsupportedOperationException(
+                            "web engine owns playback"));
+                    return future;
+                }
                 if (!sNativePlaying && !persistedNativeActive()) {
                     promoteResurrectionForeground(true);
                     mainHandler.removeCallbacks(resurrectionCleanupRunnable);
                     mainHandler.postDelayed(resurrectionCleanupRunnable, 4000);
                     DiagnosticsLog.log("NOTIF",
-                            "playback resumption refused — native not active (swipe-away/hard stop/KeepAlive)");
+                            "playback resumption refused — native not active (swipe-away/hard stop/web engine)");
                     future.setException(new UnsupportedOperationException(
                             "native playback not active"));
                     return future;
@@ -4025,6 +4372,8 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                         sCurrentVideoId = videoId;
                         currentUserAgent = uaOf(result);
+                        clearWebEngineMode("native playback resumption");
+                        sNativePlaying = true;
                         future.set(new MediaSession.MediaItemsWithStartPosition(
                                 Collections.singletonList(item), 0,
                                 persistedPositionMs()));
@@ -4086,6 +4435,55 @@ public class FlutePlaybackService extends MediaSessionService {
         public int onPlayerCommandRequest(
                 MediaSession session, MediaSession.ControllerInfo controller,
                 int playerCommand) {
+            // Unified web-engine mode: the session/card are the
+            // native ones, but the web queue owns the audio
+            // (YT fallback/downloaded). Intercept before the
+            // paused ExoPlayer item can act, route to the web,
+            // and deny the player command so exactly one advance
+            // happens. Web Next tries native first; when native
+            // lands it clears web mode on this same card.
+            if (sWebEngineActive) {
+                if (playerCommand == Player.COMMAND_SEEK_TO_NEXT
+                        || playerCommand
+                                == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
+                    DiagnosticsLog.log("NOTIF",
+                            "session next click (headphone/system) "
+                            + DiagnosticsLog.clickSurface(
+                                    FlutePlaybackService.this));
+                    routeWebTransport("next");
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
+                if (playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS
+                        || playerCommand
+                                == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
+                    DiagnosticsLog.log("NOTIF",
+                            "session prev click (headphone/system) "
+                            + DiagnosticsLog.clickSurface(
+                                    FlutePlaybackService.this));
+                    routeWebTransport("prev");
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
+                if (playerCommand == Player.COMMAND_PLAY_PAUSE) {
+                    DiagnosticsLog.log("NOTIF",
+                            "session play/pause click (headphone/system) "
+                            + DiagnosticsLog.clickSurface(
+                                    FlutePlaybackService.this));
+                    routeWebTransport("toggle");
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
+                if (playerCommand == Player.COMMAND_STOP) {
+                    DiagnosticsLog.log("NOTIF",
+                            "session stop click (headphone/system) "
+                            + DiagnosticsLog.clickSurface(
+                                    FlutePlaybackService.this));
+                    if (sWebEnginePlaying) routeWebTransport("toggle");
+                    else {
+                        setWebEnginePlaying(false, true);
+                        schedulePausedForegroundHold(true);
+                    }
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
+                }
+            }
             // Audit fix: transport command into an EMPTY player
             // while native is not the active engine (recents
             // swipe-away / hard stop cleared the persisted intent,
@@ -4316,6 +4714,7 @@ public class FlutePlaybackService extends MediaSessionService {
      */
     boolean showPauseIcon() {
         try {
+            if (sWebEngineActive) return sWebEnginePlaying;
             if (player == null || !player.getPlayWhenReady()) return false;
             int state = player.getPlaybackState();
             return state == Player.STATE_READY
@@ -4359,8 +4758,7 @@ public class FlutePlaybackService extends MediaSessionService {
         return layout;
     }
 
-    /** v1.7.7: tap the notification body -> open the app. Same flags as
-     *  KeepAliveService.contentPendingIntent (whose tap works). */
+    /** v1.7.7: tap the notification body -> open the app. */
     private PendingIntent sessionActivityPendingIntent() {
         Intent openApp = new Intent(this, MainActivity.class)
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -4382,6 +4780,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                 .add(Player.COMMAND_SEEK_TO_PREVIOUS)
                 .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                .add(Player.COMMAND_PLAY_PAUSE)
+                .add(Player.COMMAND_STOP)
+                .add(Player.COMMAND_GET_METADATA)
+                .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
                 .build();
     }
 
@@ -4407,11 +4809,103 @@ public class FlutePlaybackService extends MediaSessionService {
             return augmentedPlayerCommands(super.getAvailableCommands());
         }
 
+        // Web-engine state feed: one session describes whichever
+        // engine is sounding. ExoPlayer itself stays paused and
+        // untouched underneath during YT/downloaded playback.
+        @Override
+        public MediaMetadata getMediaMetadata() {
+            MediaMetadata web = webEngineMetadata();
+            return web != null ? web : super.getMediaMetadata();
+        }
+
+        @Override
+        public boolean isPlaying() {
+            return sWebEngineActive
+                    ? sWebEnginePlaying : super.isPlaying();
+        }
+
+        @Override
+        public boolean getPlayWhenReady() {
+            return sWebEngineActive
+                    ? sWebEnginePlaying : super.getPlayWhenReady();
+        }
+
+        @Override
+        public int getPlaybackState() {
+            return sWebEngineActive
+                    ? Player.STATE_READY : super.getPlaybackState();
+        }
+
+        @Override
+        public long getDuration() {
+            if (sWebEngineActive) {
+                return webEngineDurationMs > 0
+                        ? webEngineDurationMs : C.TIME_UNSET;
+            }
+            return super.getDuration();
+        }
+
+        @Override
+        public long getCurrentPosition() {
+            return sWebEngineActive
+                    ? webEnginePositionMs() : super.getCurrentPosition();
+        }
+
+        @Override
+        public long getContentPosition() {
+            return sWebEngineActive
+                    ? webEnginePositionMs() : super.getContentPosition();
+        }
+
+        @Override
+        public long getBufferedPosition() {
+            return sWebEngineActive
+                    ? webEnginePositionMs() : super.getBufferedPosition();
+        }
+
+        @Override
+        public void play() {
+            if (sWebEngineActive) {
+                if (!sWebEnginePlaying) routeWebTransport("toggle");
+                return;
+            }
+            super.play();
+        }
+
+        @Override
+        public void pause() {
+            if (sWebEngineActive) {
+                if (sWebEnginePlaying) routeWebTransport("toggle");
+                return;
+            }
+            super.pause();
+        }
+
+        @Override
+        public void seekTo(long positionMs) {
+            // No web seek command exists on this surface; never
+            // seek the paused native item under a web card.
+            if (!sWebEngineActive) super.seekTo(positionMs);
+        }
+
+        @Override
+        public void seekTo(int mediaItemIndex, long positionMs) {
+            if (!sWebEngineActive) {
+                super.seekTo(mediaItemIndex, positionMs);
+            }
+        }
+
         /** A controller/system STOP (notification delete/cancel
          *  intent, headset stop) must never kill the session while
          *  the app runs — pause instead, card stays. */
         @Override
         public void stop() {
+            if (sWebEngineActive) {
+                if (sWebEnginePlaying) routeWebTransport("toggle");
+                else setWebEnginePlaying(false, true);
+                schedulePausedForegroundHold(true);
+                return;
+            }
             pause();
             persistPlaybackIntentFromPlayer();
             schedulePausedForegroundHold(true);
@@ -4435,6 +4929,11 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Player.Listener layoutListener = new Player.Listener() {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
+            if (sWebEngineActive) {
+                updateCustomLayout(sWebEnginePlaying);
+                schedulePausedForegroundHold(false);
+                return;
+            }
             updateCustomLayout(showPauseIcon());
             persistPlaybackIntentFromPlayer();
             // Fresh-link prefetch: resume after a long pause
@@ -4469,6 +4968,11 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            if (sWebEngineActive) {
+                updateCustomLayout(sWebEnginePlaying);
+                schedulePausedForegroundHold(false);
+                return;
+            }
             persistPlaybackIntentFromPlayer();
             // Pause/play while BUFFERING fires no
             // onIsPlayingChanged (isPlaying stays false), so the
@@ -4571,7 +5075,8 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Runnable stallWatchdogRunnable = new Runnable() {
         @Override public void run() {
             try {
-                if (sInstance != FlutePlaybackService.this || player == null
+                if (sWebEngineActive
+                        || sInstance != FlutePlaybackService.this || player == null
                         || player.getPlaybackState() != Player.STATE_BUFFERING
                         || !player.getPlayWhenReady()
                         || player.getCurrentMediaItem() == null) {
@@ -4788,6 +5293,12 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Player.Listener playbackStateListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
+            if (sWebEngineActive) {
+                // Paused native/placeholder events must not
+                // auto-advance, refill or demote the web card.
+                schedulePausedForegroundHold(false);
+                return;
+            }
             if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
                 disarmStallWatchdog(false);
                 disarmFreshLinkRefresh();
@@ -4926,6 +5437,12 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
+            if (sWebEngineActive) {
+                // Placeholder/retained native item transition:
+                // web metadata and queue pointer stay authoritative.
+                schedulePausedForegroundHold(false);
+                return;
+            }
             // Real item is current now — its own metadata wins.
             clearOptimisticCard();
             String id = mediaItem != null && mediaItem.mediaId != null
@@ -5230,6 +5747,7 @@ public class FlutePlaybackService extends MediaSessionService {
      * callback, exactly like FluteBridge.innerTubeSimilar.
      */
     private boolean tryNativeRadioRefill() {
+        if (sWebEngineActive) return false;
         final String seedVideoId;
         final String seedInstanceId;
         final int seedIndex;
@@ -5440,6 +5958,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 boolean restartPlaying = player.getPlayWhenReady()
                         || player.getPlaybackState() == Player.STATE_ENDED;
                 noteErrorRetrySeek(player.getCurrentMediaItem().mediaId, 0);
+                clearWebEngineMode("native restart");
+                sNativePlaying = true;
                 player.seekTo(0);
                 if (restartPlaying) player.play();
                 DiagnosticsLog.log("NOTIF", surface + " -> restart (repeat-" + sRepeatModeName + ")");
@@ -5801,6 +6321,15 @@ public class FlutePlaybackService extends MediaSessionService {
     boolean handleNotificationAction(String action) {
         DiagnosticsLog.log("NOTIF", "notification action received: " + action
                 + " " + DiagnosticsLog.clickSurface(getApplicationContext()));
+        if (sWebEngineActive
+                && (CUSTOM_ACTION_NEXT.equals(action)
+                        || CUSTOM_ACTION_PREV.equals(action)
+                        || CUSTOM_ACTION_TOGGLE.equals(action))) {
+            routeWebTransport(CUSTOM_ACTION_NEXT.equals(action) ? "next"
+                    : CUSTOM_ACTION_PREV.equals(action) ? "prev"
+                    : "toggle");
+            return true;
+        }
         // A transport tap makes native the active engine again
         // (e.g. card restored after a kill): foreground-hold and
         // restart-restore guards read this flag.
@@ -6530,6 +7059,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *  player is never skipped over — the user paused; the error
      *  surfaces on their next Play. */
     private void handleTerminalError(String detail) {
+        if (sWebEngineActive) return;
         if (MainActivity.getCurrent() != null) {
             sendNativeErrorToWeb(detail);
             return;
@@ -6573,6 +7103,13 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Player.Listener playerErrorListener = new Player.Listener() {
         @Override
         public void onPlayerError(PlaybackException error) {
+            if (sWebEngineActive) {
+                DiagnosticsLog.log("ERROR",
+                        "paused native error ignored in web-engine mode: "
+                        + error.errorCode);
+                schedulePausedForegroundHold(true);
+                return;
+            }
             String msg = error.getMessage() != null ? error.getMessage() : "playback error";
             String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
                     .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
@@ -6673,8 +7210,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 boolean resumeLoaded = ACTION_RESUME.equals(action)
                         && svc != null && svc.player != null
                         && svc.player.getCurrentMediaItem() != null;
+                boolean webEngineAction = ACTION_WEB_ENGINE_START.equals(action)
+                        || ACTION_WEB_ENGINE_STATE.equals(action)
+                        || ACTION_WEB_ENGINE_STOP.equals(action);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                        && (ACTION_PLAY.equals(action) || resumeLoaded)) {
+                        && (ACTION_PLAY.equals(action) || resumeLoaded
+                                || webEngineAction)) {
                     ctx.startForegroundService(i);
                     DiagnosticsLog.log("NOTIF",
                             "background start recovered via foreground service: "
@@ -6822,9 +7363,37 @@ public class FlutePlaybackService extends MediaSessionService {
 
     /** Engine-switch teardown (see ACTION_HARD_STOP). */
     public static void startHardStop(Context ctx) {
-        if (!sNativePlaying && sPendingAdvanceIndex < 0) return;
+        if (!sNativePlaying && !sWebEngineActive
+                && sPendingAdvanceIndex < 0) return;
         safeStartService(ctx,
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_HARD_STOP));
+    }
+
+    /** Web-engine fallback/downloaded playback: same service,
+     *  session, channel and notification id as native. */
+    public static void startWebEngine(Context ctx, String title,
+                                      String artist, String artworkUrl,
+                                      long durationMs) {
+        Intent i = new Intent(ctx, FlutePlaybackService.class)
+                .setAction(ACTION_WEB_ENGINE_START);
+        i.putExtra(EXTRA_TITLE, title);
+        i.putExtra(EXTRA_ARTIST, artist);
+        i.putExtra(EXTRA_ARTWORK, artworkUrl);
+        i.putExtra(EXTRA_DURATION_MS, durationMs);
+        i.putExtra(EXTRA_PLAYING, true);
+        safeStartService(ctx, i);
+    }
+
+    public static void startWebEngineState(Context ctx, boolean playing) {
+        Intent i = new Intent(ctx, FlutePlaybackService.class)
+                .setAction(ACTION_WEB_ENGINE_STATE);
+        i.putExtra(EXTRA_PLAYING, playing);
+        safeStartService(ctx, i);
+    }
+
+    public static void startWebEngineStop(Context ctx) {
+        safeStartService(ctx, new Intent(ctx, FlutePlaybackService.class)
+                .setAction(ACTION_WEB_ENGINE_STOP));
     }
 
     private static void putTrack(Intent i, String url, String title, String artist,
@@ -6895,6 +7464,12 @@ public class FlutePlaybackService extends MediaSessionService {
             mediaSession = null;
             mediaSessionTier = 0;
         }
+        // Unified card restore after a process kill: web mode
+        // comes back paused on the same Media3 session/channel.
+        try {
+            if (!persistedNativeActive()) restorePersistedWebEngineCard();
+        } catch (Throwable ignored) {
+        }
     }
 
     /** v1.8.15 (BUG 1): the actions this service handles itself in
@@ -6911,7 +7486,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 || ACTION_RESUME.equals(action)
                 || ACTION_SEEK.equals(action)
                 || ACTION_STOP.equals(action)
-                || ACTION_HARD_STOP.equals(action);
+                || ACTION_HARD_STOP.equals(action)
+                || ACTION_WEB_ENGINE_START.equals(action)
+                || ACTION_WEB_ENGINE_STATE.equals(action)
+                || ACTION_WEB_ENGINE_STOP.equals(action);
     }
 
     @Override
@@ -6954,6 +7532,10 @@ public class FlutePlaybackService extends MediaSessionService {
             // buttons, dead headphone target. Restore from the
             // persisted queue + playback intent instead; with
             // nothing to restore, do not linger as a zombie.
+            if (sWebEngineActive || restorePersistedWebEngineCard()) {
+                schedulePausedForegroundHold(true);
+                return START_STICKY;
+            }
             if (player != null && player.getCurrentMediaItem() != null) {
                 schedulePausedForegroundHold(true);
                 return START_STICKY;
@@ -6973,7 +7555,8 @@ public class FlutePlaybackService extends MediaSessionService {
             // transient card first (no-op when a card/item exists
             // or native was not the active engine), then let the
             // base class route the tap as before.
-            if (player == null || player.getCurrentMediaItem() == null) {
+            if (!sWebEngineActive
+                    && (player == null || player.getCurrentMediaItem() == null)) {
                 if (!promoteResurrectionForeground()
                         && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
                     // Receiver started us as a foreground service
@@ -7004,7 +7587,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 && (player != null
                     || ACTION_PLAY.equals(intent.getAction())
                     || ACTION_RESUME.equals(intent.getAction())
-                    || ACTION_HARD_STOP.equals(intent.getAction()))) {
+                    || ACTION_HARD_STOP.equals(intent.getAction())
+                    || ACTION_WEB_ENGINE_START.equals(intent.getAction())
+                    || ACTION_WEB_ENGINE_STATE.equals(intent.getAction())
+                    || ACTION_WEB_ENGINE_STOP.equals(intent.getAction()))) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
                     // Explicit play supersedes a 2004 retry still
@@ -7020,8 +7606,13 @@ public class FlutePlaybackService extends MediaSessionService {
                     sNativeAdvanceGen.incrementAndGet();
                     clearPendingAdvance();
                     clearLastAdvanceGrace();
-                    sNativePlaying = true;
-                    persistPlaybackIntent(true, true, 0);
+                    // Web mode stays authoritative until a real
+                    // native item is built below; then the same
+                    // card switches metadata without a swap.
+                    sNativePlaying = !sWebEngineActive;
+                    if (!sWebEngineActive) {
+                        persistPlaybackIntent(true, true, 0);
+                    }
                     String ua = intent.getStringExtra(EXTRA_USER_AGENT);
                     // U5: capture pre-dedupe UA state; if the
                     // already-starting item is kept, its UA (not
@@ -7045,6 +7636,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (player == null) break;
                     MediaItem item = toMediaItem(intent);
                     if (item != null) {
+                        clearWebEngineMode("ACTION_PLAY landed");
+                        sNativePlaying = true;
+                        persistPlaybackIntent(true, true, 0);
                         // (Generation already bumped at the top
                         // of ACTION_PLAY — item 2.)
                         sCurrentVideoId = videoIdOf(item.mediaId);
@@ -7345,6 +7939,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 }
                 case ACTION_PAUSE:
+                    if (sWebEngineActive) {
+                        setWebEnginePlaying(false, false);
+                        break;
+                    }
                     // Item 9: pause (incl. web sleep timer via
                     // bridge pause) cancels a pending load.
                     cancelPendingLoad("ACTION_PAUSE");
@@ -7353,6 +7951,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     schedulePausedForegroundHold(false);
                     break;
                 case ACTION_RESUME:
+                    if (sWebEngineActive) {
+                        if (!sWebEnginePlaying) routeWebTransport("toggle");
+                        break;
+                    }
                     if (player == null) {
                         // Build failed earlier: resume retries the
                         // build, then loads the queue entry below.
@@ -7393,6 +7995,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     break;
                 case ACTION_SEEK:
+                    if (sWebEngineActive) break;
                     // Re-check (2026-12-16): a user seek is the newer
                     // action — a pending advance extraction landing
                     // after it must not hijack the seeked song.
@@ -7416,6 +8019,10 @@ public class FlutePlaybackService extends MediaSessionService {
                             intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     break;
                 case ACTION_STOP:
+                    if (sWebEngineActive) {
+                        setWebEnginePlaying(false, true);
+                        break;
+                    }
                     // 2026-12-16 requirement: controls NEVER turn
                     // off while the app is running. The web's stop()
                     // is the sleep timer and the mini-player dismiss
@@ -7439,6 +8046,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("STATE", "stop -> paused, session+card kept");
                     break;
                 case ACTION_HARD_STOP:
+                    clearWebEngineMode("hard stop");
                     cancelErrorRetry("ACTION_HARD_STOP");
                     cancelPendingLoad("ACTION_HARD_STOP");
                     cancelPausedForegroundHold();
@@ -7450,6 +8058,44 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                     stopSelf();
                     break;
+                case ACTION_WEB_ENGINE_START: {
+                    // Meet the foreground-service deadline with
+                    // the existing exact card when there is one;
+                    // otherwise a transient card on the SAME
+                    // channel/id, replaced in place by Media3.
+                    if (lastMediaNotification != null) {
+                        startForegroundWith(lastMediaNotification);
+                    } else {
+                        promoteResurrectionForeground(true);
+                    }
+                    enterWebEngine(
+                            intent.getStringExtra(EXTRA_TITLE),
+                            intent.getStringExtra(EXTRA_ARTIST),
+                            intent.getStringExtra(EXTRA_ARTWORK),
+                            intent.getLongExtra(EXTRA_DURATION_MS, 0),
+                            intent.getBooleanExtra(EXTRA_PLAYING, true));
+                    break;
+                }
+                case ACTION_WEB_ENGINE_STATE: {
+                    if (lastMediaNotification != null) {
+                        startForegroundWith(lastMediaNotification);
+                    } else if (!sWebEngineActive) {
+                        promoteResurrectionForeground(true);
+                    }
+                    setWebEnginePlaying(
+                            intent.getBooleanExtra(EXTRA_PLAYING, false),
+                            false);
+                    break;
+                }
+                case ACTION_WEB_ENGINE_STOP: {
+                    if (lastMediaNotification != null) {
+                        startForegroundWith(lastMediaNotification);
+                    } else if (!sWebEngineActive) {
+                        promoteResurrectionForeground(true);
+                    }
+                    setWebEnginePlaying(false, true);
+                    break;
+                }
                 default:
                     break;
             }
@@ -7613,6 +8259,9 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        releaseWebEngineWakeLock(true);
+        sWebEnginePlaying = false;
+        sWebEngineActive = false;
         cancelErrorRetry("onDestroy");
         disarmStallWatchdog(true);
         disarmFreshLinkRefresh();
@@ -7684,6 +8333,7 @@ public class FlutePlaybackService extends MediaSessionService {
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         try {
             DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
+            clearWebEngineMode("task removed");
             cancelErrorRetry("task removed");
             cancelPendingLoad("task removed");
             cancelPausedForegroundHold();

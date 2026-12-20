@@ -631,7 +631,7 @@ public class NewPipeAudio {
         public long mintedAtMs = 0;
         /** UA this URL was fetched with; "" = NewPipe's Chrome UA
          *  (= FlutePlaybackService.DEFAULT_UA). InnerTube fast-path
-         *  URLs carry the ANDROID_VR/TVHTML5 UA and MUST be played /
+         *  URLs carry the InnerTube client UA and MUST be played /
          *  downloaded with that same UA or the CDN 403s (2004).
          *  The alternate shares the same extraction, hence same UA. */
         public String userAgent = "";
@@ -702,32 +702,13 @@ public class NewPipeAudio {
         return cls.isEmpty() ? 2 : 1;
     }
 
-    // --- InnerTube fast-path state (see task body) ---
+    // --- InnerTube fast path ---
+    // Cooldown is per InnerTube client inside InnerTubeClient.
+    // There is deliberately NO global fast-path breaker here:
+    // one stale profile cooling down must not stop the other
+    // profiles from resolving the next urgent tap.
     private static final InnerTubeClient FAST_CLIENT = new InnerTubeClient();
     private static final long FAST_DEADLINE_MS = 1500;
-    private static final long FAST_SKIP_MS = 10 * 60 * 1000;
-    private static int sFastConsecutiveFailures = 0;
-    private static long sFastSkipUntilMs = 0;
-
-    private static synchronized boolean fastPathAllowed() {
-        return System.currentTimeMillis() >= sFastSkipUntilMs;
-    }
-
-    private static synchronized void noteFastPathSuccess() {
-        sFastConsecutiveFailures = 0;
-        sFastSkipUntilMs = 0;
-    }
-
-    private static synchronized void noteFastPathFailure() {
-        sFastConsecutiveFailures++;
-        if (sFastConsecutiveFailures >= 2) {
-            sFastConsecutiveFailures = 0;
-            sFastSkipUntilMs = System.currentTimeMillis() + FAST_SKIP_MS;
-            DiagnosticsLog.log("ENGINE", "InnerTube fast path skipped"
-                    + " for 10m after 2 consecutive failures"
-                    + " (NewPipe only meanwhile)");
-        }
-    }
 
     /**
      * Extract the best audio-only stream for a YouTube videoId.
@@ -873,12 +854,10 @@ public class NewPipeAudio {
             // download UA). Any fast failure falls through to the
             // unchanged NewPipe extraction below in the same task —
             // same in-flight join, watchdog, format preference and
-            // alternate stash. Circuit breaker: 2 consecutive fast
-            // failures skip the fast path for 10 minutes so a
-            // blocked InnerTube can never tax every tap; a success
-            // resets it. Lifecycle: ON at urgent task start, OFF on
-            // success (reset) / 2nd failure (skip window) / expiry.
-            if (effectiveUrgent && fastPathAllowed()) {
+            // alternate stash. A blocked profile cools down
+            // per-client inside InnerTubeClient; the remaining
+            // profiles still get this tap, then NewPipe below.
+            if (effectiveUrgent) {
                 long fastStartMs = System.currentTimeMillis();
                 try {
                     InnerTubeClient.StreamResult fast =
@@ -912,7 +891,6 @@ public class NewPipeAudio {
                         out.source = "InnerTube/" + fast.clientUsed;
                         out.mintedAtMs = fastStartMs;
                         out.freshExtraction = true;
-                        noteFastPathSuccess();
                         DiagnosticsLog.log("ENGINE", "InnerTube fast OK \""
                                 + videoId + "\": " + out.formatClass
                                 + " itag=" + out.itag + " via "
@@ -927,7 +905,6 @@ public class NewPipeAudio {
                             "InnerTube fast path threw for \"" + videoId
                             + "\": " + t + " — NewPipe fallback");
                 }
-                noteFastPathFailure();
             }
             try {
                 if (!initialized) init();

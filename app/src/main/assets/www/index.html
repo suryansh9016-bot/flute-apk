@@ -619,7 +619,7 @@ const audio=$('#audio');
    ANDROID /player payload gets HTTP 400 / LOGIN_REQUIRED, Piped
    "UP" was a lie (ping OK, /streams HTTP 500), and Invidious
    streams 403 in ExoPlayer (code 2004, mismatched/IP-locked URL).
-   Fixes: ANDROID_VR 1.60.19 exact Oculus payload first + TVHTML5
+   Fixes: ANDROID_VR 1.60.19 exact Oculus payload first + IOS/ANDROID_MUSIC
    embedded fallback, ANDROID dropped from the player ladder; ExoPlayer
    sends the exact UA that fetched the stream; Invidious proxied
    (local=true) URLs first; Piped instances that 500 on /streams are
@@ -851,7 +851,6 @@ const IT_CLIENTS={
   ANDROID_MUSIC:{clientName:'ANDROID_MUSIC',clientVersion:'6.42.55',clientNameHeader:'71',ua:'com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip'},
   ANDROID:{clientName:'ANDROID',clientVersion:'19.29.1',clientNameHeader:'3',ua:'com.google.android.youtube/19.29.1 (Linux; U; Android 11) gzip'},
   ANDROID_VR:{clientName:'ANDROID_VR',clientVersion:'1.60.19',clientNameHeader:'28',ua:'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',deviceMake:'Oculus',deviceModel:'Quest 3',osName:'Android',osVersion:'12L',androidSdkVersion:32},
-  TVHTML5_SIMPLY_EMBEDDED_PLAYER:{clientName:'TVHTML5_SIMPLY_EMBEDDED_PLAYER',clientVersion:'2.0',clientNameHeader:'85',ua:'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'},
   IOS:{clientName:'IOS',clientVersion:'19.29.1',clientNameHeader:'5',ua:'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)'}
 };
 let lastInnerTube={tried:false,ok:false,client:'',detail:''};
@@ -936,12 +935,11 @@ async function innerTubePlayerWeb(videoId){
   lastInnerTube={tried:true,ok:false,client:'',detail:''};
   backendState('innertube','checking',null,'resolving stream…');
   /* v2.7 ladder: ANDROID_VR 1.60.19 (exact Oculus payload) first, then
-     TVHTML5_SIMPLY_EMBEDDED_PLAYER, IOS, ANDROID_MUSIC. The plain
+     IOS, ANDROID_MUSIC. The plain
      ANDROID client is OUT — Diagnostics proved it returns HTTP 400 /
      LOGIN_REQUIRED. WEB_REMIX is out: most likely SABR-only. */
-  const attempts=['ANDROID_VR','TVHTML5_SIMPLY_EMBEDDED_PLAYER','IOS','ANDROID_MUSIC'].map(async name=>{
+  const attempts=['ANDROID_VR','IOS','ANDROID_MUSIC'].map(async name=>{
     const body={videoId,contentCheckOk:true,racyCheckOk:true,playbackContext:{contentPlaybackContext:{html5Preference:'HTML5_PREF_WANTS',signatureTimestamp:20110}}};
-    if(name==='TVHTML5_SIMPLY_EMBEDDED_PLAYER')body.thirdParty={embedUrl:'https://www.youtube.com/'};
     const res=await innerTubePost('player',body,IT_CLIENTS[name],5000);
     const picked=itPickAudio(res,name);
     if(!picked.url)throw new Error(name+': '+(picked.playabilityStatus||'')+' '+(picked.error||''));

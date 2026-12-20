@@ -180,6 +180,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             // instead of the old song's. Display-only; expires /
             // clears in the service (see optimisticCardMetadata).
             MediaMetadata metadata = service.optimisticCardMetadata();
+            if (metadata == null) metadata = service.webEngineMetadata();
             if (metadata == null) metadata = player.getMediaMetadata();
             builder
                     .setContentTitle(metadata.title)
@@ -217,7 +218,10 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                             mediaSession, Player.COMMAND_STOP));
         }
 
-        long playbackStartTimeMs = getPlaybackStartTimeEpochMs(player);
+        long playbackStartTimeMs = service.cardPlaybackStartTimeMs();
+        if (playbackStartTimeMs == C.TIME_UNSET) {
+            playbackStartTimeMs = getPlaybackStartTimeEpochMs(player);
+        }
         boolean showElapsedTime = playbackStartTimeMs != C.TIME_UNSET;
         builder
                 .setWhen(showElapsedTime ? playbackStartTimeMs : 0L)
@@ -365,7 +369,13 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             // this callback. Paused/ended cards still get their art.
             try {
                 Player p = mediaSession != null ? mediaSession.getPlayer() : null;
-                if (p == null || p.getPlaybackState() == Player.STATE_IDLE
+                // Unified web mode: underlying ExoPlayer is
+                // paused/placeholder IDLE by design, but the
+                // same card still needs its artwork.
+                if (service != null && service.isWebEngineActive()) {
+                    // fall through to title guard + re-post
+                } else if (p == null
+                        || p.getPlaybackState() == Player.STATE_IDLE
                         || p.getCurrentMediaItem() == null) {
                     return;
                 }

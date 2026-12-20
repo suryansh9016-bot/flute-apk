@@ -57,9 +57,8 @@ import java.util.Locale;
  * "FluteNative" Javascript bridge (see FluteBridge + web/flute-native-bridge.js).
  * The native player is ExoPlayer inside FlutePlaybackService, so music keeps
  * playing with the screen off and the lock screen shows real controls.
- * Downloaded songs (IndexedDB blobs) cannot be handed to ExoPlayer, so they
- * keep playing in the WebView while KeepAliveService holds a foreground
- * service open for them.
+ * Downloaded/YT songs keep playing in the WebView while the same
+ * FlutePlaybackService session/card holds foreground in web mode.
  */
 public class MainActivity extends Activity {
 
@@ -996,8 +995,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Downloaded song playing in the WebView: hold a foreground service
-     *  open so the process (and the WebView audio) survives the lock. */
+    /** Downloaded/YT song playing in the WebView: unified
+     *  FlutePlaybackService foreground card/session holds the
+     *  process open. No second service, channel or card. */
     void keepAliveStart(String title, String artist) {
         keepAliveStart(title, artist, "", 0);
     }
@@ -1009,25 +1009,15 @@ public class MainActivity extends Activity {
         // play, including auto-advance while the phone is locked. Any
         // throw here kills the whole app process mid-song.
         try {
-            // Engine switch: KeepAlive posts its own card, so the
-            // native session hard-stops (web stop() stays soft).
-            // Audit: release the MediaController bind FIRST — a
-            // bound MediaSessionService does not destroy on
-            // stopSelf(), so the cleared native session/card could
-            // linger beside KeepAlive's (duplicate cards, headset
-            // buttons split between two sessions). The next
-            // playNative reconnects a fresh controller.
-            try { disconnectController(); } catch (Throwable ignored) {}
-            try {
-                FlutePlaybackService.startHardStop(this);
-            } catch (Exception ignored) {
-            }
-            // No ensureNotificationPermission here: this runs on
-            // auto-advance with the phone locked, where a permission
-            // request/toast is wrong; onCreate already asked in the
-            // foreground.
+            // Unified card (2026-12-20): do NOT disconnect the
+            // controller, hard-stop ExoPlayer or post a second
+            // silent-channel card. The same Media3 session stays
+            // foreground; ExoPlayer pauses silently underneath
+            // and native landing reuses this exact card.
             if (webView != null) webView.setKeepVisible(true);
-            KeepAliveService.start(this, title, artist, artworkUrl, durationMs);
+            FlutePlaybackService.startWebEngine(
+                    this, title, artist, artworkUrl, durationMs);
+            connectController();
         } catch (Exception ignored) {
         }
     }
@@ -1036,7 +1026,7 @@ public class MainActivity extends Activity {
     void keepAliveState(boolean playing) {
         try {
             if (webView != null) webView.setKeepVisible(playing);
-            KeepAliveService.updateState(this, playing);
+            FlutePlaybackService.startWebEngineState(this, playing);
         } catch (Exception ignored) {
         }
     }
@@ -1044,18 +1034,16 @@ public class MainActivity extends Activity {
     void keepAliveStop() {
         try {
             if (webView != null) webView.setKeepVisible(false);
-            KeepAliveService.stop(this);
+            FlutePlaybackService.startWebEngineStop(this);
         } catch (Exception ignored) {
         }
     }
 
     private void stopKeepAlive() {
-        try {
-            // Engine switch only (playNative): native card replaces
-            // this one. Web keepAliveStop() stays soft pause-keep.
-            KeepAliveService.stop(this, true);
-        } catch (Exception ignored) {
-        }
+        // Unified card: playNative/ACTION_PLAY clears web-engine
+        // mode when the native item lands, on the same session
+        // and notification. Stopping anything here would bring
+        // back the card blink this fix removes.
     }
 
     // ------------------------------------------------------------------
@@ -1175,6 +1163,7 @@ public class MainActivity extends Activity {
     private final Player.Listener controllerListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
+            if (FlutePlaybackService.isWebEngineActive()) return;
             if (state == Player.STATE_ENDED) {
                 // Audit fix (item 7): when a queue is synced the
                 // service owns ENDED (native advance / radio
@@ -1192,6 +1181,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onMediaMetadataChanged(MediaMetadata metadata) {
+            if (FlutePlaybackService.isWebEngineActive()) return;
             MediaItem item = mediaController != null
                     ? mediaController.getCurrentMediaItem() : null;
             if (item != null && item.mediaId != null) {
@@ -1209,6 +1199,9 @@ public class MainActivity extends Activity {
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
+            // Unified web mode: paused ExoPlayer events are not
+            // web playback truth and must not pause/adopt in UI.
+            if (FlutePlaybackService.isWebEngineActive()) return;
             callJs("window.__fluteNativePlaying && window.__fluteNativePlaying("
                     + isPlaying + ")");
             reportProgress();
@@ -1228,6 +1221,7 @@ public class MainActivity extends Activity {
     };
 
     private void reportProgress() {
+        if (FlutePlaybackService.isWebEngineActive()) return;
         // Crash audit (2026-12-04): this runs every second from the
         // progress loop — a dead controller throws here, and a throw in
         // the Runnable kills the main thread. Never throw.

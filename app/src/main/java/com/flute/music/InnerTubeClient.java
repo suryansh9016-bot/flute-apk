@@ -58,11 +58,8 @@ import java.util.regex.Pattern;
  *      com.google.android.apps.youtube.vr.oculus UA). ANDROID_VR does
  *      not require a PO Token and returns direct unencrypted itag 251
  *      Opus / 140 M4A most reliably.
- *   2. TVHTML5_SIMPLY_EMBEDDED_PLAYER 2.0 — embedded-player client
- *      with thirdParty.embedUrl https://www.youtube.com/ (the
- *      yt-dlp embedded fallback).
- *   3. IOS — direct URLs (X-YouTube-Client-Name 5, version 19.29.1).
- *   4. ANDROID_MUSIC — historically still returns direct audio URLs
+ *   2. IOS — direct URLs (X-YouTube-Client-Name 5, version 19.29.1).
+ *   3. ANDROID_MUSIC — historically still returns direct audio URLs
  *      (googlevideo.com, no SABR).
  * WEB_REMIX is NOT in the player ladder: modern WEB clients most often
  * return SABR-only formats (adaptiveFormats with no direct url) — see
@@ -394,9 +391,11 @@ public class InnerTubeClient {
         }
     }
 
-    // v2.7 player ladder: ANDROID_VR 1.60.19 (exact Oculus Quest 3
-    // payload from the user's prompt) first, then the embedded-player
-    // fallback TVHTML5_SIMPLY_EMBEDDED_PLAYER, then IOS, ANDROID_MUSIC.
+    // Player ladder: ANDROID_VR 1.60.19 (exact Oculus Quest 3
+    // payload) first, then IOS, then ANDROID_MUSIC. The stale
+    // embedded-player profile was removed 2026-12-20 after it
+    // returned HTTP 403 in the phone log; no invented replacement
+    // version is used — these are the profiles already in the repo.
     // The plain ANDROID client is GONE from the ladder: its payload
     // returns HTTP 400 / LOGIN_REQUIRED (Diagnostics, 2026-12-03).
     // WEB_REMIX is out of the player ladder: most likely SABR-only.
@@ -404,9 +403,6 @@ public class InnerTubeClient {
             "ANDROID_VR", "1.60.19", "28",
             "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             "MOBILE", "Oculus", "Quest 3", "Android", "12L", 32);
-    private static final ClientDef TVHTML5 = new ClientDef(
-            "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
     private static final ClientDef ANDROID_MUSIC = new ClientDef(
             "ANDROID_MUSIC", "6.42.55", "71",
             "com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip");
@@ -430,8 +426,54 @@ public class InnerTubeClient {
             "DESKTOP", "", "", "", "", 0);
 
     private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
-    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, TVHTML5, IOS, ANDROID_MUSIC};
+    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS, ANDROID_MUSIC};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
+
+    // Per-client player cooldown (2026-12-20): one stale/blocked
+    // profile must not disable the whole InnerTube fast path.
+    // Lifecycle per profile: ON after an HTTP 403, or after 2
+    // consecutive player failures; OFF on that profile's next
+    // playable direct-audio success or after 10 minutes. Other
+    // profiles keep trying immediately, and NewPipe remains the
+    // same-task fallback when every profile is cooling down.
+    private static final long CLIENT_COOLDOWN_MS = 10 * 60 * 1000;
+    private static final int CLIENT_FAILURE_THRESHOLD = 2;
+    private static final java.util.Map<String, long[]> CLIENT_HEALTH =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static synchronized long clientCooldownRemainingMs(ClientDef c) {
+        long[] h = CLIENT_HEALTH.get(c.name);
+        if (h == null || h.length < 2) return 0;
+        long remaining = h[1] - System.currentTimeMillis();
+        if (remaining <= 0) {
+            h[0] = 0;
+            h[1] = 0;
+            return 0;
+        }
+        return remaining;
+    }
+
+    private static synchronized void noteClientSuccess(ClientDef c) {
+        CLIENT_HEALTH.remove(c.name);
+    }
+
+    private static synchronized void noteClientFailure(ClientDef c,
+                                                       String reason) {
+        long[] h = CLIENT_HEALTH.get(c.name);
+        if (h == null || h.length < 2) {
+            h = new long[]{0, 0};
+            CLIENT_HEALTH.put(c.name, h);
+        }
+        h[0]++;
+        boolean forbidden = reason != null && reason.contains("HTTP 403");
+        if (forbidden || h[0] >= CLIENT_FAILURE_THRESHOLD) {
+            h[0] = 0;
+            h[1] = System.currentTimeMillis() + CLIENT_COOLDOWN_MS;
+            DiagnosticsLog.log("ENGINE", "InnerTube client " + c.name
+                    + " cooled down 10m (" + reason
+                    + ") — other clients still allowed");
+        }
+    }
 
     // ------------------------------------------------------------------
     // Public API (async, main-thread callbacks)
@@ -992,6 +1034,12 @@ public class InnerTubeClient {
             StreamResult best = null;
             String lastErr = "";
             for (ClientDef c : PLAYER_CLIENTS) {
+                long cooldownMs = clientCooldownRemainingMs(c);
+                if (cooldownMs > 0) {
+                    lastErr = c.name + ": cooling down "
+                            + ((cooldownMs + 999) / 1000) + "s";
+                    continue;
+                }
                 if (System.currentTimeMillis() - start > PLAYER_DEADLINE_MS) {
                     lastErr = "deadline " + PLAYER_DEADLINE_MS + "ms exceeded";
                     break;
@@ -1013,11 +1061,6 @@ public class InnerTubeClient {
                         sid.put("poToken", poToken);
                         body.put("serviceIntegrityDimensions", sid);
                     }
-                    if ("TVHTML5_SIMPLY_EMBEDDED_PLAYER".equals(c.name)) {
-                        JSONObject thirdParty = new JSONObject();
-                        thirdParty.put("embedUrl", "https://www.youtube.com/");
-                        body.put("thirdParty", thirdParty);
-                    }
                     JSONObject res = post("player", body, c, PLAYER_DEADLINE_MS - (System.currentTimeMillis() - start));
                     StreamResult r = parsePlayer(res, c.name, videoId);
                     r.userAgent = c.userAgent;
@@ -1030,7 +1073,11 @@ public class InnerTubeClient {
                         boolean playable = r.playabilityStatus == null
                                 || r.playabilityStatus.isEmpty()
                                 || "OK".equals(r.playabilityStatus);
-                        if (playable) { best = r; break; }
+                        if (playable) {
+                            noteClientSuccess(c);
+                            best = r;
+                            break;
+                        }
                         if (best == null
                                 || best.url == null || best.url.isEmpty()) {
                             best = r;
@@ -1049,8 +1096,10 @@ public class InnerTubeClient {
                     lastErr = c.name + ": " + r.playabilityStatus
                             + (r.sabrOnly ? " SABR-only" : "")
                             + (r.cipherOnly ? " cipher-only" : "");
+                    noteClientFailure(c, lastErr);
                 } catch (Exception e) {
                     lastErr = c.name + ": " + e.getMessage();
+                    noteClientFailure(c, lastErr);
                     Log.w(TAG, "player " + c.name + " failed", e);
                 }
             }
@@ -1062,9 +1111,10 @@ public class InnerTubeClient {
 
     /** Fast path (2026-12-20, RiMusic-style): ONE direct /player
      *  POST on the caller's (background) thread — no executor hop,
-     *  no 3-host ladder, no 4-client ladder. ANDROID_VR first; if it
-     *  answers unplayable/cipher/SABR and >350ms of budget remains,
-     *  TVHTML5 embedded gets the rest. Returns null on any failure
+     *  no 3-host ladder. ANDROID_VR -> IOS -> ANDROID_MUSIC,
+     *  skipping only a profile in its own cooldown. Each early
+     *  profile is capped so a slow first answer cannot consume
+     *  the whole urgent budget. Returns null on any failure
      *  so the caller falls back to NewPipe extraction unchanged.
      *  preferClass is NewPipeAudio's format-health decision
      *  ("" = default opus-first); it is honoured exactly, including
@@ -1073,11 +1123,26 @@ public class InnerTubeClient {
                                           String preferClass,
                                           long deadlineMs) {
         long start = System.currentTimeMillis();
-        ClientDef[] ladder = {ANDROID_VR, TVHTML5};
+        ClientDef[] ladder = {ANDROID_VR, IOS, ANDROID_MUSIC};
         String lastErr = "";
-        for (ClientDef c : ladder) {
+        for (int i = 0; i < ladder.length; i++) {
+            ClientDef c = ladder[i];
+            long cooldownMs = clientCooldownRemainingMs(c);
+            if (cooldownMs > 0) {
+                lastErr = c.name + ": cooling down "
+                        + ((cooldownMs + 999) / 1000) + "s";
+                DiagnosticsLog.log("ENGINE", "InnerTube fast skip "
+                        + lastErr + " — trying next client");
+                continue;
+            }
             long remaining = deadlineMs - (System.currentTimeMillis() - start);
             if (remaining < 250) break;
+            // Reserve a usable slice for the next profile; the
+            // last profile may use all remaining urgent budget.
+            long attemptBudgetMs = i < ladder.length - 1
+                    ? Math.min(700, remaining - 250)
+                    : remaining;
+            if (attemptBudgetMs < 250) break;
             try {
                 JSONObject body = baseContext(c);
                 body.put("videoId", videoId);
@@ -1094,26 +1159,37 @@ public class InnerTubeClient {
                     sid.put("poToken", poToken);
                     body.put("serviceIntegrityDimensions", sid);
                 }
-                if ("TVHTML5_SIMPLY_EMBEDDED_PLAYER".equals(c.name)) {
-                    JSONObject thirdParty = new JSONObject();
-                    thirdParty.put("embedUrl", "https://www.youtube.com/");
-                    body.put("thirdParty", thirdParty);
-                }
-                JSONObject res = postOnce(HOSTS[0], "player", body, c, remaining);
+                JSONObject res = postOnce(HOSTS[0], "player", body, c,
+                        attemptBudgetMs);
                 StreamResult r = parsePlayer(res, c.name, videoId,
                         preferClass == null ? "" : preferClass);
                 r.userAgent = c.userAgent;
                 boolean playable = r.playabilityStatus == null
                         || r.playabilityStatus.isEmpty()
                         || "OK".equals(r.playabilityStatus);
-                if (playable && r.url != null && !r.url.isEmpty()) return r;
+                // Fast path accepts only the direct audio shapes
+                // the player is tuned for. Progressive, cipher,
+                // SABR and other-itag answers fail over to the
+                // next client / NewPipe instead of landing a
+                // fragile stream.
+                boolean directAudio = r.url != null && !r.url.isEmpty()
+                        && (r.itag == 251 || r.itag == 140)
+                        && !r.sabrOnly && !r.cipherOnly;
+                if (playable && directAudio) {
+                    noteClientSuccess(c);
+                    return r;
+                }
                 lastErr = c.name + ": " + r.playabilityStatus
                         + (r.sabrOnly ? " SABR-only" : "")
                         + (r.cipherOnly ? " cipher-only" : "")
+                        + (!directAudio && r.url != null && !r.url.isEmpty()
+                                ? " unsupported itag " + r.itag : "")
                         + (r.error != null && !r.error.isEmpty()
                                 ? " " + r.error : "");
+                noteClientFailure(c, lastErr);
             } catch (Exception e) {
                 lastErr = c.name + ": " + e.getMessage();
+                noteClientFailure(c, lastErr);
             }
         }
         DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""

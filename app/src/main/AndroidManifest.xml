@@ -106,14 +106,11 @@
             </intent-filter>
         </service>
 
-        <!-- Keeps downloaded (offline) songs playing with the screen off.
-             Those play in the WebView (ExoPlayer cannot read IndexedDB
-             blobs), so this plain foreground service just keeps the process
-             alive and shows a notification with working buttons. -->
-        <service
-            android:name=".KeepAliveService"
-            android:foregroundServiceType="mediaPlayback"
-            android:exported="false" />
+        <!-- Unified notification (2026-12-20): downloaded/YT WebView
+             playback uses FlutePlaybackService above — one Media3
+             session, one flute_media_playback_v2 channel, id 1001.
+             KeepAliveService code is dormant rollback only and is
+             deliberately NOT declared/started at runtime. -->
 
         <!-- v1.8.14: headset / Bluetooth media buttons while the
              session is idle. androidx.media3.session.MediaButtonReceiver
@@ -135,7 +132,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Notification buttons for the keep-alive service. Not exported:
+        <!-- Legacy explicit notification buttons. Not exported:
              only our own notifications can reach it.
              Do NOT add android.intent.action.MEDIA_BUTTON here: Media3's
              MediaSession.Builder.build() requires EXACTLY ONE manifest
@@ -144,12 +141,9 @@
              killed BOTH the custom session and its plain fallback in
              FlutePlaybackService.buildPlayer, leaving mediaSession null
              and no media notification card at all (1.8.37, log
-             2026-12-16 18:27:09). KeepAlive headphone buttons do not
-             need the filter action: its setMediaButtonReceiver
-             PendingIntent names FluteActionReceiver explicitly
-             (mb.setClass), and explicit-component intents bypass
-             intent-filter matching — same as ACTION_ADD, which was
-             never in this filter and works via explicit intents. -->
+             2026-12-16 18:27:09). Legacy explicit PendingIntents
+             name FluteActionReceiver directly and bypass
+             intent-filter matching. -->
         <receiver
             android:name=".FluteActionReceiver"
             android:exported="false">

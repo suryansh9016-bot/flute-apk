@@ -21,8 +21,9 @@ public class FluteActionReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) return;
-        // Headphone/Bluetooth media buttons targeted at the
-        // KeepAlive session (setMediaButtonReceiver there). Same
+        // Legacy explicit headphone/Bluetooth intents. The live
+        // session is the unified Media3 session; this receiver
+        // remains only for old explicit PendingIntents. Same
         // commands as the lockscreen/notification buttons below.
         if (Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
             KeyEvent key = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
@@ -35,11 +36,11 @@ public class FluteActionReceiver extends BroadcastReceiver {
                 case KeyEvent.KEYCODE_MEDIA_NEXT: cmd = "next"; break;
                 case KeyEvent.KEYCODE_MEDIA_PREVIOUS: cmd = "prev"; break;
                 case KeyEvent.KEYCODE_MEDIA_PLAY:
-                    if (KeepAliveService.sPlaying) return;
+                    if (FlutePlaybackService.isWebEnginePlaying()) return;
                     cmd = "toggle"; break;
                 case KeyEvent.KEYCODE_MEDIA_PAUSE:
                 case KeyEvent.KEYCODE_MEDIA_STOP:
-                    if (!KeepAliveService.sPlaying) return;
+                    if (!FlutePlaybackService.isWebEnginePlaying()) return;
                     cmd = "toggle"; break;
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
                 case KeyEvent.KEYCODE_HEADSETHOOK:
@@ -66,7 +67,7 @@ public class FluteActionReceiver extends BroadcastReceiver {
             case ACTION_ADD: command = "add"; break;
             default: return;
         }
-        // Log parity with the Media3 notification path: a KeepAlive
+        // Log parity with the Media3 notification path: a legacy
         // (YT-fallback/downloaded) Next/Prev tap must be visible in
         // diagnostics exactly like a native one.
         DiagnosticsLog.log("NOTIF", "keepalive notification " + command + " tapped "

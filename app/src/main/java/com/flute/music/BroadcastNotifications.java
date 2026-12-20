@@ -15,8 +15,8 @@ import androidx.core.app.NotificationManagerCompat;
  * One helper for both delivery paths: the Firestore listener in
  * the WebView (FluteBridge.showBroadcastNotification, app alive)
  * and FCM topic flute_all (FluteMessagingService, app killed).
- * Separate channel from the media card (flute_media_playback_v2 /
- * flute_media_silent_v3) — media notification design, buttons and
+ * Separate channel from the unified media card
+ * (flute_media_playback_v2) — media notification design, buttons and
  * channels are untouched. Tap opens Flute.
  */
 final class BroadcastNotifications {
