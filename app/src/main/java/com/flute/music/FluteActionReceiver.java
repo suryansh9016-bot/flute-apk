@@ -49,6 +49,7 @@ public class FluteActionReceiver extends BroadcastReceiver {
             DiagnosticsLog.log("NOTIF", "headphone media button " + cmd
                     + " (keycode " + key.getKeyCode() + ") "
                     + DiagnosticsLog.clickSurface(context));
+            if (FlutePlaybackService.handleTransportCommand(cmd)) return;
             MainActivity act = MainActivity.getCurrent();
             if (act != null) {
                 act.onNotificationAction(cmd);
@@ -75,6 +76,8 @@ public class FluteActionReceiver extends BroadcastReceiver {
             // web sync recomputes truthful state behind it.
             FlutePlaybackService.optimisticHeartFlip(context);
         }
+        if (!"add".equals(command)
+                && FlutePlaybackService.handleTransportCommand(command)) return;
         MainActivity activity = MainActivity.getCurrent();
         if (activity != null) {
             activity.onNotificationAction(command);

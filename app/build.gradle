@@ -38,8 +38,8 @@ android {
         // v1.6: native audio engine switches to NewPipeExtractor +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 74
-        versionName "1.8.56"
+        versionCode 75
+        versionName "1.8.57"
     }
 
     signingConfigs {

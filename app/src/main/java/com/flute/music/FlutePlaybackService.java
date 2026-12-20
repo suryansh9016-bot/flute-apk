@@ -5772,6 +5772,32 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** Native-owns-transport (2026-12-20): KeepAlive/headphone
+     *  next/prev/toggle taps route HERE when native is the active
+     *  engine — never into the WebView (no JS routing/extraction/
+     *  refill on those taps; native advances queue/window, web
+     *  only mirrors via __fluteNativeTrackChanged). Returns false
+     *  when native is not active (YT-fallback/downloaded WebView
+     *  playback keeps its JS path — native has no player for it).
+     *  Repeat2/sleep/notification design untouched. */
+    public static boolean handleTransportCommand(String cmd) {
+        try {
+            FlutePlaybackService s = sInstance;
+            if (s == null || !sNativePlaying) return false;
+            final String action;
+            if ("next".equals(cmd)) action = CUSTOM_ACTION_NEXT;
+            else if ("prev".equals(cmd)) action = CUSTOM_ACTION_PREV;
+            else if ("toggle".equals(cmd)) action = CUSTOM_ACTION_TOGGLE;
+            else return false;
+            DiagnosticsLog.log("NOTIF", "transport " + cmd
+                    + " native-owned (WebView passive)");
+            s.mainHandler.post(() -> s.handleNotificationAction(action));
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     boolean handleNotificationAction(String action) {
         DiagnosticsLog.log("NOTIF", "notification action received: " + action
                 + " " + DiagnosticsLog.clickSurface(getApplicationContext()));
