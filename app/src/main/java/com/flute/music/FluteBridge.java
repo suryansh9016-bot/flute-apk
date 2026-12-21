@@ -611,6 +611,7 @@ public class FluteBridge {
             hit.durationSec = cached.durationSec;
             hit.mintedAtMs = cached.fetchedAtMs;
             hit.userAgent = cached.userAgent;
+                hit.source = cached.source;
             mainHandler.post(() -> cb.onResult(hit));
             return;
         }
@@ -674,6 +675,7 @@ public class FluteBridge {
                 hit.durationSec = agedFallback.durationSec;
                 hit.mintedAtMs = agedFallback.fetchedAtMs;
                 hit.userAgent = agedFallback.userAgent;
+                hit.source = agedFallback.source;
                 cb.onResult(hit);
                 return;
             }

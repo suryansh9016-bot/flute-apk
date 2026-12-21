@@ -708,7 +708,7 @@ public class NewPipeAudio {
     // one stale profile cooling down must not stop the other
     // profiles from resolving the next urgent tap.
     private static final InnerTubeClient FAST_CLIENT = new InnerTubeClient();
-    private static final long FAST_DEADLINE_MS = 1500;
+    private static final long FAST_DEADLINE_MS = 4000;
 
     /**
      * Extract the best audio-only stream for a YouTube videoId.
@@ -845,19 +845,21 @@ public class NewPipeAudio {
                 preferClass = ""; preferReason = "default (opus first)";
             }
             AudioResult out = new AudioResult();
-            // InnerTube fast path (2026-12-20): an URGENT extraction
-            // (tap / advance / 2004 retry / mix — the unbuffered-song
-            // case) first tries ONE direct /player POST, the
-            // RiMusic shape, instead of full NewPipeExtractor.
-            // Background neighbour/download extractions keep
-            // NewPipe exactly as before (m4a-first aging rule +
-            // download UA). Any fast failure falls through to the
+            // InnerTube fast path (2026-12-20; background added
+            // 2026-12-21, Claude patch 4): EVERY extraction first
+            // tries ONE direct /player POST, the RiMusic shape,
+            // instead of full NewPipeExtractor — urgent tap /
+            // advance / 2004 retry / mix AND background neighbour /
+            // download / prefetch. Background keeps its m4a-first
+            // preferClass (aging rule) and the download path
+            // forwards result.userAgent, so the minted UA is the
+            // played/downloaded UA. Any fast failure falls through to the
             // unchanged NewPipe extraction below in the same task —
             // same in-flight join, watchdog, format preference and
             // alternate stash. A blocked profile cools down
             // per-client inside InnerTubeClient; the remaining
             // profiles still get this tap, then NewPipe below.
-            if (effectiveUrgent) {
+            {
                 long fastStartMs = System.currentTimeMillis();
                 try {
                     InnerTubeClient.StreamResult fast =
@@ -893,6 +895,7 @@ public class NewPipeAudio {
                         out.freshExtraction = true;
                         DiagnosticsLog.log("ENGINE", "InnerTube fast OK \""
                                 + videoId + "\": " + out.formatClass
+                                + (effectiveUrgent ? " urgent" : " background")
                                 + " itag=" + out.itag + " via "
                                 + fast.clientUsed + " in "
                                 + (System.currentTimeMillis() - fastStartMs)

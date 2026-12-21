@@ -432,50 +432,77 @@ public class InnerTubeClient {
     private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
-    // Per-client player cooldown (2026-12-20): one stale/blocked
-    // profile must not disable the whole InnerTube fast path.
-    // Lifecycle per profile: ON after an HTTP 403, or after 2
-    // consecutive player failures; OFF on that profile's next
-    // playable direct-audio success or after 10 minutes. Other
-    // profiles keep trying immediately, and NewPipe remains the
-    // same-task fallback when every profile is cooling down.
-    private static final long CLIENT_COOLDOWN_MS = 10 * 60 * 1000;
-    private static final int CLIENT_FAILURE_THRESHOLD = 2;
-    private static final java.util.Map<String, long[]> CLIENT_HEALTH =
+    // Per-client player cooldown (2026-12-21, Claude patch 1):
+    // network trouble never counts; a real block (HTTP 403/429
+    // from /player) cools the client 60s; other failures only
+    // count when 3 DIFFERENT videos fail inside 2 minutes, then
+    // 45s. Lifecycle: ON as above; OFF on that profile's next
+    // playable direct-audio success or expiry. Other profiles
+    // keep trying; NewPipe remains the same-task fallback.
+    private static final long CLIENT_BLOCK_COOLDOWN_MS = 60 * 1000;
+    private static final long CLIENT_SOFT_COOLDOWN_MS = 45 * 1000;
+    private static final int CLIENT_DISTINCT_VIDEO_THRESHOLD = 3;
+    private static final long CLIENT_FAILURE_WINDOW_MS = 2 * 60 * 1000;
+    private static final java.util.Map<String, Long> CLIENT_COOLDOWN_UNTIL =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, java.util.Map<String, Long>> CLIENT_VIDEO_FAILS =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     private static synchronized long clientCooldownRemainingMs(ClientDef c) {
-        long[] h = CLIENT_HEALTH.get(c.name);
-        if (h == null || h.length < 2) return 0;
-        long remaining = h[1] - System.currentTimeMillis();
+        Long until = CLIENT_COOLDOWN_UNTIL.get(c.name);
+        if (until == null) return 0;
+        long remaining = until - System.currentTimeMillis();
         if (remaining <= 0) {
-            h[0] = 0;
-            h[1] = 0;
+            CLIENT_COOLDOWN_UNTIL.remove(c.name);
             return 0;
         }
         return remaining;
     }
 
     private static synchronized void noteClientSuccess(ClientDef c) {
-        CLIENT_HEALTH.remove(c.name);
+        CLIENT_COOLDOWN_UNTIL.remove(c.name);
+        CLIENT_VIDEO_FAILS.remove(c.name);
+    }
+
+    private static boolean isNetworkTrouble(String r) {
+        return r.contains("timeout") || r.contains("timed out")
+                || r.contains("deadline") || r.contains("budget")
+                || r.contains("unable to resolve") || r.contains("unreachable")
+                || r.contains("failed to connect");
     }
 
     private static synchronized void noteClientFailure(ClientDef c,
+                                                       String videoId,
                                                        String reason) {
-        long[] h = CLIENT_HEALTH.get(c.name);
-        if (h == null || h.length < 2) {
-            h = new long[]{0, 0};
-            CLIENT_HEALTH.put(c.name, h);
+        String r = reason == null ? ""
+                : reason.toLowerCase(java.util.Locale.ROOT);
+        if (isNetworkTrouble(r)) {
+            DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                    + " network trouble (" + reason + ") — not counted");
+            return;
         }
-        h[0]++;
-        boolean forbidden = reason != null && reason.contains("HTTP 403");
-        if (forbidden || h[0] >= CLIENT_FAILURE_THRESHOLD) {
-            h[0] = 0;
-            h[1] = System.currentTimeMillis() + CLIENT_COOLDOWN_MS;
-            DiagnosticsLog.log("ENGINE", "InnerTube client " + c.name
-                    + " cooled down 10m (" + reason
-                    + ") — other clients still allowed");
+        long now = System.currentTimeMillis();
+        boolean blocked = r.contains("http 403") || r.contains("http 429");
+        if (!blocked) {
+            java.util.Map<String, Long> m = CLIENT_VIDEO_FAILS
+                    .computeIfAbsent(c.name,
+                            k -> new java.util.concurrent.ConcurrentHashMap<>());
+            m.values().removeIf(t -> now - t > CLIENT_FAILURE_WINDOW_MS);
+            m.put(videoId == null ? "?" : videoId, now);
+            if (m.size() < CLIENT_DISTINCT_VIDEO_THRESHOLD) {
+                DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                        + " per-video failure for \"" + videoId + "\" ("
+                        + reason + ") — " + m.size() + "/"
+                        + CLIENT_DISTINCT_VIDEO_THRESHOLD + " videos");
+                return;
+            }
+            m.clear();
         }
+        long ms = blocked ? CLIENT_BLOCK_COOLDOWN_MS : CLIENT_SOFT_COOLDOWN_MS;
+        CLIENT_COOLDOWN_UNTIL.put(c.name, now + ms);
+        DiagnosticsLog.log("ENGINE", "InnerTube client " + c.name
+                + " cooled down " + (ms / 1000) + "s (" + reason
+                + ") — other clients still allowed");
     }
 
     // ------------------------------------------------------------------
@@ -1099,10 +1126,10 @@ public class InnerTubeClient {
                     lastErr = c.name + ": " + r.playabilityStatus
                             + (r.sabrOnly ? " SABR-only" : "")
                             + (r.cipherOnly ? " cipher-only" : "");
-                    noteClientFailure(c, lastErr);
+                    noteClientFailure(c, videoId, lastErr);
                 } catch (Exception e) {
                     lastErr = c.name + ": " + e.getMessage();
-                    noteClientFailure(c, lastErr);
+                    noteClientFailure(c, videoId, lastErr);
                     Log.w(TAG, "player " + c.name + " failed", e);
                 }
             }
@@ -1143,7 +1170,7 @@ public class InnerTubeClient {
             // Reserve a usable slice for the next profile; the
             // last profile may use all remaining urgent budget.
             long attemptBudgetMs = i < ladder.length - 1
-                    ? Math.min(700, remaining - 250)
+                    ? Math.min(2200, remaining - 800)
                     : remaining;
             if (attemptBudgetMs < 250) break;
             try {
@@ -1189,10 +1216,10 @@ public class InnerTubeClient {
                                 ? " unsupported itag " + r.itag : "")
                         + (r.error != null && !r.error.isEmpty()
                                 ? " " + r.error : "");
-                noteClientFailure(c, lastErr);
+                noteClientFailure(c, videoId, lastErr);
             } catch (Exception e) {
                 lastErr = c.name + ": " + e.getMessage();
-                noteClientFailure(c, lastErr);
+                noteClientFailure(c, videoId, lastErr);
             }
         }
         DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""

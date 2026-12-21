@@ -1171,6 +1171,14 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final java.util.Map<String, String>
             sResolvedFormatByVideoId =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** Last "stream resolved" diagnostic signature per videoId
+     *  (2026-12-21, Claude patch 6): the resolver runs on every
+     *  DataSpec open, so identical re-opens of the same stream
+     *  must not flood the 200-entry diagnostics ring. A new URL
+     *  / source / c= / pot= for the same video logs again. */
+    private static final java.util.Map<String, String>
+            sResolvedDiagByVideoId =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private boolean errorMaskActive() {
         return System.currentTimeMillis() < sErrorMaskUntilMs
                 && player != null && player.getPlayWhenReady()
@@ -2409,6 +2417,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.durationSec = cached.durationSec;
                 hit.mintedAtMs = cached.fetchedAtMs;
                 hit.userAgent = cached.userAgent;
+                hit.source = cached.source;
                 new android.os.Handler(android.os.Looper.getMainLooper())
                         .post(() -> cb.onResult(hit));
                 return;
@@ -2447,6 +2456,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.durationSec = fallback.durationSec;
                 hit.mintedAtMs = fallback.fetchedAtMs;
                 hit.userAgent = fallback.userAgent;
+                hit.source = fallback.source;
                 cb.onResult(hit);
                 return;
             }
@@ -3365,6 +3375,30 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         NewPipeAudio.AudioResult result =
                 resolveQueueStreamSync(videoId);
+        // 403 diagnostic (2026-12-21, Claude patch 6): src/ua/c/pot
+        // of the exact stream ExoPlayer is about to fetch — never
+        // signature/ip. Deduped per identical stream (see field).
+        try {
+            android.net.Uri u = Uri.parse(result.url);
+            String ua = uaOf(result);
+            String diag = "stream resolved \"" + videoId
+                    + "\" src=" + (result.source == null || result.source.isEmpty()
+                            ? "NewPipe" : result.source)
+                    + " ua=" + (ua.startsWith("Mozilla") ? "chrome"
+                            : ua.split("/")[0])
+                    + " c=" + u.getQueryParameter("c")
+                    + " pot=" + (u.getQueryParameter("pot") == null ? "no" : "yes")
+                    + " itag=" + result.itag;
+            String sig = diag + "#" + (result.url == null ? 0
+                    : result.url.hashCode());
+            if (!sig.equals(sResolvedDiagByVideoId.put(videoId, sig))) {
+                if (sResolvedDiagByVideoId.size() > 256) {
+                    sResolvedDiagByVideoId.clear();
+                    sResolvedDiagByVideoId.put(videoId, sig);
+                }
+                DiagnosticsLog.log("ENGINE", diag);
+            }
+        } catch (Throwable ignored) {}
         String mediaId = instanceId.isEmpty()
                 ? videoId : videoId + "#" + instanceId;
         putUa(mediaId, uaOf(result));

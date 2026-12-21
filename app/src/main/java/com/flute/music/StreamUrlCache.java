@@ -77,6 +77,11 @@ public class StreamUrlCache {
         public final long durationSec;
         /** UA the URL was fetched with; "" = default Chrome UA. */
         public final String userAgent;
+        /** Extraction source ("InnerTube/ANDROID_VR", "" =
+         *  NewPipe/legacy) — carried so a cache hit reports its
+         *  real origin in the stream-resolved diagnostic instead
+         *  of guessing NewPipe (2026-12-21, Claude patch 6). */
+        public final String source;
 
         public Entry(String url, long bitrate, String mimeType, String formatName, long fetchedAtMs) {
             this(url, bitrate, mimeType, formatName, fetchedAtMs, 0, 0);
@@ -91,6 +96,13 @@ public class StreamUrlCache {
         public Entry(String url, long bitrate, String mimeType, String formatName,
                      long fetchedAtMs, int itag, long durationSec,
                      String userAgent) {
+            this(url, bitrate, mimeType, formatName, fetchedAtMs, itag,
+                    durationSec, userAgent, "");
+        }
+
+        public Entry(String url, long bitrate, String mimeType, String formatName,
+                     long fetchedAtMs, int itag, long durationSec,
+                     String userAgent, String source) {
             this.url = url;
             this.bitrate = bitrate;
             this.mimeType = mimeType;
@@ -102,6 +114,7 @@ public class StreamUrlCache {
             this.itag = itag;
             this.durationSec = durationSec;
             this.userAgent = userAgent == null ? "" : userAgent;
+            this.source = source == null ? "" : source;
         }
 
         public boolean isExpired(long nowMs) {
@@ -263,23 +276,21 @@ public class StreamUrlCache {
     public static synchronized void putResult(
             String videoId, NewPipeAudio.AudioResult result) {
         if (result == null) return;
-        // Recheck 2026-12-20 (U1): InnerTube fast-path URLs are
-        // NOT cached. ExoPlayer pre-buffers the next window item
-        // before transition, while the single volatile
-        // currentUserAgent still holds the current song's UA —
-        // a cached InnerTube neighbour would pre-buffer under
-        // the wrong UA and 403. Uncached, the neighbour refill
-        // re-extracts via background NewPipe (default UA) and a
-        // repeat tap just pays the ~300ms fast path again. The
-        // instant-alternate stash still covers 2004 recovery
-        // for the song actually playing (its UA is set).
-        if (result.source != null
-                && result.source.startsWith("InnerTube")) return;
+        // 2026-12-21 (Claude patch 5): InnerTube URLs ARE cached
+        // now, with result.userAgent stored by putAt below. The
+        // old no-cache reason (one volatile currentUserAgent for
+        // every request) died with strict Stage 1: the timeline
+        // resolver stamps each item's own UA into its DataSpec
+        // headers, and every cache-hit path copies
+        // cached.userAgent onto the hit (FluteBridge,
+        // FlutePlaybackService, MixSongPlayer), so a cached
+        // neighbour pre-buffers under its own mint UA.
         putAt(videoId, result.url, result.bitrate, result.mimeType,
                 result.formatName,
                 result.mintedAtMs > 0 ? result.mintedAtMs
                         : System.currentTimeMillis(),
-                result.itag, result.durationSec, result.userAgent);
+                result.itag, result.durationSec, result.userAgent,
+                result.source);
     }
 
     public static synchronized void putAt(String videoId, String url,
@@ -295,6 +306,15 @@ public class StreamUrlCache {
                                           String formatName, long fetchedAtMs,
                                           int itag, long durationSec,
                                           String userAgent) {
+        putAt(videoId, url, bitrate, mimeType, formatName, fetchedAtMs,
+                itag, durationSec, userAgent, "");
+    }
+
+    public static synchronized void putAt(String videoId, String url,
+                                          long bitrate, String mimeType,
+                                          String formatName, long fetchedAtMs,
+                                          int itag, long durationSec,
+                                          String userAgent, String source) {
         if (videoId == null || url == null || url.isEmpty()) return;
         Entry existing = CACHE.get(videoId);
         if (existing != null) {
@@ -317,7 +337,7 @@ public class StreamUrlCache {
             }
         }
         Entry e = new Entry(url, bitrate, mimeType, formatName,
-                fetchedAtMs, itag, durationSec, userAgent);
+                fetchedAtMs, itag, durationSec, userAgent, source);
         // Re-check (2026-12-16): an extraction that STARTED before a
         // 2004 marked this format dead FOR THIS VIDEO can land
         // AFTER the purge and re-cache the dead shape. get() would
