@@ -230,7 +230,7 @@ public final class FluteAudioCache {
      *  createDataSourceForDownloading citation above). The UA must be
      *  FlutePlaybackService.DEFAULT_UA — the stream URL was extracted
      *  with NewPipe's Chrome UA, which is that same string
-     *  (StreamUrlCache), and YouTube's CDN 403s a mismatched UA. */
+     *  (FluteStreamResolver.Cache), and YouTube's CDN 403s a mismatched UA. */
     public static CacheDataSource buildCacheDataSourceForDownload(Context ctx, String userAgent) {
         SimpleCache cache = getCache(ctx);
         if (cache == null) {

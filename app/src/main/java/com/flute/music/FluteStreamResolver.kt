@@ -53,6 +53,10 @@ object FluteStreamResolver {
     private val inFlight = ConcurrentHashMap<String, InFlight>()
     private val failedUntil = ConcurrentHashMap<String, Long>()
     private val lastChosen = ConcurrentHashMap<String, String>()
+    // One-shot alternate stash: the other direct stream from the
+    // same /player response, kept only while fresh so a 403 retry
+    // can swap format instantly instead of re-extracting.
+    private val alternateStash = ConcurrentHashMap<String, AudioResult>()
 
     class AudioResult {
         @JvmField var url = ""
@@ -184,6 +188,52 @@ object FluteStreamResolver {
         lastChosen[videoId] = formatClass
     }
 
+    private fun stashAlternate(videoId: String, out: AudioResult) {
+        try {
+            if (out.alternateUrl.isEmpty()) return
+            if (out.alternateFormatClass.isEmpty() ||
+                out.alternateFormatClass == out.formatClass) return
+            val cutoff = System.currentTimeMillis() - 6 * 60 * 1000L
+            alternateStash.entries.removeIf { it.value.mintedAtMs < cutoff }
+            while (alternateStash.size > 96) {
+                val oldest = alternateStash.entries.minByOrNull { it.value.mintedAtMs }
+                    ?: break
+                alternateStash.remove(oldest.key)
+            }
+            alternateStash[videoId] = AudioResult().apply {
+                url = out.alternateUrl; bitrate = out.alternateBitrate
+                mimeType = out.alternateMimeType
+                formatName = out.alternateFormatName
+                formatClass = out.alternateFormatClass
+                itag = out.alternateItag; durationSec = out.durationSec
+                mintedAtMs = out.mintedAtMs; userAgent = out.userAgent
+                source = out.source; freshExtraction = true
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** One-shot: stashed alternate when fresh (opus 3m, m4a 6m),
+     *  of a different class than the failed one, and not marked
+     *  dead for this video; null otherwise (caller re-extracts,
+     *  and markStreamFailed already steered that extraction to
+     *  the other format). Per-video only — no global poisoning. */
+    @JvmStatic
+    fun takeFreshAlternate(videoId: String?, failedClass: String?): AudioResult? {
+        try {
+            if (videoId.isNullOrEmpty()) return null
+            val s = alternateStash.remove(videoId) ?: return null
+            if (s.url.isEmpty()) return null
+            val maxAgeMs = if (s.formatClass == FORMAT_M4A) 6 * 60 * 1000L
+                           else 3 * 60 * 1000L
+            if (System.currentTimeMillis() - s.mintedAtMs > maxAgeMs) return null
+            if (!failedClass.isNullOrEmpty() && failedClass == s.formatClass) return null
+            if (isFormatDeadForVideo(videoId, s.formatClass)) return null
+            return s
+        } catch (_: Throwable) {
+            return null
+        }
+    }
+
     @JvmStatic
     fun extractAudio(videoId: String?, cb: AudioCallback?) =
         extractAudio(videoId, cb, true)
@@ -262,6 +312,7 @@ object FluteStreamResolver {
         out.mintedAtMs = started
         out.freshExtraction = true
         noteChosenFormat(videoId, out.formatClass)
+        stashAlternate(videoId, out)
         DiagnosticsLog.log("ENGINE",
             "InnerTube OK \"$videoId\": ${out.formatClass} " +
             (if (urgent) "urgent" else "background") +

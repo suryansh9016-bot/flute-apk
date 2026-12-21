@@ -6261,7 +6261,11 @@ public class FlutePlaybackService extends MediaSessionService {
             // here with a stream URL, so no offline path changes.
             // Check download BEFORE taking: take is one-shot and
             // destroys the stash even when we then refuse it.
-            FluteStreamResolver.AudioResult alt = null; // stash deleted: re-extract below
+            MediaItem curForAlt = player.getCurrentMediaItem();
+            FluteStreamResolver.AudioResult alt =
+                    curForAlt != null && failedMediaId.equals(curForAlt.mediaId)
+                            ? FluteStreamResolver.takeFreshAlternate(vid, marked)
+                            : null;
             if (alt != null) {
                 MediaItem current = player.getCurrentMediaItem();
                 if (current != null && failedMediaId.equals(current.mediaId)) {

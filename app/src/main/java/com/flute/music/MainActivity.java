@@ -473,7 +473,7 @@ public class MainActivity extends Activity {
         // failed init must never block launch; extraction just reports
         // failure later and the web falls back to the YT.Player path.
         try {
-            NewPipeAudio.init();
+            FluteStreamResolver.init();
         } catch (Throwable ignored) {
         }
         currentInstance = new WeakReference<>(this);

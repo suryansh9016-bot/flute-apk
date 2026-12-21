@@ -10,7 +10,7 @@ import java.util.List;
  * full queue. Every entry is one MediaItem with a flute-queue://
  * resolver URI; a ResolvingDataSource turns it into a real stream
  * URL just-in-time on the loader thread (download cache, then
- * StreamUrlCache, then extraction). No neighbour extraction, no
+ * FluteStreamResolver.Cache, then extraction). No neighbour extraction, no
  * slot hints: queue edits diff the timeline, Next/Prev/auto are
  * timeline seeks, repeat-all is ExoPlayer REPEAT_MODE_ALL.
  *

@@ -48,8 +48,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *    and restored to 1 on stop / error / natural end.
  *
  * Stream resolution mirrors the main urgent path in miniature:
- * fully-downloaded cache hit, then StreamUrlCache.getForUrgent,
- * then NewPipeAudio.extractAudio (urgent — a mix start is a user
+ * fully-downloaded cache hit, then FluteStreamResolver.Cache.getForUrgent,
+ * then FluteStreamResolver.extractAudio (urgent — a mix start is a user
  * tap), with the aged cached link as last resort if extraction
  * fails. The data source mirrors FlutePlaybackService.buildPlayer:
  * DefaultHttpDataSource stamped with the default (NewPipe) UA —
@@ -448,7 +448,7 @@ public final class MixSongPlayer {
         // 403s, so past the urgent age we extract fresh and keep
         // the aged entry only as a last resort (same rule as a
         // main-song tap).
-        StreamUrlCache.Entry cached = StreamUrlCache.getForUrgent(videoId);
+        FluteStreamResolver.Cache.Entry cached = FluteStreamResolver.Cache.getForUrgent(videoId);
         if (cached != null) {
             DiagnosticsLog.log("MIX", "stream URL cache hit for \"" + videoId + "\"");
             playUrlLocked(gen, videoId, cached.url, title, artist,
@@ -456,13 +456,13 @@ public final class MixSongPlayer {
                     cached.userAgent);
             return;
         }
-        final StreamUrlCache.Entry agedFallback = StreamUrlCache.peek(videoId);
-        NewPipeAudio.extractAudio(videoId, result -> {
+        final FluteStreamResolver.Cache.Entry agedFallback = FluteStreamResolver.Cache.peek(videoId);
+        FluteStreamResolver.extractAudio(videoId, result -> {
             // Cache a good URL even if this mix was stopped or
             // replaced meanwhile — the main queue may use it. Only
             // playback is generation-guarded.
             if (result != null && result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.putResult(videoId, result);
+                FluteStreamResolver.Cache.putResult(videoId, result);
                 if (gen != generation.get() || !active) return;
                 playUrlLocked(gen, videoId, result.url, title, artist,
                         artworkUrl, result.durationSec, result.formatClass,
@@ -472,7 +472,7 @@ public final class MixSongPlayer {
             if (gen != generation.get() || !active) return;
             if (agedFallback != null
                     && !agedFallback.isExpired(System.currentTimeMillis())
-                    && !NewPipeAudio.isFormatDead(videoId,
+                    && !FluteStreamResolver.isFormatDead(videoId,
                             agedFallback.formatClass)) {
                 DiagnosticsLog.log("MIX", "fresh extraction failed for \""
                         + videoId + "\" — aged cached link as last resort");
@@ -565,27 +565,27 @@ public final class MixSongPlayer {
             // Infer from cache entry format if known via URL class
             failedClass = "";
         }
-        String marked = NewPipeAudio.markStreamFailed(videoId, failedClass, false);
-        StreamUrlCache.invalidate(videoId);
+        String marked = FluteStreamResolver.markStreamFailed(videoId, failedClass);
+        FluteStreamResolver.Cache.invalidate(videoId);
         DiagnosticsLog.log("MIX", "second song stream error " + error.errorCode
                 + " at " + resumeSec + "s — retry " + streamRetryAttempts
                 + "/2 alternate format (failed=" + marked + ")");
         pendingSeekSec = resumeSec;
-        NewPipeAudio.AudioResult alt =
-                NewPipeAudio.takeFreshAlternate(videoId, marked);
+        FluteStreamResolver.AudioResult alt =
+                FluteStreamResolver.takeFreshAlternate(videoId, marked);
         if (alt != null && alt.url != null && !alt.url.isEmpty()) {
-            StreamUrlCache.putResult(videoId, alt);
-            NewPipeAudio.noteChosenFormat(videoId, alt.formatClass);
+            FluteStreamResolver.Cache.putResult(videoId, alt);
+            FluteStreamResolver.noteChosenFormat(videoId, alt.formatClass);
             playUrlLocked(gen, videoId, alt.url, currentTitle, currentArtist,
                     currentArtworkUrl, alt.durationSec, alt.formatClass,
                     alt.userAgent);
             return true;
         }
         stopItemLocked();
-        NewPipeAudio.extractAudio(videoId, result -> {
+        FluteStreamResolver.extractAudio(videoId, result -> {
             if (gen != generation.get() || !active) return;
             if (result != null && result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.putResult(videoId, result);
+                FluteStreamResolver.Cache.putResult(videoId, result);
                 pendingSeekSec = resumeSec;
                 playUrlLocked(gen, videoId, result.url, currentTitle,
                         currentArtist, currentArtworkUrl,
@@ -682,7 +682,7 @@ public final class MixSongPlayer {
                 } catch (Throwable ignored) {}
                 if (retryStreamLocked(error)) return;
                 if (!currentVideoId.isEmpty()) {
-                    StreamUrlCache.invalidate(currentVideoId);
+                    FluteStreamResolver.Cache.invalidate(currentVideoId);
                 }
                 failLocked(generation.get(),
                         "mix stream error " + error.errorCode
