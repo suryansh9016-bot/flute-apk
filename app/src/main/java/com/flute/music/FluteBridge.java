@@ -45,7 +45,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -502,262 +501,6 @@ public class FluteBridge {
         });
     }
 
-    /** Pre-resolve the next track natively so ExoPlayer can auto-advance. */
-    @JavascriptInterface
-    public void innerTubeSetNext(final String videoId, final String title, final String artist,
-                                 final String artworkUrl, final long durationMs) {
-        // Re-check (2026-12-16): same slot generation as
-        // setNativeNextTrack (they compete for one slot), and a
-        // failed/dead resolve CLEARS the slot — the old code left
-        // the previous queue's next queued to auto-advance into.
-        final long gen = nextGen.incrementAndGet();
-        innerTube.getStream(videoId, result -> {
-            if (gen != nextGen.get()) {
-                DiagnosticsLog.log("ENGINE", "stale InnerTube SET_NEXT discarded for \"" + videoId + "\"");
-                return;
-            }
-            MainActivity a = activityRef.get();
-            // Per-video death only (audit 2026-12-19): this URL
-            // was minted seconds ago by getStream; a GLOBAL-only
-            // mark is evidence about other songs' aged urls and
-            // must not clear the slot (Abyss rule, same as the
-            // service refill). The service hint gate records the
-            // age proof on acceptance.
-            boolean deadFormat = result.url != null && !result.url.isEmpty()
-                    && NewPipeAudio.isFormatDeadForVideo(videoId,
-                            NewPipeAudio.formatClassOfUrl(result.url));
-            if (a != null && result.url != null && !result.url.isEmpty() && !deadFormat) {
-                a.setNativeNext(result.url, title, artist, artworkUrl, durationMs, videoId,
-                        result.userAgent);
-            } else {
-                if (a != null) a.clearNativeNext();
-                else FlutePlaybackService.startClearNext(appContext);
-                // v1.8.3: this was silent — a failed pre-resolve just
-                // meant "native ends the track and the web radio takes
-                // over", with nothing in Diagnostics to tell a failed
-                // extraction apart from a track that was never queued.
-                String why = (result.error != null && !result.error.isEmpty())
-                        ? result.error : result.playabilityStatus;
-                DiagnosticsLog.log("ENGINE", "SET_NEXT extract FAILED for \"" + videoId + "\" (" + why + ")");
-            }
-            // On failure: no next URL — native just ends the track and
-            // the web radio path takes over, as in v1.2.
-        });
-    }
-
-    /** v1.6: YouTube Music artist search — real profile avatars +
-     *  browseIds for the Artists tab. Callback:
-     *  __fluteInnerTubeSearchArtistsResult(json {requestId, clientUsed,
-     *  error, artists: [{browseId, name, thumbnail}]}). */
-    @JavascriptInterface
-    public void innerTubeSearchArtists(final String query, final String requestId) {
-        innerTube.searchArtists(query, (artists, clientUsed, error) -> {
-            try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
-                out.put("error", error == null ? "" : error);
-                JSONArray arr = new JSONArray();
-                for (InnerTubeClient.Artist a : artists) arr.put(a.toJson());
-                out.put("artists", arr);
-                callJs("window.__fluteInnerTubeSearchArtistsResult && window.__fluteInnerTubeSearchArtistsResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** v1.9.30 (APK 1.8.18): Artists-filtered search — same callback
-     *  shape as innerTubeSearchArtists, different window:
-     *  __fluteInnerTubeSearchArtistsFilteredResult(json {requestId,
-     *  clientUsed, error, artists}). */
-    @JavascriptInterface
-    public void innerTubeSearchArtistsFiltered(final String query, final String requestId) {
-        innerTube.searchArtistsFiltered(query, (artists, clientUsed, error) -> {
-            try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
-                out.put("error", error == null ? "" : error);
-                JSONArray arr = new JSONArray();
-                for (InnerTubeClient.Artist a : artists) arr.put(a.toJson());
-                out.put("artists", arr);
-                callJs("window.__fluteInnerTubeSearchArtistsFilteredResult && window.__fluteInnerTubeSearchArtistsFilteredResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** v1.9.30 (APK 1.8.18): Albums-filtered search. Callback:
-     *  __fluteInnerTubeSearchAlbumsFilteredResult(json {requestId,
-     *  clientUsed, error, albums: [{browseId, title, artist, year,
-     *  thumbnail}]}). */
-    @JavascriptInterface
-    public void innerTubeSearchAlbumsFiltered(final String query, final String requestId) {
-        innerTube.searchAlbumsFiltered(query, (albums, clientUsed, error) -> {
-            try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
-                out.put("error", error == null ? "" : error);
-                JSONArray arr = new JSONArray();
-                for (InnerTubeClient.Album a : albums) arr.put(a.toJson());
-                out.put("albums", arr);
-                callJs("window.__fluteInnerTubeSearchAlbumsFilteredResult && window.__fluteInnerTubeSearchAlbumsFilteredResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** v1.9.28 (APK 1.8.17): artist photo via Deezer, fetched natively.
-     *  The web Deezer fetch is CORS-blocked in the WebView (no
-     *  Access-Control-Allow-Origin, verified live 2026-12-07), so the
-     *  phone only gets artist photos through this bridge — iTunes
-     *  musicArtist results carry no artwork at all. Exact-name match
-     *  only (same rule as the web fallback in lib/deezer.ts): a
-     *  near-miss would be a wrong photo. Callback:
-     *  __fluteNativeArtistImageResult(json {requestId, imageUrl,
-     *  error}). Runs on its own single thread, never the JS thread,
-     *  and never touches playback, notification, queue or cache. */
-    private static final ExecutorService sArtistImageExecutor =
-            Executors.newSingleThreadExecutor();
-
-    private static String normArtistName(String s) {
-        if (s == null) return "";
-        return s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim();
-    }
-
-    @JavascriptInterface
-    public void searchArtistImage(final String name, final String requestId) {
-        sArtistImageExecutor.execute(() -> {
-            String imageUrl = "";
-            String error = "";
-            HttpURLConnection conn = null;
-            try {
-                String url = "https://api.deezer.com/search/artist?q="
-                        + URLEncoder.encode(name, "UTF-8") + "&limit=5";
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                conn.setRequestProperty("Accept", "application/json");
-                int code = conn.getResponseCode();
-                if (code != 200) {
-                    error = "deezer http " + code;
-                } else {
-                    BufferedReader r = new BufferedReader(
-                            new InputStreamReader(conn.getInputStream(), "UTF-8"));
-                    StringBuilder sb = new StringBuilder();
-                    String line;
-                    while ((line = r.readLine()) != null) sb.append(line);
-                    r.close();
-                    JSONArray data = new JSONObject(sb.toString()).optJSONArray("data");
-                    String target = normArtistName(name);
-                    if (data != null) {
-                        for (int i = 0; i < data.length(); i++) {
-                            JSONObject a = data.optJSONObject(i);
-                            if (a == null) continue;
-                            if (!normArtistName(a.optString("name", "")).equals(target)) continue;
-                            imageUrl = a.optString("picture_big", "");
-                            if (imageUrl.isEmpty()) imageUrl = a.optString("picture_medium", "");
-                            // Deezer's no-photo placeholder (empty hash
-                            // segment) is not a real face — report no
-                            // photo so fallbacks/monogram win.
-                            if (imageUrl.contains("/artist//")) imageUrl = "";
-                            break;
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                error = e.getMessage() == null ? "deezer fetch failed" : e.getMessage();
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-            try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("imageUrl", imageUrl);
-                out.put("error", error);
-                callJs("window.__fluteNativeArtistImageResult && window.__fluteNativeArtistImageResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** v1.8.0: generic InnerTube /browse — the web side needs the raw
-     *  browse JSON (YT Music charts FEmusic_charts → "Trending 20"
-     *  playlist) and parses it itself with the same collectKey /
-     *  parseSearchList helpers as the web leg, so no parsing is
-     *  duplicated natively. Callback:
-     *  __fluteInnerTubeBrowseResult(json {requestId, clientUsed,
-     *  error, json: <raw browse response>}). params is the browse
-     *  params string ("" when the page needs none — the charts page
-     *  takes none). Ladder is WEB_REMIX first, ANDROID_MUSIC fallback,
-     *  same as search(). */
-    @JavascriptInterface
-    public void innerTubeBrowse(final String browseId, final String params, final String requestId) {
-        innerTube.browse(browseId, params, (json, clientUsed, error) -> {
-            try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
-                out.put("error", error == null ? "" : error);
-                if (json != null) out.put("json", json);
-                callJs("window.__fluteInnerTubeBrowseResult && window.__fluteInnerTubeBrowseResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** Similar / radio tracks via InnerTube /next (RDAMVM). Callback:
-     *  __fluteInnerTubeSimilarResult. v2.4: the JSON also carries the
-     *  RDAMVM continuation token so the web side can top the queue up. */
-    @JavascriptInterface
-    public void innerTubeSimilar(final String videoId, final String requestId) {
-        innerTube.getRadio(videoId, result -> {
-            try {
-                JSONObject out = result.toJson();
-                out.put("requestId", requestId);
-                callJs("window.__fluteInnerTubeSimilarResult && window.__fluteInnerTubeSimilarResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** v2.4: spend a saved RDAMVM continuation token for the next radio
-     *  batch. Callback: __fluteInnerTubeRadioNextResult(json). */
-    @JavascriptInterface
-    public void innerTubeRadioNext(final String continuation, final String requestId) {
-        innerTube.getRadioContinuation(continuation, result -> {
-            try {
-                JSONObject out = result.toJson();
-                out.put("requestId", requestId);
-                callJs("window.__fluteInnerTubeRadioNextResult && window.__fluteInnerTubeRadioNextResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
-    /** Which backend served the last song — used by Diagnostics. No-op if unused. */
-    @JavascriptInterface
-    public void innerTubeRefreshVisitorData() {
-        innerTube.refreshVisitorData();
-    }
-
-    /** v2.2: native connection probe for Diagnostics. Callback:
-     *  __fluteInnerTubeProbeResult(json {requestId, reachable, ms, detail}).
-     *  Asks the native InnerTube client directly — if this works while the
-     *  web fetch is blocked, the phone's WebView/network is the problem,
-     *  not YouTube. */
-    @JavascriptInterface
-    public void innerTubeProbe(final String requestId) {
-        innerTube.probe(result -> {
-            try {
-                result.put("requestId", requestId);
-                callJs("window.__fluteInnerTubeProbeResult && window.__fluteInnerTubeProbeResult("
-                        + jsString(result.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
-    }
-
     // ------------------------------------------------------------------
     // v1.6 — NewPipeExtractor native playback (ad-free, no 1-sec stop).
     // The web side calls playNativeTrack(videoId, ...) instead of
@@ -765,8 +508,8 @@ public class FluteBridge {
     // audio-only URL on a background thread and the result comes back
     // through window.__fluteNativePlayResult(json {requestId, ok,
     // backend, bitrate, mimeType, error}). On ok:false the web falls
-    // back to its YT.Player path for the same track. setNativeNextTrack
-    // pre-resolves the next track so ExoPlayer can auto-advance.
+    // back to its YT.Player path for the same track. The native
+    // timeline holds the whole queue; there are no neighbour hints.
     // ------------------------------------------------------------------
 
     /** v1.6: the newest playNativeTrack request wins. A user tapping
@@ -774,23 +517,6 @@ public class FluteBridge {
      *  have A start playing over B — the stale callback reports its
      *  result (JS ignores it by requestId) but never starts playback. */
     private volatile String currentNativeRequestId = null;
-
-    /** v1.8.7: generation guards for the neighbour slots + the
-     *  stream-URL cache (see StreamUrlCache). NewPipe extraction is
-     *  a ~1s network call with no cancellation (NewPipeAudio uses a
-     *  cached thread pool), so rapid Next/Prev taps launch several
-     *  extractions in parallel and the SLOWEST one used to win: a
-     *  stale SET_NEXT/SET_PREV result landed after the pointer had
-     *  moved and overwrote the neighbour slot with the wrong track
-     *  (2026-12-06 log: "advance PREV miss: expected eqQRPRcoIYo
-     *  but slot holds 9jdLnFYQh4s"). Each neighbour write captures
-     *  its generation; the callback applies only when it is still
-     *  the latest. playNativeTrack already had a requestId guard —
-     *  it just ran AFTER the JS callback; now it runs BEFORE it, so
-     *  a stale result never reaches the web at all. */
-    private final AtomicLong nextGen = new AtomicLong(0);
-    private final AtomicLong prevGen = new AtomicLong(0);
-    private final AtomicLong next2Gen = new AtomicLong(0);
 
     /** v1.8.7: resolve a stream URL through the cache first. On a
      *  hit the callback fires on the main thread with the cached
@@ -1667,147 +1393,6 @@ public class FluteBridge {
         } catch (Exception ignored) {}
     }
 
-    /** Pre-resolve the next track's audio URL so ExoPlayer auto-advances.
-     *  Silent on failure — the web side advances itself on
-     *  __fluteNativeEnded when no next track was queued.
-     *  v1.8.7: generation-guarded + cached — a stale extraction (the
-     *  pointer moved on while it was running) is discarded instead
-     *  of overwriting the next slot with the wrong track, and a
-     *  recently-resolved URL skips the ~1s extraction entirely.
-     *  v1.8.13: optional 6th arg — the web queue entry's instance id,
-     *  threaded to the service so the MediaItem carries
-     *  videoId#instanceId (stacked copies of one song stay distinct). */
-    @JavascriptInterface
-    public void setNativeNextTrack(final String videoId, final String title, final String artist,
-                                   final String artworkUrl, final long durationMs, final String instanceId) {
-        final long gen = nextGen.incrementAndGet();
-        resolveAudioBg(videoId, result -> {
-            if (gen != nextGen.get()) {
-                DiagnosticsLog.log("ENGINE", "stale SET_NEXT discarded for \"" + videoId + "\"");
-                return;
-            }
-            MainActivity a = activityRef.get();
-            if (result.url != null && !result.url.isEmpty()) {
-                // Audit: apply via appContext when the activity is
-                // gone — background auto-advance needs the slot even
-                // if the WebView/activity died during extraction.
-                if (a != null) {
-                    a.setNativeNext(result.url, title, artist, artworkUrl,
-                            durationMs, videoId, result.userAgent, instanceId);
-                } else {
-                    FlutePlaybackService.startSetNext(appContext, result.url, title,
-                            artist, artworkUrl, videoId, result.userAgent, instanceId);
-                }
-            } else {
-                // Audit: resolve failed — clear the slot, or the
-                // previous queue's next auto-advances at song end.
-                if (a != null) a.clearNativeNext();
-                else FlutePlaybackService.startClearNext(appContext);
-            }
-        });
-    }
-
-    /** v1.8.5: mirror of setNativeNextTrack for the PREVIOUS track —
-     *  the [prev, current, next] window that makes Prev instant
-     *  instead of a ~1s re-extract. v1.8.7: same generation guard +
-     *  cache as setNativeNextTrack. v1.8.13: 6th arg instanceId, same
-     *  as setNativeNextTrack. */
-    @JavascriptInterface
-    public void setNativePrevTrack(final String videoId, final String title, final String artist,
-                                   final String artworkUrl, final long durationMs, final String instanceId) {
-        final long gen = prevGen.incrementAndGet();
-        resolveAudioBg(videoId, result -> {
-            if (gen != prevGen.get()) {
-                DiagnosticsLog.log("ENGINE", "stale SET_PREV discarded for \"" + videoId + "\"");
-                return;
-            }
-            MainActivity a = activityRef.get();
-            if (result.url != null && !result.url.isEmpty()) {
-                // Audit: apply via appContext when the activity is
-                // gone — background auto-advance needs the slot even
-                // if the WebView/activity died during extraction.
-                if (a != null) {
-                    a.setNativePrev(result.url, title, artist, artworkUrl,
-                            durationMs, videoId, result.userAgent, instanceId);
-                } else {
-                    FlutePlaybackService.startSetPrev(appContext, result.url, title,
-                            artist, artworkUrl, videoId, result.userAgent, instanceId);
-                }
-            } else {
-                if (a != null) a.clearNativePrev();
-                else FlutePlaybackService.startClearPrev(appContext);
-            }
-        });
-    }
-
-    /** v1.8.7: mirror of setNativeNextTrack for the SECOND-next
-     *  track — the [prev, current, next, next2] window. A rapid
-     *  second Next tap seeks to an already-queued item instead of
-     *  falling back to a full re-extract + ACTION_PLAY teardown. v1.8.13: 6th arg instanceId, same as setNativeNextTrack. */
-    @JavascriptInterface
-    public void setNativeNext2Track(final String videoId, final String title, final String artist,
-                                    final String artworkUrl, final long durationMs, final String instanceId) {
-        final long gen = next2Gen.incrementAndGet();
-        resolveAudioBg(videoId, result -> {
-            if (gen != next2Gen.get()) {
-                DiagnosticsLog.log("ENGINE", "stale SET_NEXT2 discarded for \"" + videoId + "\"");
-                return;
-            }
-            MainActivity a = activityRef.get();
-            if (result.url != null && !result.url.isEmpty()) {
-                // Audit: apply via appContext when the activity is
-                // gone — background auto-advance needs the slot even
-                // if the WebView/activity died during extraction.
-                if (a != null) {
-                    a.setNativeNext2(result.url, title, artist, artworkUrl,
-                            durationMs, videoId, result.userAgent, instanceId);
-                } else {
-                    FlutePlaybackService.startSetNext2(appContext, result.url, title,
-                            artist, artworkUrl, videoId, result.userAgent, instanceId);
-                }
-            } else {
-                if (a != null) a.clearNativeNext2();
-                else FlutePlaybackService.startClearNext2(appContext);
-            }
-        });
-    }
-
-    /** v1.8.5: drop the queued next / previous item (the track there
-     *  was removed or reordered away on the web side). */
-    @JavascriptInterface
-    public void clearNativeNextTrack() {
-        // Audit (2026-12-16): bump the generation — a neighbour
-        // extraction still in flight used to land AFTER the clear
-        // and re-add the removed track to the window.
-        nextGen.incrementAndGet();
-        MainActivity a = activityRef.get();
-        if (a != null) a.clearNativeNext();
-        else FlutePlaybackService.startClearNext(appContext);
-    }
-
-    @JavascriptInterface
-    public void clearNativePrevTrack() {
-        // Audit (2026-12-16): bump the generation — a neighbour
-        // extraction still in flight used to land AFTER the clear
-        // and re-add the removed track to the window.
-        prevGen.incrementAndGet();
-        MainActivity a = activityRef.get();
-        if (a != null) a.clearNativePrev();
-        else FlutePlaybackService.startClearPrev(appContext);
-    }
-
-    /** v1.8.7: drop the queued second-next item. */
-    @JavascriptInterface
-    public void clearNativeNext2Track() {
-        // Audit (2026-12-16): bump the generation — a neighbour
-        // extraction still in flight used to land AFTER the clear
-        // and re-add the removed track to the window.
-        next2Gen.incrementAndGet();
-        MainActivity a = activityRef.get();
-        if (a != null) a.clearNativeNext2();
-        else FlutePlaybackService.startClearNext2(appContext);
-    }
-
     /**
      * v1.8.14: NATIVE QUEUE OWNERSHIP — the web sends its full queue
      * + pointer here whenever the queue or the pointer changes.
@@ -1920,8 +1505,6 @@ public class FluteBridge {
                     // stale-based to native. Pass through verbatim.
                     if (state.has("queueRevision")) out.put("queueRevision", state.optLong("queueRevision", 0));
                     if (state.has("queueOwnerStage")) out.put("queueOwnerStage", state.optString("queueOwnerStage", ""));
-                    if (state.has("queueStage2Enabled")) out.put("queueStage2Enabled", state.optBoolean("queueStage2Enabled", false));
-                    if (state.has("queueStage2Active")) out.put("queueStage2Active", state.optBoolean("queueStage2Active", false));
                     if (state.has("queueWebRevision")) out.put("queueWebRevision", state.optLong("queueWebRevision", 0));
                     out.put("supersededAtMs", state.optLong("supersededAtMs", 0));
                     out.put("supersededReason", state.optString("supersededReason", ""));
@@ -1944,9 +1527,8 @@ public class FluteBridge {
     }
 
     /**
-     * v1.8.2: gapless manual Next. Asks the service (on the main thread
-     * — ExoPlayer verifies the application thread) whether the requested
-     * videoId is already the queued next item; if so it seeks to it and
+     * Gapless manual Next. Asks the service (main thread) to seek
+     * the timeline to the exact queue index/instance; if so it seeks and
      * the transition is seamless because ExoPlayer pre-buffered it. The
      * answer comes back async through
      * window.__fluteNativeAdvanceResult(json {requestId, ok}) — the web
@@ -1954,7 +1536,7 @@ public class FluteBridge {
      * normal resolve-and-play path when ok is false.
      */
     @JavascriptInterface
-    public void advanceNativeNext(final String videoId, final String requestId) {
+    public void advanceNativeNext(final int queueIndex, final String instanceId, final String requestId) {
         MainActivity a = activityRef.get();
         if (a == null) {
             try {
@@ -1976,7 +1558,7 @@ public class FluteBridge {
             boolean ok = false;
             try {
                 if (System.currentTimeMillis() - advanceRequestedAtMs <= 1100) {
-                    ok = FlutePlaybackService.advanceToNextIfQueued(videoId);
+                    ok = FlutePlaybackService.seekToQueueIndexIfQueued(queueIndex, instanceId);
                 } else {
                     DiagnosticsLog.log("ENGINE", "advanceNativeNext answer too late (>1.1s main-thread queue) — not seeking, web fallback owns it");
                 }
@@ -1994,16 +1576,15 @@ public class FluteBridge {
     }
 
     /**
-     * v1.8.5: instant manual Prev — mirror of advanceNativeNext.
-     * Asks the service (main thread) whether the requested videoId
-     * is already the queued PREVIOUS item; if so it seeks to it and
+     * Instant manual Prev — mirror of advanceNativeNext with the
+     * exact queue index/instance; if so it seeks to it and
      * the transition is seamless because ExoPlayer pre-buffered it.
      * Answers through the SAME __fluteNativeAdvanceResult callback
      * (the web side shares the pending map — the requestId prefix
      * 'advp' keeps the two directions apart).
      */
     @JavascriptInterface
-    public void advanceNativePrev(final String videoId, final String requestId) {
+    public void advanceNativePrev(final int queueIndex, final String instanceId, final String requestId) {
         MainActivity a = activityRef.get();
         if (a == null) {
             try {
@@ -2025,7 +1606,7 @@ public class FluteBridge {
             boolean ok = false;
             try {
                 if (System.currentTimeMillis() - advanceRequestedAtMs <= 1100) {
-                    ok = FlutePlaybackService.advanceToPreviousIfQueued(videoId);
+                    ok = FlutePlaybackService.seekToQueueIndexIfQueued(queueIndex, instanceId);
                 } else {
                     DiagnosticsLog.log("ENGINE", "advanceNativePrev answer too late (>1.1s main-thread queue) — not seeking, web fallback owns it");
                 }
@@ -2220,23 +1801,6 @@ public class FluteBridge {
     @JavascriptInterface
     public boolean getParallelPlay() {
         return FlutePlaybackService.isParallelPlay(appContext);
-    }
-
-    /** Stage 2 full-queue timeline flag (separate checkpoint,
-     *  default OFF, not live). Persisted natively; applies at
-     *  player build, or immediately when the live player was
-     *  built with the resolver factory. No UI toggle yet —
-     *  bridge-only until Suryansh approves enabling it. */
-    @JavascriptInterface
-    public void setQueueOwnerStage2(final boolean on) {
-        DiagnosticsLog.log("STATE", "bridge setQueueOwnerStage2: " + on);
-        mainHandler.post(() ->
-                FlutePlaybackService.setQueueOwnerStage2(appContext, on));
-    }
-
-    @JavascriptInterface
-    public boolean getQueueOwnerStage2() {
-        return FlutePlaybackService.isQueueOwnerStage2(appContext);
     }
 
     /** Half Volume toggle: persist + reapply live gains. */
@@ -3193,15 +2757,6 @@ public class FluteBridge {
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.playNative(url, title, artist, artworkUrl, durationMs, videoId));
-    }
-
-    /** Give the native player the next track so it can auto-advance. */
-    @JavascriptInterface
-    public void setNext(String url, String title, String artist, String artworkUrl,
-                        long durationMs, String videoId) {
-        MainActivity a = activityRef.get();
-        if (a == null) return;
-        a.runOnUiThread(() -> a.setNativeNext(url, title, artist, artworkUrl, durationMs, videoId));
     }
 
     @JavascriptInterface

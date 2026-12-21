@@ -10,7 +10,7 @@ import java.util.Map;
  * cancellation (NewPipeAudio's pool has no cancellation), and the
  * web re-syncs the native [prev, current, next] window on EVERY
  * track change. The neighbour URLs were re-extracted from scratch
- * every time, so SET_NEXT landed 1-2s after the track started and
+ * every time, so the next item landed 1-2s after the track started and
  * a fast second tap always missed and fell back to a full
  * ACTION_PLAY teardown (the play -> micro-stop -> play stutter).
  * With the cache, a neighbour re-sync for a recently-resolved

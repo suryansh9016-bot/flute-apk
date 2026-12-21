@@ -392,7 +392,10 @@ public class InnerTubeClient {
     }
 
     // Player ladder: ANDROID_VR 1.60.19 (exact Oculus Quest 3
-    // payload) first, then IOS, then ANDROID_MUSIC. The stale
+    // payload) first, then IOS. ANDROID_MUSIC left the PLAYER
+    // ladder 2026-12-21: LOGIN_REQUIRED with no streamingData
+    // wasted ~755ms inside 403 recovery (search/next keep it).
+    // The stale
     // embedded-player profile was removed 2026-12-20 after it
     // returned HTTP 403 in the phone log; no invented replacement
     // version is used — these are the profiles already in the repo.
@@ -426,7 +429,7 @@ public class InnerTubeClient {
             "DESKTOP", "", "", "", "", 0);
 
     private static final ClientDef[] SEARCH_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
-    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS, ANDROID_MUSIC};
+    private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
     // Per-client player cooldown (2026-12-20): one stale/blocked
@@ -1111,7 +1114,7 @@ public class InnerTubeClient {
 
     /** Fast path (2026-12-20, RiMusic-style): ONE direct /player
      *  POST on the caller's (background) thread — no executor hop,
-     *  no 3-host ladder. ANDROID_VR -> IOS -> ANDROID_MUSIC,
+     *  no 3-host ladder. ANDROID_VR -> IOS,
      *  skipping only a profile in its own cooldown. Each early
      *  profile is capped so a slow first answer cannot consume
      *  the whole urgent budget. Returns null on any failure
@@ -1123,7 +1126,7 @@ public class InnerTubeClient {
                                           String preferClass,
                                           long deadlineMs) {
         long start = System.currentTimeMillis();
-        ClientDef[] ladder = {ANDROID_VR, IOS, ANDROID_MUSIC};
+        ClientDef[] ladder = {ANDROID_VR, IOS};
         String lastErr = "";
         for (int i = 0; i < ladder.length; i++) {
             ClientDef c = ladder[i];
@@ -1430,8 +1433,7 @@ public class InnerTubeClient {
     /** Audio-only format preference: opus 251, aac 140, then bitrate. */
     /** v1.8.9: tier for InnerTube adaptive audio formats — the same
      *  rule as NewPipeAudio.audioTrackTier on the live path. This is
-     *  the legacy path (innerTubePlay / innerTubeSetNext /
-     *  innerTubeStreamUrl — currently uncalled by the web, which plays
+     *  the legacy path (innerTubePlay / innerTubeStreamUrl — currently uncalled by the web, which plays
      *  through playNativeTrack/NewPipe), fixed for the same bug class:
      *  the old formatRank/bitrate sort let a higher-bitrate AI-dubbed
      *  track win. The player response marks each format's audioTrack
@@ -1570,7 +1572,7 @@ public class InnerTubeClient {
                     if (da != db) return da ? 1 : -1;
                     // Both dead (extraction audit 2026-12-19): this
                     // fresh mint is the last native try and may sit
-                    // in a neighbour slot — m4a ages better there
+                    // in the cache — m4a ages better there
                     // (same rule as NewPipeAudio background
                     // both-dead), instead of default ranking
                     // re-picking opus.

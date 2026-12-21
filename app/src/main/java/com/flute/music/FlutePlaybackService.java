@@ -75,58 +75,21 @@ import java.util.concurrent.atomic.AtomicReference;
  * depends on the WebView staying awake, which is exactly why a plain
  * WebView wrapper pauses on lock and this one does not.
  *
- * v1.8.14: NATIVE QUEUE OWNERSHIP. The service now owns the full
- * queue (see syncNativeQueue / sNativeQueue below): the web sends its
- * queue + pointer, the service persists it, and notification /
- * headset / natural-end advances resolve and play from it natively
- * instead of asking the WebView. The [prev, current, next, next2]
- * window (SET_NEXT / SET_PREV / SET_NEXT2) still works as before —
- * the web keeps sending window hints and they pre-warm stream URLs —
- * but no Next/Prev/auto-advance DECISION reads the window any more.
- * Root cause fixed (verified on 1.8.13, installed on the user's
- * phone 2026-12-07): notification Prev ALWAYS forwarded to the
- * WebView and notification Next did so whenever no next item was
- * queued, and the 1.8.13 keep-the-WebView-alive changes did NOT fix
- * it — the WebView-dependent path is proven broken on his phone, so
- * the queue must live here.
- *
- * Stage 1 ExoPlayer single-queue-owner checkpoint (2026-12-20):
- * the ownership protocol + shadow invariant live in
- * FluteQueueOwner. Web syncs carry session+revision (stale
- * same-session syncs are rejected), every native queue/pointer
- * mutation bumps a persisted native revision the web adopts back,
- * and the ExoPlayer window is shadow-checked against the queue
- * store in diagnostics. Playback still uses the proven
- * [prev, current, next, next2] window — the full-queue timeline
- * cutover is Stage 2, behind this same revision contract.
- *
- * Stage 2 checkpoint (2026-12-20, separate, NOT live): the
- * full-queue timeline code lives in FluteQueueTimeline + the
- * stage2 methods below, dormant behind the persisted
- * queue_owner_stage2 flag (default OFF). Flag OFF, or a player
- * built without the resolver factory, keeps the Stage 1 window
- * path exactly. Flag ON at player build: every queue entry is
- * one timeline MediaItem with a flute-queue:// resolver URI,
- * resolved just-in-time by ResolvingDataSource; queue edits
- * diff the timeline without reloading the current item,
- * Next/Prev/auto-advance are timeline seeks, repeat-all is
- * REPEAT_MODE_ALL, and neighbour hints become no-ops.
+ * Strict Stage 1 (2026-12-21): ExoPlayer is the single queue
+ * owner. The timeline holds EVERY queue entry as one MediaItem
+ * with a flute-queue:// resolver URI, resolved just-in-time by
+ * ResolvingDataSource (download cache, then stream cache, then
+ * extraction). There is no sliding neighbour window, no slot
+ * hints and no pointer repair: Next/Prev/auto-advance are
+ * timeline seeks, queue edits diff the timeline without
+ * reloading the current item, repeat-all is REPEAT_MODE_ALL,
+ * and the web is a passive mirror of the native index.
+ * Web syncs carry session+revision (stale same-session syncs
+ * are rejected); native mutations bump a persisted revision.
  */
 public class FlutePlaybackService extends MediaSessionService {
 
     public static final String ACTION_PLAY = "com.flute.music.PLAY";
-    public static final String ACTION_SET_NEXT = "com.flute.music.SET_NEXT";
-    /** v1.8.5: pre-queue the PREVIOUS track — the native playlist
-     *  keeps a rolling [prev, current, next] window so Prev is a
-     *  pre-buffered seek (instant) instead of a full re-extract
-     *  (~1s of nothing while Next was instant). */
-    public static final String ACTION_SET_PREV = "com.flute.music.SET_PREV";
-    /** v1.8.7: the SECOND-next slot — the window is now
-     *  [prev, current, next, next2], so a rapid second Next tap can
-     *  seek to an already-queued item instead of falling back to a
-     *  full re-extract + ACTION_PLAY teardown (the play ->
-     *  micro-stop -> play stutter on every fast tap). */
-    public static final String ACTION_SET_NEXT2 = "com.flute.music.SET_NEXT2";
     public static final String ACTION_PAUSE = "com.flute.music.PAUSE";
     public static final String ACTION_RESUME = "com.flute.music.RESUME";
     public static final String ACTION_SEEK = "com.flute.music.SEEK";
@@ -150,11 +113,6 @@ public class FlutePlaybackService extends MediaSessionService {
             "com.flute.music.WEB_ENGINE_STOP";
 
     public static final String EXTRA_URL = "url";
-    /** v1.8.5: with a SET_NEXT / SET_PREV intent — drop that slot's
-     *  item instead of writing one (the track there was removed or
-     *  reordered away on the web side). Without the clear, the
-     *  current song ending would auto-advance into the removed track. */
-    public static final String EXTRA_CLEAR_SLOT = "clearSlot";
     /** v2.7: the exact User-Agent that fetched this stream — ExoPlayer
      *  must send the SAME UA or YouTube's CDN rejects it with HTTP 403
      *  (ExoPlayer code 2004). */
@@ -190,8 +148,7 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     /** v1.8.13: the mediaId an intent SHOULD produce — videoId, plus
-     *  #instanceId when the web supplied one. The SET_NEXT / SET_NEXT2
-     *  / SET_PREV dedup compares against this (not the bare videoId). */
+     *  #instanceId when the web supplied one. The explicit-play dedup compares against this (not the bare videoId). */
     private static String expectedMediaId(Intent intent) {
         String videoId = intent.getStringExtra(EXTRA_VIDEO_ID);
         if (videoId == null) return "";
@@ -479,7 +436,6 @@ public class FlutePlaybackService extends MediaSessionService {
             cancelPendingLoad("web engine fallback");
             clearOptimisticCard();
             try { disarmStallWatchdog(false); } catch (Throwable ignored) {}
-            try { disarmFreshLinkRefresh(); } catch (Throwable ignored) {}
             if (player != null) {
                 try { player.pause(); } catch (Throwable ignored) {}
                 if (player.getCurrentMediaItem() == null) {
@@ -625,6 +581,15 @@ public class FlutePlaybackService extends MediaSessionService {
     // builds first) or a cancel (card missing) always re-runs
     // the hold for real; expiry is the next build/cancel.
     private volatile Notification foregroundHeldNotification;
+    private volatile String foregroundHeldSignature = "";
+    private static String notificationSignature(Notification n) {
+        if (n == null || n.extras == null) return "";
+        CharSequence t = n.extras.getCharSequence(Notification.EXTRA_TITLE);
+        CharSequence x = n.extras.getCharSequence(Notification.EXTRA_TEXT);
+        CharSequence sub = n.extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
+        return String.valueOf(t) + "|" + String.valueOf(x)
+                + "|" + String.valueOf(sub) + "|" + n.when;
+    }
     private boolean foregroundHoldRepost = false;
     private boolean foregroundHoldVerifyArmed = false;
 
@@ -700,6 +665,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private void cancelPausedForegroundHold() {
         try {
             foregroundHeldNotification = null;
+                foregroundHeldSignature = "";
             foregroundHoldRepost = false;
             foregroundHoldVerifyArmed = false;
             mainHandler.removeCallbacks(foregroundHoldRunnable);
@@ -725,14 +691,19 @@ public class FlutePlaybackService extends MediaSessionService {
             boolean media3Foreground = !sWebEngineActive
                     && player.getPlayWhenReady()
                     && (state == Player.STATE_READY
-                            || state == Player.STATE_BUFFERING);
+                            || state == Player.STATE_BUFFERING
+                            || errorMaskActive());
             if (media3Foreground) {
                 foregroundHeldNotification = null;
+                foregroundHeldSignature = "";
                 return; // Media3 owns foreground now
             }
             Notification notification = lastMediaNotification;
             if (notification == null) return;
-            if (notification == foregroundHeldNotification
+            if ((notification == foregroundHeldNotification
+                    || (!foregroundHeldSignature.isEmpty()
+                            && foregroundHeldSignature.equals(
+                                    notificationSignature(notification))))
                     && isCardPosted()) {
                 // Identical card already posted and promoted by
                 // us, and no new build/cancel since (either would
@@ -750,6 +721,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // held marker must not let startForegroundWith
                 // skip the re-promotion after the re-post below.
                 foregroundHeldNotification = null;
+                foregroundHeldSignature = "";
             }
             if (repost) {
                 NotificationManager nm =
@@ -808,8 +780,13 @@ public class FlutePlaybackService extends MediaSessionService {
         // this marker holds; hard stop/task removal/destroy
         // clear it via cancelPausedForegroundHold.
         if (notification != null
-                && notification == foregroundHeldNotification
+                && (notification == foregroundHeldNotification
+                        || (!foregroundHeldSignature.isEmpty()
+                                && foregroundHeldSignature.equals(
+                                        notificationSignature(notification))))
                 && isCardPosted()) {
+            foregroundHeldNotification = notification;
+            foregroundHeldSignature = notificationSignature(notification);
             return true;
         }
         try {
@@ -824,6 +801,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         notification);
             }
             foregroundHeldNotification = notification;
+            foregroundHeldSignature = notificationSignature(notification);
             return true;
         } catch (Throwable t) {
             DiagnosticsLog.log("NOTIF", "startForeground failed: " + t);
@@ -1079,9 +1057,8 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
-    /** Load one queue entry paused (restart restore). Generation-
-     *  guarded like an advance: a web ACTION_PLAY landing during
-     *  the resolve wins and this load is discarded. */
+    /** Load the timeline paused (restart restore): metadata
+     *  only, ZERO extraction — prepare waits for Play. */
     private void loadRestoredEntryPaused(final int targetIndex,
                                          final long positionMs) {
         try {
@@ -1096,40 +1073,20 @@ public class FlutePlaybackService extends MediaSessionService {
                 sNativeQueueIndex = targetIndex;
                 persistNativeQueueLocked(getApplicationContext());
             }
-            final String videoId = entry.optString("videoId", "");
-            if (videoId.isEmpty()) return;
-            final long gen = sNativeAdvanceGen.incrementAndGet();
-            resolveQueueStream(videoId, result -> {
-                try {
-                    if (gen != sNativeAdvanceGen.get() || player == null
-                            || player.getCurrentMediaItem() != null) {
-                        return; // a newer play won
-                    }
-                    if (result == null || result.url == null
-                            || result.url.isEmpty()) {
-                        DiagnosticsLog.log("NOTIF",
-                                "paused restore resolve failed for \"" + videoId + "\"");
-                        return; // cleanup runnable removes placeholder
-                    }
-                    MediaItem item = toMediaItem(result.url, entry, uaOf(result));
-                    if (item == null) return;
-                    sCurrentVideoId = videoId;
-                    currentUserAgent = uaOf(result);
-                    clearWebEngineMode("native restart restore");
-                    sNativePlaying = true;
-                    player.setMediaItem(item, Math.max(0, positionMs));
-                    player.pause();
-                    player.prepare();
-                    updateCustomLayout(false);
-                    // Replace the placeholder with the exact card
-                    // and keep the service foreground while paused.
-                    schedulePausedForegroundHold(true);
-                    refillWindowFromQueue("restart restore");
-                    DiagnosticsLog.log("NOTIF", "paused card restored — \""
-                            + entry.optString("title", "") + "\"");
-                } catch (Throwable ignored) {
-                }
-            });
+            if (entry.optString("videoId", "").isEmpty()) return;
+            sNativeAdvanceGen.incrementAndGet();
+            sCurrentVideoId = entry.optString("videoId", "");
+            clearWebEngineMode("native restart restore");
+            sNativePlaying = true;
+            if (!applyTimeline("restart restore paused",
+                    targetIndex, Math.max(0, positionMs), false)) {
+                return;
+            }
+            player.pause();
+            updateCustomLayout(false);
+            schedulePausedForegroundHold(true);
+            DiagnosticsLog.log("NOTIF", "paused card restored (0 extraction) — \""
+                    + entry.optString("title", "") + "\"");
         } catch (Throwable ignored) {
         }
     }
@@ -1199,6 +1156,28 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final AtomicLong sErrorRetryGen = new AtomicLong(0);
     private static volatile long sErrorRetryStartedAtMs = 0;
     private static volatile long sErrorRetrySeekPosMs = -1;
+    /** BUFFERING mask (blink laser fix): ON in onPlayerError for
+     *  2004/3003 before retry handling; OFF on READY, terminal
+     *  decision, cancelErrorRetry, hard stop/destroy; expiry
+     *  ERROR_RETRY_TIMEOUT_MS from ON. Readers: SessionPlayer
+     *  getPlaybackState/getPlayerError only — Media3 keeps the
+     *  card foreground instead of demote/hold blink cycles while
+     *  the in-place retry extracts. */
+    private static volatile long sErrorMaskUntilMs = 0;
+    private static volatile String sErrorMaskMediaId = "";
+    /** Format class the resolver last served per videoId — with
+     *  flute-queue:// URIs the failed URL carries no format, so
+     *  2004 marking / READY clearing read this instead of guessing. */
+    private static final java.util.Map<String, String>
+            sResolvedFormatByVideoId =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private boolean errorMaskActive() {
+        return System.currentTimeMillis() < sErrorMaskUntilMs
+                && player != null && player.getPlayWhenReady()
+                && player.getCurrentMediaItem() != null
+                && sErrorMaskMediaId.equals(
+                        player.getCurrentMediaItem().mediaId);
+    }
     private static final long ERROR_RETRY_TIMEOUT_MS = 30_000;
     /** How long an exhausted/failed incident stays a tombstone:
      *  long enough that a double-fired error dedupes on a stable
@@ -1376,101 +1355,26 @@ public class FlutePlaybackService extends MediaSessionService {
     private static volatile String sQueueWebSessionId = "";
     private static volatile long sQueueWebRevision = 0;
     private static volatile String sQueueSignature = "";
-    /** Stage 2 full-queue timeline flag (separate checkpoint,
-     *  default OFF, not live). Lifecycle: ON only when the
-     *  persisted pref is set true AND the player was built with
-     *  the resolver factory (sStage2PlayerBuilt, captured in
-     *  buildPlayer) — toggling the pref under a window-built
-     *  player logs "pending player rebuild" and changes nothing,
-     *  so flute-queue:// items can never land in a player that
-     *  cannot resolve them. OFF (pref false) returns sync/refill
-     *  to the Stage 1 window immediately; the resolver stays in
-     *  the factory for the player's life so an already-loaded
-     *  timeline item never strands. Readers: isStage2Active,
-     *  buildPlayer, getCurrentStateJson, bridge getter. */
-    public static final String NATIVE_QUEUE_KEY_STAGE2 =
-            "queue_owner_stage2";
-    private static volatile boolean sQueueOwnerStage2 = false;
-    private static volatile boolean sQueueOwnerStage2Loaded = false;
-    private boolean sStage2PlayerBuilt = false;
-
-    public static boolean isQueueOwnerStage2(Context ctx) {
-        if (!sQueueOwnerStage2Loaded && ctx != null) {
-            try {
-                sQueueOwnerStage2 = ctx.getSharedPreferences(
-                        NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
-                        .getBoolean(NATIVE_QUEUE_KEY_STAGE2, false);
-            } catch (Throwable ignored) {
-            }
-            sQueueOwnerStage2Loaded = true;
-        }
-        return sQueueOwnerStage2;
-    }
-
-    /** Stage 2 is active only when the flag is ON and THIS
-     *  player was built with the resolver factory. */
-    private boolean isStage2Active() {
-        return sStage2PlayerBuilt && sQueueOwnerStage2;
-    }
-
-    /** Bridge setter (main thread). Persist + apply/rollback on
-     *  the live player when it can honour the flag; otherwise
-     *  the change waits for the next player build. */
-    public static void setQueueOwnerStage2(Context ctx, boolean on) {
-        try {
-            sQueueOwnerStage2 = on;
-            sQueueOwnerStage2Loaded = true;
-            if (ctx != null) {
-                ctx.getSharedPreferences(NATIVE_QUEUE_PREFS,
-                        Context.MODE_PRIVATE).edit()
-                        .putBoolean(NATIVE_QUEUE_KEY_STAGE2, on).apply();
-            }
-            FlutePlaybackService s = sInstance;
-            if (s == null || s.player == null) {
-                DiagnosticsLog.log("STATE", "queue-owner stage2 "
-                        + (on ? "ON" : "OFF")
-                        + " — applies at next player build");
-                return;
-            }
-            if (on && !s.sStage2PlayerBuilt) {
-                DiagnosticsLog.log("STATE", "queue-owner stage2 ON"
-                        + " — pending player rebuild (window player"
-                        + " cannot resolve flute-queue URIs),"
-                        + " Stage 1 window kept");
-                return;
-            }
-            s.applyEffectiveRepeatMode("stage2 toggle");
-            if (on) {
-                s.applyStage2Timeline("stage2 toggle", -1, 0, false);
-            } else {
-                // Rollback: window refill trims the full timeline
-                // back to [prev, current, next, next2] around the
-                // current item; resolver stays for its URI.
-                s.refillWindowFromQueue("stage2 off");
-            }
-            DiagnosticsLog.log("STATE", "queue-owner stage2 "
-                    + (on ? "ON — full-queue timeline" : "OFF — Stage 1 window"));
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /** Player repeat mode for the current repeat name + stage:
-     *  Stage 2 repeat-all loops the full timeline in ExoPlayer;
-     *  Stage 1 must never see REPEAT_MODE_ALL (wrap neighbours
-     *  are materialised by window refill instead). */
+    /** Player repeat mode. Repeat-all loops the timeline in
+     *  ExoPlayer ONLY when looping is the queue rule: >1 playable
+     *  or playlist, and refill-at-end allowed. Lone tap / pure
+     *  session stays OFF so ENDED -> radio/stop still runs. */
     private int effectivePlayerRepeatMode() {
-        if (isStage2Active()) {
-            switch (FluteQueueTimeline.repeatForMode(sRepeatModeName)) {
-                case ALL:
-                    return Player.REPEAT_MODE_ALL;
-                case ONE:
-                    return Player.REPEAT_MODE_ONE;
-                default:
-                    return Player.REPEAT_MODE_OFF;
+        switch (FluteQueueTimeline.repeatForMode(sRepeatModeName)) {
+            case ALL: {
+                synchronized (sNativeQueueLock) {
+                    boolean loopable = !sQueueNoRefillAtEnd
+                            && (countPlayableLocked() > 1
+                                    || sQueueIsPlaylist);
+                    return loopable ? Player.REPEAT_MODE_ALL
+                            : Player.REPEAT_MODE_OFF;
+                }
             }
+            case ONE:
+                return Player.REPEAT_MODE_ONE;
+            default:
+                return Player.REPEAT_MODE_OFF;
         }
-        return ("one".equals(sRepeatModeName) || sRepeatTwo)
-                ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF;
     }
 
     private void applyEffectiveRepeatMode(String why) {
@@ -1480,7 +1384,7 @@ public class FlutePlaybackService extends MediaSessionService {
             DiagnosticsLog.log("STATE", "repeat mode applied (" + why
                     + "): name=" + sRepeatModeName
                     + " playerMode=" + sRepeatMode
-                    + " stage2=" + isStage2Active());
+                   );
         } catch (Throwable ignored) {
         }
     }
@@ -1630,7 +1534,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *  landing mid-advance carried a LONGER queue, sameQueue failed,
      *  the generation bumped and the notification Next advance was
      *  discarded x3; nothing played until the app was opened and
-     *  the web pointer snapped 4->8. A sync whose entry AT the
+     *  the web pointer moved 4->8. A sync whose entry AT the
      *  intended index is still the advance's videoId is the same
      *  queue for pointer purposes, however much refill appended. */
     private static volatile String sPendingAdvanceVideoId = "";
@@ -1896,7 +1800,7 @@ public class FlutePlaybackService extends MediaSessionService {
             sRepeatTwo = "two".equals(m);
             if (!sRepeatTwo) { sLastRepeat2NextAtMs = 0; sLastRepeat2PrevAtMs = 0; }
             FlutePlaybackService s = sInstance;
-            // Stage 2: repeat-all loops the full timeline inside
+            // Timeline: repeat-all loops the full timeline inside
             // ExoPlayer. Stage 1 keeps ONE/OFF only (see
             // effectivePlayerRepeatMode).
             int nativeMode = s != null
@@ -1909,7 +1813,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 s.player.setRepeatMode(nativeMode);
                 DiagnosticsLog.log("STATE", "native repeat mode: " + m
                         + " playerMode=" + nativeMode
-                        + " stage2=" + s.isStage2Active());
+                       );
                 // Audit (shuffle/repeat): reconcile the window with
                 // the new mode. Entering repeat-all must ADD the
                 // wrap neighbours at the queue ends; leaving it
@@ -1918,7 +1822,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // instead of ENDED -> refill/stop. A repeat toggle
                 // changes no queue entry, so no sync/refill was
                 // triggered before. No-op when nothing is loaded.
-                s.refillWindowFromQueue("repeat mode " + m);
+                s.reconcileTimeline("repeat mode " + m);
             }
             if (s != null) {
                 // Repeat mode shares the prefs file; not a queue
@@ -2154,7 +2058,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // old debounced sync must never overwrite a newer queue.
             // Same revision + same signature is idempotent (already
             // applied): no queue replace, no generation bump, but
-            // the window refill safety below still runs. Legacy
+            // the timeline reconcile below still runs. Legacy
             // payloads (older web) accept exactly as before.
             String incomingSession = payload.optString("queueSessionId", "");
             long incomingRevision = payload.optLong("queueRevision", 0);
@@ -2184,7 +2088,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         + " webRev=" + incomingRevision
                         + " nativeRev=" + sNativeQueueRevision);
                 FlutePlaybackService svcIdem = sInstance;
-                if (svcIdem != null) svcIdem.refillWindowFromQueue("queue sync");
+                if (svcIdem != null) svcIdem.reconcileTimeline("queue sync");
                 return;
             }
             synchronized (sNativeQueueLock) {
@@ -2352,7 +2256,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     catch (Throwable ignored) {}
                 });
             }
-            if (svc != null) svc.refillWindowFromQueue("queue sync");
+            if (svc != null) svc.reconcileTimeline("queue sync");
         } catch (Throwable t) {
             DiagnosticsLog.log("STATE", "syncNativeQueue failed: " + t);
         }
@@ -2463,22 +2367,10 @@ public class FlutePlaybackService extends MediaSessionService {
 
     private void resolveQueueStream(final String videoId,
                                     final NewPipeAudio.AudioCallback cb) {
-        resolveQueueStream(videoId, false, true, false, cb);
-    }
-
-    private void resolveQueueStreamBg(final String videoId,
-                                      final NewPipeAudio.AudioCallback cb) {
-        // Stale-slot fix (2026-12-20, Wanting You): a background
-        // neighbour refill must NOT re-serve a cache hit aged past
-        // the fresh-link stale threshold (opus 100s / m4a 240s)
-        // into the window slot — the slot was then born stale and
-        // only aged further. Refresh it in the background; the
-        // aged entry stays as last-resort fallback below.
-        resolveQueueStream(videoId, false, false, true, cb);
+        resolveQueueStream(videoId, false, true, cb);
     }
 
     private void resolveQueueStream(final String videoId, boolean forceFresh, boolean urgent,
-                                    boolean refreshStaleForPrefetch,
                                     final NewPipeAudio.AudioCallback cb) {
         // Item 12: downloaded tracks advance from disk first —
         // before the stream-URL cache (which can hold a stale,
@@ -2493,13 +2385,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     .post(() -> cb.onResult(hit));
             return;
         }
-        // Fresh-link guard (2026-12-18 evening): an URGENT advance
-        // must not gamble on an aged cached link (opus >120s /
-        // m4a >300s — the 403-on-advance shape). It extracts
-        // fresh; the aged entry stays cached for background
-        // resolve (full TTL) and as a last-resort fallback below
-        // if the fresh extraction fails. Background neighbour
-        // refill keeps the full TTL exactly as before.
+        // Urgent advance never gambles on an aged cached link;
+        // the aged entry stays as last-resort fallback below.
         StreamUrlCache.Entry agedFallback = null;
         if (forceFresh) {
             // Item 8 retry: never reuse the cached URL that just
@@ -2510,16 +2397,6 @@ public class FlutePlaybackService extends MediaSessionService {
             StreamUrlCache.Entry cached = urgent
                     ? StreamUrlCache.getForUrgent(videoId)
                     : StreamUrlCache.get(videoId);
-            if (cached != null && refreshStaleForPrefetch
-                    && cached.isStaleForPrefetch(
-                            System.currentTimeMillis())) {
-                DiagnosticsLog.log("ENGINE", "window refill refreshing stale cached link for \""
-                        + videoId + "\" ("
-                        + (cached.ageMs(System.currentTimeMillis()) / 1000)
-                        + "s old, " + cached.formatClass
-                        + ") — slot must not be born stale");
-                cached = null;
-            }
             if (cached != null) {
                 DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
                 final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
@@ -2530,16 +2407,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.formatClass = cached.formatClass;
                 hit.itag = cached.itag;
                 hit.durationSec = cached.durationSec;
-                // Mint proof: refill accepts a fresh-age cache
-                // hit of a per-video-dead format instead of
-                // backing off (freshExtraction stays false).
                 hit.mintedAtMs = cached.fetchedAtMs;
                 hit.userAgent = cached.userAgent;
                 new android.os.Handler(android.os.Looper.getMainLooper())
                         .post(() -> cb.onResult(hit));
                 return;
             }
-            if (urgent || refreshStaleForPrefetch) {
+            if (urgent) {
                 agedFallback = StreamUrlCache.peek(videoId);
             }
         }
@@ -2580,29 +2454,13 @@ public class FlutePlaybackService extends MediaSessionService {
         }, urgent);
     }
 
-    /** Fresh-link prefetch extraction: bypasses the stream-URL
-     *  cache WITHOUT invalidating it or marking the format failed
-     *  (the neighbour's link merely aged — it is not dead, and it
-     *  stays in the slot + cache until a fresh link actually
-     *  lands). Background priority: never competes with a tap.
-     *  Success is cached like every other extraction. */
-    private void resolveQueueStreamFreshPrefetch(
-            final String videoId, final NewPipeAudio.AudioCallback cb) {
-        NewPipeAudio.extractAudio(videoId, result -> {
-            if (result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.putResult(videoId, result);
-            }
-            cb.onResult(result);
-        }, false);
-    }
-
     /** Abyss Watchers 2026-12-18: an extraction result whose
      *  format is dead FOR THIS VIDEO (joined a pre-mark
      *  extraction, or both-dead ranking) used to be discarded /
      *  re-extracted even though the same extraction carried the
      *  other format. Swap to that alternate in place when it is
      *  per-video alive (global-only death does not block a fresh
-     *  mint); cache it so the window age proof matches the slot.
+     *  mint); cache it for the timeline resolver.
      *  Returns true when the result now carries the alternate. */
     private boolean swapResultToLiveAlternate(
             String videoId, NewPipeAudio.AudioResult result, String why) {
@@ -2669,7 +2527,7 @@ public class FlutePlaybackService extends MediaSessionService {
      * BEFORE playback starts, so a kill mid-extraction still leaves
      * the right index behind. (2026-12-16: the window IS rebuilt
      * from the synced queue when the advance lands — see
-     * refillWindowFromQueue; the old "web re-sends the hints"
+     * reconcileTimeline; the old "web re-sends the hints"
      * assumption broke after sleep-timer stop + resume, where no
      * TrackChanged/queue mutation ever re-sent them and the
      * player stayed at count=1.) A stale resolve
@@ -2693,25 +2551,8 @@ public class FlutePlaybackService extends MediaSessionService {
         playQueueEntryAt(targetIndex, step, MAX_ADVANCE_SKIPS, startPositionMs);
     }
 
-    /** Re-check (2026-12-16) slow-load fix: notification / session /
-     *  headphone Next-Prev always went through playQueueEntryAt,
-     *  which re-resolves (cache hit at best) and reloads a SINGLETON
-     *  — discarding the pre-buffered [prev,current,next,next2]
-     *  window item ExoPlayer already holds. That turned a gapless
-     *  seek (~0.1-0.3s, like the in-app advance) into a
-     *  prepare+rebuffer (~0.5-1.5s) on every lockscreen/headphone
-     *  skip. When the window slot beside the current item IS the
-     *  target queue entry (exact mediaId, live format or fully
-     *  downloaded), seek to it instead. Pointer + last-advance
-     *  grace are set exactly as onAdvanceResolved sets them, so a
-     *  stale web sync cannot revert the move; the SEEK transition
-     *  also aligns the pointer and refills the window. Returns
-     *  false (caller falls back to playQueueEntryAt) when the slot
-     *  does not hold the target, the format is dead, or the player
-     *  is ENDED/IDLE/errored (a window seek there is unreliable —
-     *  the queue resolve reloads fresh). Main thread only. */
     // ---- Optimistic card metadata (2026-12-20 speed audit) ----
-    // When Next/Prev cannot window-seek, the target resolves in
+    // When Next/Prev cannot timeline-seek, the target resolves in
     // the background while the card kept showing the OLD song —
     // perceived slowness even when audio landed fast. The queue
     // entry's title/artist/artwork are known at the tap, so the
@@ -2719,7 +2560,7 @@ public class FlutePlaybackService extends MediaSessionService {
     // loads. Lifecycle: ON in playQueueEntryAt (entry known,
     // resolve starting); OFF on landing (onAdvanceResolved
     // success), on give-up, on cancelPendingLoad, on any real
-    // media-item transition, on window seek (real metadata is
+    // media-item transition, on timeline seek (real metadata is
     // already instant there) and onDestroy; expiry 15s in the
     // getter so a stuck resolve can never pin a wrong title.
     // Readers: FluteNotificationProvider only (card title/artist/
@@ -2814,86 +2655,7 @@ public class FlutePlaybackService extends MediaSessionService {
         return optimisticCardMetadata;
     }
 
-    private boolean tryWindowSeekToQueueIndex(int targetIndex, int step) {
-        try {
-            if (player == null || step == 0) return false;
-            int state = player.getPlaybackState();
-            if (state != Player.STATE_READY
-                    && state != Player.STATE_BUFFERING) return false;
-            final JSONObject entry;
-            synchronized (sNativeQueueLock) {
-                if (targetIndex < 0 || targetIndex >= sNativeQueue.size()) {
-                    return false;
-                }
-                entry = copyQueueEntry(sNativeQueue.get(targetIndex));
-            }
-            String expectedId = queueEntryMediaId(entry);
-            if (expectedId.isEmpty()) return false;
-            int cur = player.getCurrentMediaItemIndex();
-            int slot = cur + (step > 0 ? 1 : -1);
-            if (cur < 0 || slot < 0 || slot >= player.getMediaItemCount()) {
-                return false;
-            }
-            MediaItem slotItem = player.getMediaItemAt(slot);
-            if (slotItem == null || !expectedId.equals(slotItem.mediaId)) {
-                return false;
-            }
-            if (isDeadWindowItem(slotItem)) {
-                DiagnosticsLog.log("ENGINE", "window seek miss: slot format dead for \""
-                        + entry.optString("videoId", "") + "\" — resolving fresh alternate");
-                return false;
-            }
-            // Stale-slot fix: never seek into an aged prefetched
-            // link (Wanting You 403) — miss on purpose so the
-            // urgent queue resolve re-extracts fresh.
-            if (isStaleWindowItem(slotItem, true)) {
-                DiagnosticsLog.log("ENGINE", "window seek miss: slot link stale for \""
-                        + entry.optString("videoId", "") + "\" (age="
-                        + windowItemAgeSec(slotItem)
-                        + "s) — resolving fresh");
-                return false;
-            }
-            // Latest tap wins over a pending advance / radio refill.
-            clearOptimisticCard();
-            cancelPendingLoad(step > 0 ? "window seek next" : "window seek prev");
-            clearWebEngineMode("native window seek");
-            sNativePlaying = true;
-            if (step > 0) player.seekToNextMediaItem();
-            else player.seekToPreviousMediaItem();
-            player.play();
-            // Keep the card: re-publish layout so Media3 re-posts
-            // the notification for the new item instead of the
-            // card vanishing across the transition/load.
-            updateCustomLayout(true);
-            synchronized (sNativeQueueLock) {
-                sNativeQueueIndex = targetIndex;
-                persistNativeQueueLocked(getApplicationContext());
-            }
-            clearPendingAdvance();
-            sLastAdvanceIndex = targetIndex;
-            sLastAdvanceVideoId = entry.optString("videoId", "");
-            sLastAdvanceInstanceId = entry.optString("instanceId", "");
-            sLastAdvanceAtMs = System.currentTimeMillis();
-            sCurrentVideoId = entry.optString("videoId", "");
-            DiagnosticsLog.log("ENGINE", "window seek "
-                    + (step > 0 ? "NEXT" : "PREV") + " \""
-                    + entry.optString("title", "") + "\" index=" + targetIndex
-                    + " (pre-buffered, no re-resolve)");
-            notifyTrackChangedIfNoController(entry);
-            refillWindowFromQueue(step > 0 ? "window seek+next" : "window seek+prev");
-            return true;
-        } catch (Throwable t) {
-            DiagnosticsLog.log("ENGINE", "window seek failed: " + t);
-            return false;
-        }
-    }
-
-    /** Window-seek first, queue resolve otherwise. Every explicit
-     *  Next/Prev surface (notification, session/headphone, Repeat-2
-     *  double-tap) goes through here so they all get the gapless
-     *  path; ENDED/radio/restart keep playQueueEntryAt directly. */
-    /** Next-instant silence (2026-12-18 20:45 IST report, Abyss
-     *  re-check same night): a manual Next/Prev whose target is
+    /** Manual Next/Prev whose target is
      *  not pre-buffered must stop the old song at the tap, not
      *  keep it playing through the resolve/fetch. Direct
      *  player.pause() only — cancelPendingLoad would bump the
@@ -2924,10 +2686,9 @@ public class FlutePlaybackService extends MediaSessionService {
         // hijack the advance, even back to the same mediaId).
         cancelErrorRetry(step > 0 ? "advance next" : "advance prev");
         noteExplicitPlaySuperseded(step > 0 ? "next" : "prev");
-        // Stage 2: timeline seek (resolver loads just-in-time).
-        if (tryStage2SeekToQueueIndex(targetIndex, step, 0)) return;
-        if (tryWindowSeekToQueueIndex(targetIndex, step)) return;
-        // No live window slot: silence the old song at the tap
+        // Timeline: timeline seek (resolver loads just-in-time).
+        if (seekTimelineToQueueIndex(targetIndex, step, 0)) return;
+        // Timeline seek failed (queue not synced): silence old song
         // while the target resolves (see helper above).
         pauseOldAudioForManualAdvance("advance "
                 + (step > 0 ? "NEXT" : "PREV") + " miss");
@@ -2983,14 +2744,14 @@ public class FlutePlaybackService extends MediaSessionService {
         // Optimistic card: new title/artist/art at 0ms while the
         // stream resolves (provider reads optimisticCardMetadata).
         setOptimisticCard(entry);
-        // Fallback (no live window slot): old item stays loaded
+        // Fallback: old item stays loaded
         // while resolving — reassert the card (now showing the
         // target), never stop/clear.
         try { updateCustomLayout(showPauseIcon()); }
         catch (Throwable ignored) {}
-        // Stage 2: ENDED / radio / restart landings seek the
+        // Timeline: ENDED / radio / restart landings seek the
         // timeline directly; resolve path remains the fallback.
-        if (tryStage2SeekToQueueIndex(playableIndex, step,
+        if (seekTimelineToQueueIndex(playableIndex, step,
                 startPositionMs)) {
             return;
         }
@@ -3061,7 +2822,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         mainHandler.removeCallbacks(optimisticExpiryRunnable);
                         mainHandler.postDelayed(optimisticExpiryRunnable, 15_000);
                     }
-                    resolveQueueStream(videoId, true, true, false, retry -> onAdvanceResolved(
+                    resolveQueueStream(videoId, true, true, retry -> onAdvanceResolved(
                             entry, playableIndex, step, skipsLeft, true, gen, retry,
                             startPositionMs));
                     return;
@@ -3117,8 +2878,8 @@ public class FlutePlaybackService extends MediaSessionService {
             clearWebEngineMode("native advance landed");
             sNativePlaying = true;
             // The old song ended while this advance was resolving
-            // and the window (or a web advance) already started
-            // this song — reloading it as a singleton would
+            // and the timeline already started
+            // this song — reloading it would
             // restart it from 0:00 (double start). It is already
             // the intended song. Exact mediaId at any position,
             // or instance-compatible same song inside its first
@@ -3134,13 +2895,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         + entry.optString("title", "") + "\" — no reload");
                 restoreUa(item.mediaId, prevUaAdvance);
                 player.play();
-                refillWindowFromQueue("native advance");
+                reconcileTimeline("native advance");
                 return;
             }
-            // Stage 2 landing: full timeline at the playable
+            // Timeline landing: full timeline at the playable
             // index (resolver cache-hits the result just resolved)
-            // instead of a singleton + window refill.
-            if (isStage2Active() && applyStage2Timeline(
+            // instead of a singleton.
+            if (applyTimeline(
                     "native advance resolved", playableIndex,
                     startPositionMs, true)) {
                 player.seekTo(playableIndex,
@@ -3148,35 +2909,19 @@ public class FlutePlaybackService extends MediaSessionService {
                 player.play();
                 persistPlaybackIntent(true, true, startPositionMs);
                 updateCustomLayout(true);
-                DiagnosticsLog.log("ENGINE", "stage2 advance PLAY \""
+                DiagnosticsLog.log("ENGINE", "timeline advance PLAY \""
                         + entry.optString("title", "") + "\" (" + videoId
                         + ") index=" + playableIndex);
-                notifyTrackChangedIfNoController(entry);
+                notifyTrackChangedIfNoController(entry, playableIndex);
                 return;
             }
-            // Play with the UA THIS result was fetched with
-            // (InnerTube fast path or NewPipe/download default) —
-            // never keep a previous track's UA (CDN 403 / 2004).
-            currentUserAgent = uaOf(result);
-            if (startPositionMs > 0) {
-                player.setMediaItem(item, startPositionMs);
-            } else {
-                player.setMediaItems(Collections.singletonList(item),
-                        /* resetPosition= */ true);
-            }
-            player.prepare();
-            player.play();
-            persistPlaybackIntent(true, true, startPositionMs);
-            updateCustomLayout(true); // card re-post across load
-            DiagnosticsLog.log("ENGINE", "native advance PLAY \""
-                    + entry.optString("title", "") + "\" (" + videoId
-                    + ") index=" + playableIndex);
-            notifyTrackChangedIfNoController(entry);
-            // Window refill (2026-12-16): the advance just replaced
-            // the playlist with a singleton — rebuild prev/next/
-            // next2 from the queue so the window never stays
-            // count=1 (this also pre-warms the next URL).
-            refillWindowFromQueue("native advance");
+            // Strict Stage 1: no singleton fallback. Timeline
+            // apply failed (queue store empty/desync) — log and
+            // leave the pointer here; Next moves past it.
+            DiagnosticsLog.log("ENGINE", "timeline apply failed for \""
+                    + entry.optString("title", "") + "\" index="
+                    + playableIndex + " — no singleton fallback");
+            clearOptimisticCardAndRepost();
         } catch (Throwable t) {
             // O6: an early throw must not pin the optimistic title.
             try { clearOptimisticCardAndRepost(); }
@@ -3243,167 +2988,18 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
-    // ---- Window refill from the synced queue (2026-12-16) ----
-    // ROOT CAUSE of the count=1 collapse (log 2026-12-16 14:38):
-    // sleep-timer stop = FluteNative.stop() -> ACTION_STOP ->
-    // player.stop() + clearMediaItems() + stopSelf(), keepAliveStop
-    // alongside. The queue itself survives (web state + persisted
-    // native queue, index intact), but the next Play reloads ONE
-    // item (ACTION_PLAY / playQueueEntryAt both setMediaItems with
-    // a singleton) and NOTHING rebuilt the [prev, current, next,
-    // next2] window: syncNativeQueue deliberately never touched
-    // the window, and the web only re-sends neighbours on
-    // TrackChanged / queue mutation — a resume of the SAME track
-    // after a stop fires neither. Result: every in-app Next logged
-    // "advance NEXT miss: no next item (count=1, current=0)" and
-    // fell back to web resolve-and-play (dead with the app closed),
-    // ExoPlayer reported no COMMAND_SEEK_TO_NEXT, and gapless /
-    // natural-end window advance had nowhere to go. Boot re-sync
-    // adopted the 13-entry queue the same way — pointer right,
-    // player still count=1.
-    // FIX: native rebuilds the window from its OWN synced queue
-    // around whatever item is loaded — on queue sync, on
-    // ACTION_PLAY, after a native advance lands, and on AUTO/SEEK
-    // transitions (so the window keeps rolling in the background
-    // with the WebView frozen). Neighbour URLs resolve through the
-    // same resolveQueueStream path (download cache -> stream-URL
-    // cache -> NewPipe); inserts/replaces touch only NON-current
-    // slots, so playback never jumps. The web's SET_NEXT/PREV/
-    // NEXT2 hints still work exactly as before — both sides write
-    // the same slots with the same mediaIds and dedupe on match.
-    private static final java.util.Set<String> sWindowRefillInFlight =
-            java.util.Collections.synchronizedSet(new HashSet<>());
-    private static final java.util.Map<String, Long> sWindowRefillFailedAt =
-            new java.util.concurrent.ConcurrentHashMap<>();
-    private static final long WINDOW_REFILL_RETRY_MS = 60000;
-    // Load-path fix (2026-12-16): neighbour refill used to extract
-    // prev/next/next2 IMMEDIATELY on ACTION_PLAY/transition while
-    // the tapped song was still buffering (log 20:28:16-18) —
-    // three extractions competing with the current load. Now a
-    // refill that lands while BUFFERING only fills cache/download
-    // hits immediately; extraction slots defer until READY (2.5s
-    // timer backstop). Duplicate triggers for the same current
-    // item inside a short window coalesce, and an already-correct
-    // window is a no-op — the transition churn of duplicate cache
-    // hits is gone.
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private String pendingRefillReason = null;
-    private final Runnable pendingRefillRunnable = () -> {
-        String reason = pendingRefillReason;
-        // Keep pendingRefillReason SET: the READY handler still
-        // owes the extraction refill, and refillWindowFromQueue
-        // only arms a new backstop timer when it is null — so a
-        // song stuck BUFFERING (paused mid-buffer, network stall,
-        // sleep-timer pause) cannot re-defer itself every 2.5s
-        // forever. The timer is a one-shot backstop, not a loop.
-        if (reason != null) refillWindowFromQueue(reason + "+deferred");
-    };
-    private String lastRefillMediaId = "";
-    private long lastRefillAtMs = 0;
-    private static final long REFILL_COALESCE_MS = 750;
-    // Fix 3+4: chain refills only unblock next2 after next lands —
-    // 3 hops cover prev/next/next2. Uncapped, a dead-format slot
-    // re-chained forever (reason suffix "+chain+chain+..." in log).
-    private static final int MAX_REFILL_CHAIN = 3;
-    private static int refillChainDepth(String reason) {
-        int depth = 0, i = 0;
-        while (reason != null && (i = reason.indexOf("+chain", i)) >= 0) {
-            depth++; i += 6;
-        }
-        return depth;
-    }
-    private static final long REFILL_DEFER_BACKSTOP_MS = 2500;
 
-    /** True while the current item is still buffering — the bridge
-     *  delays background neighbour extraction until this clears so
-     *  it cannot steal bandwidth from the tapped song's load. */
+    /** True while the current item is buffering (bridge defers
+     *  background work so it cannot steal the tap's bandwidth). */
     public static boolean isBufferingCurrent() {
         FlutePlaybackService s = sInstance;
         return s != null && s.player != null
                 && s.player.getPlaybackState() == Player.STATE_BUFFERING;
     }
 
-    /** A window item whose stream format recently 2004'd —
-     *  seeking into it would replay the dead URL. Such items are
-     *  purged/replaced, never seeked into. Per-video death always
-     *  counts. Global-only death (Abyss Watchers 2026-12-18:
-     *  both formats globally dead from other songs, every
-     *  neighbour backed off) counts only for an AGED link: a
-     *  slot URL the cache proves fresh (same URL, inside the
-     *  fresh-link stale threshold) is seekable, which is also
-     *  what stops the refill re-resolving it in a loop. No cache
-     *  proof / aged / mismatched URL stays conservative-dead. */
-    private boolean isDeadWindowItem(MediaItem item) {
-        if (item == null || item.mediaId == null) return false;
-        String url = item.localConfiguration != null
-                && item.localConfiguration.uri != null
-                ? item.localConfiguration.uri.toString() : "";
-        String cls = NewPipeAudio.formatClassOfUrl(url);
-        String videoId = videoIdOf(item.mediaId);
-        if (!NewPipeAudio.isFormatDead(videoId, cls)) {
-            return false;
-        }
-        // Stale-flag fix 22:02: a slot URL the cache proves
-        // FRESH (same URL, inside stale threshold) is seekable
-        // whatever dead mark its format carries — the mark is
-        // about the aged URL that 403'd. Without this the slot
-        // never matched and refill backed off forever.
-        {
-            StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
-            long nowMs = System.currentTimeMillis();
-            // Audit 2026-12-19: fresh AGE alone is not proof —
-            // an entry minted BEFORE this video's dead mark is
-            // the pre-mark shape that just failed, however young.
-            // Only a post-mark mint (both-dead fresh extraction)
-            // is seekable. Global-only death has no per-video
-            // mark (0), so the age rule alone decides there.
-            if (cached != null && !cached.isExpired(nowMs)
-                    && !cached.isStaleForPrefetch(nowMs)
-                    && cached.fetchedAtMs >= NewPipeAudio
-                            .videoFormatDeadMarkAtMs(videoId, cls)
-                    && Uri.parse(cached.url).toString().equals(url)) {
-                return false; // fresh mint, dead mark is about aged urls
-            }
-            // Fresh hint proof (rejectDeadHintItem): a just-minted
-            // InnerTube hint has no cache entry (its URL must
-            // never enter StreamUrlCache — different UA), so its
-            // acceptance time is the age proof. Global-only death
-            // only: a per-video mark set after acceptance (proof
-            // predates it) kills the slot again.
-            if (!NewPipeAudio.isFormatDeadForVideo(videoId, cls)) {
-                Long hintAt = sFreshHintProofAtMs.get(videoId + "|" + url);
-                if (hintAt != null
-                        && nowMs - hintAt < staleThresholdMs(cls)
-                        && hintAt >= NewPipeAudio
-                                .videoFormatDeadMarkAtMs(videoId, cls)) {
-                    return false;
-                }
-            }
-        }
-        // Re-check (2026-12-16): a fully-downloaded item serves its
-        // bytes from disk by videoId cache key — the stored URL's
-        // format being marked dead cannot 2004 it, so seek-back to
-        // a downloaded song stays an instant window seek.
-        return downloadedUrl(videoIdOf(item.mediaId)) == null;
-    }
-
-    /** Track-end double-start guard (2026-12-16 live report:
-     *  next song started, then started again): true when the
-     *  player is already starting the SAME song a second advance
-     *  is about to load — web + native both advancing (ENDED
-     *  forward race, trim-end + natural end, stale YT ENDED), or
-     *  a native advance resolving after the window already
-     *  auto-advanced into the entry. The old guards compared the
-     *  exact mediaId, but the bridge play path carries no
-     *  instanceId (bare videoId) while queue/window items carry
-     *  videoId#instanceId, so the overlap never matched and
-     *  ACTION_PLAY reloaded the song from 0:00. Compatible =
-     *  same videoId and instanceIds equal or either side empty
-     *  (two different stacked copies both carrying ids never
-     *  dedupe). Narrow on purpose: only while playWhenReady in
-     *  READY/BUFFERING inside the first seconds — an explicit
-     *  replay later in the song, a paused reload, a repeat-one
-     *  ENDED reload and a dead-format retry all load as before. */
+    /** Same song already starting (instance-compatible, first
+     *  seconds, playing) — explicit play dedupe. */
     private boolean isSameSongAlreadyStarting(String targetMediaId) {
         try {
             if (player == null || targetMediaId == null
@@ -3422,199 +3018,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     || (state != Player.STATE_READY
                         && state != Player.STATE_BUFFERING)) return false;
             if (player.getCurrentPosition() >= 8000) return false;
-            return !isDeadWindowItem(current);
+            return true;
         } catch (Throwable ignored) {
             return false;
         }
-    }
-
-    /** Fresh-link stale threshold for a format class (same
-     *  values StreamUrlCache.Entry.isStaleForPrefetch uses). */
-    private static long staleThresholdMs(String formatClass) {
-        return NewPipeAudio.FORMAT_OPUS.equals(formatClass)
-                ? StreamUrlCache.PREFETCH_OPUS_STALE_MS
-                : StreamUrlCache.PREFETCH_M4A_STALE_MS;
-    }
-
-    /** Urgent-use age limit for a window slot (same values
-     *  StreamUrlCache.Entry.isTooOldForUrgent uses): a manual
-     *  Next/Prev must not seek into a link older than this. */
-    private static long urgentThresholdMs(String formatClass) {
-        return NewPipeAudio.FORMAT_OPUS.equals(formatClass)
-                ? StreamUrlCache.URGENT_OPUS_MAX_AGE_MS
-                : StreamUrlCache.URGENT_M4A_MAX_AGE_MS;
-    }
-
-    private static String windowItemUrl(MediaItem item) {
-        return item != null && item.localConfiguration != null
-                && item.localConfiguration.uri != null
-                ? item.localConfiguration.uri.toString() : "";
-    }
-
-    /** Record when a window item's link was minted (see
-     *  sFreshHintProofAtMs lifecycle). Called from both
-     *  toMediaItem overloads, so hints, refills, fresh-link
-     *  swaps and the current item (tomorrow's prev slot) all
-     *  carry proof. A cache-matching URL records the cache
-     *  mint time; an uncached URL (InnerTube mint / aged
-     *  fallback whose cache entry is gone) records now ONLY if
-     *  no proof exists yet — the earliest proof wins. */
-    private static void noteWindowItemAgeProof(String videoId, String url) {
-        try {
-            if (videoId == null || videoId.isEmpty()
-                    || url == null || url.isEmpty()) return;
-            String normUrl = Uri.parse(url).toString();
-            String key = videoId + "|" + normUrl;
-            long nowMs = System.currentTimeMillis();
-            long proof = nowMs;
-            StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
-            if (cached != null
-                    && Uri.parse(cached.url).toString().equals(normUrl)) {
-                proof = cached.fetchedAtMs;
-            }
-            Long existing = sFreshHintProofAtMs.get(key);
-            if (existing != null && existing <= proof) return;
-            if (sFreshHintProofAtMs.size() > 128) {
-                sFreshHintProofAtMs.entrySet().removeIf(
-                        e -> nowMs - e.getValue()
-                                >= StreamUrlCache.URGENT_M4A_MAX_AGE_MS);
-            }
-            sFreshHintProofAtMs.put(key, proof);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /** Mint time of a window slot's link, or 0 when unknown:
-     *  cache entry carrying the same URL first (real mint),
-     *  else the acceptance proof. */
-    private long windowItemMintedAtMs(MediaItem item) {
-        if (item == null || item.mediaId == null) return 0;
-        String videoId = videoIdOf(item.mediaId);
-        String url = windowItemUrl(item);
-        if (url.isEmpty()) return 0;
-        StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
-        if (cached != null
-                && Uri.parse(cached.url).toString().equals(url)) {
-            return cached.fetchedAtMs;
-        }
-        Long proof = sFreshHintProofAtMs.get(videoId + "|" + url);
-        return proof != null ? proof : 0;
-    }
-
-    /** Stale-slot fix (2026-12-20, Wanting You both-format 403):
-     *  the refill / match / seek checks were age-blind — a slot
-     *  holding the right mediaId with a live format counted as
-     *  correct forever, so a link prefetched 10-14 min earlier
-     *  (cache long expired, fresh-link tick gated on playing)
-     *  was seeked into and 403'd on both formats. A slot is
-     *  stale when its link's age passes the prefetch threshold
-     *  (background correctness: refill/match, opus 100s /
-     *  m4a 240s) or the urgent threshold (manual seek, opus
-     *  120s / m4a 300s). Unknown age counts as stale: every
-     *  insertion path records proof now, so an unproven slot
-     *  predates the proof or outlived it — either way its link
-     *  cannot be trusted, and the caller re-extracts instead
-     *  of gambling. Downloaded / local-file items are exempt
-     *  (bytes from disk cannot 403). */
-    private boolean isStaleWindowItem(MediaItem item, boolean forUrgentUse) {
-        if (item == null || item.mediaId == null) return false;
-        String url = windowItemUrl(item);
-        if (url.isEmpty() || url.startsWith("file:")
-                || url.startsWith("content:")) return false;
-        if (downloadedUrl(videoIdOf(item.mediaId)) != null) return false;
-        long mintedAt = windowItemMintedAtMs(item);
-        if (mintedAt <= 0) return true;
-        String cls = NewPipeAudio.formatClassOfUrl(url);
-        long limit = forUrgentUse ? urgentThresholdMs(cls)
-                : staleThresholdMs(cls);
-        return System.currentTimeMillis() - mintedAt > limit;
-    }
-
-    /** Age of a slot link in seconds for logs (-1 = unknown). */
-    private long windowItemAgeSec(MediaItem item) {
-        long mintedAt = windowItemMintedAtMs(item);
-        return mintedAt > 0
-                ? Math.max(0, (System.currentTimeMillis() - mintedAt) / 1000)
-                : -1;
-    }
-
-    /** True when a resolve result is a fresh mint for refill
-     *  purposes: minted by this extraction, OR a cache hit whose
-     *  mint age is inside the stale threshold and postdates this
-     *  video's dead mark (both-dead fresh mint re-served from
-     *  cache). Audit 2026-12-19: freshExtraction=false alone
-     *  made refill back off 60s + invalidate a fresh-age
-     *  per-video-dead cache hit, emptying the slot it had just
-     *  pre-buffered. No mint proof (0) = not fresh. */
-    private static boolean isFreshMint(NewPipeAudio.AudioResult result,
-                                       String videoId, String formatClass) {
-        if (result == null) return false;
-        if (result.freshExtraction) return true;
-        return result.mintedAtMs > 0
-                && System.currentTimeMillis() - result.mintedAtMs
-                        < staleThresholdMs(formatClass)
-                && result.mintedAtMs >= NewPipeAudio
-                        .videoFormatDeadMarkAtMs(videoId, formatClass);
-    }
-
-    /** Acceptance-time age proof for window items with no cache
-     *  entry (InnerTube mint — its URL carries a different UA
-     *  and must never enter StreamUrlCache). Key videoId|url.
-     *  Lifecycle: ON in noteWindowItemAgeProof, called from both
-     *  toMediaItem overloads at construction (cache-matching URL
-     *  records the cache mint time, never construction time; an
-     *  existing proof for the same URL is never refreshed — the
-     *  earliest proof wins, so re-sending an aged URL cannot
-     *  reset its age clock); OFF by age in isDeadWindowItem /
-     *  isStaleWindowItem (past the urgent threshold the slot is
-     *  stale with or without proof) + prune on insert; a later
-     *  per-video dead mark also voids it in isDeadWindowItem. */
-    private static final java.util.Map<String, Long> sFreshHintProofAtMs =
-            new java.util.HashMap<>();
-
-    /** Fix 3+4: web neighbour hint carrying a dead-format URL
-     *  must not enter the window (same poison as refill loop:
-     *  slot never matches, chain re-resolves, Next can't seek).
-     *  Purges the cache entry so a later resolve is fresh.
-     *  Audit 2026-12-19: GLOBAL-only death does not reject a
-     *  hint that is not the aged cached URL — hints arrive
-     *  straight from a bridge resolve (cache-age-filtered) or a
-     *  just-minted InnerTube extraction, and the global mark is
-     *  evidence about other songs' aged urls, not this mint.
-     *  Per-video death, and re-sending the aged cached URL
-     *  itself, still reject exactly as before. */
-    private boolean rejectDeadHintItem(MediaItem item, String slot) {
-        if (item == null || !isDeadWindowItem(item)) return false;
-        String videoId = videoIdOf(item.mediaId);
-        String url = item.localConfiguration != null
-                && item.localConfiguration.uri != null
-                ? item.localConfiguration.uri.toString() : "";
-        String cls = NewPipeAudio.formatClassOfUrl(url);
-        StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
-        boolean agedCachedUrl = cached != null
-                && Uri.parse(cached.url).toString().equals(url);
-        if (!cls.isEmpty() && !agedCachedUrl
-                && !NewPipeAudio.isFormatDeadForVideo(videoId, cls)
-                && NewPipeAudio.isFormatDeadGlobally(cls)
-                && downloadedUrl(videoId) == null) {
-            long nowMs = System.currentTimeMillis();
-            if (sFreshHintProofAtMs.size() > 128) {
-                sFreshHintProofAtMs.entrySet().removeIf(
-                        e -> nowMs - e.getValue()
-                                >= StreamUrlCache.URGENT_M4A_MAX_AGE_MS);
-            }
-            sFreshHintProofAtMs.put(videoId + "|" + Uri.parse(url).toString(), nowMs);
-            DiagnosticsLog.log("ENGINE", "SET_" + slot
-                    + " accepted fresh hint for \"" + videoId
-                    + "\" (" + cls + " globally dead only, no aged"
-                    + " cache proof — fresh mint, age proof recorded)");
-            return false;
-        }
-        StreamUrlCache.invalidate(videoId);
-        DiagnosticsLog.log("ENGINE", "SET_" + slot
-                + " rejected dead-format hint for \""
-                + videoId + "\" — slot cleared, cache purged");
-        return true;
     }
 
     private static String queueEntryMediaId(JSONObject e) {
@@ -3623,340 +3030,22 @@ public class FlutePlaybackService extends MediaSessionService {
         return inst.isEmpty() ? vid : vid + "#" + inst;
     }
 
-    /** Rebuild [prev, current, next, next2] around the loaded item
-     *  from the synced queue. Main thread only (all callers are).
-     *  No-op when nothing is loaded (post-stop / pre-play: loading
-     *  items here would resurrect a paused media card the sleep
-     *  timer just dismissed), when the loaded item is not in the
-     *  queue, or while a native advance is still resolving (its
-     *  landing refills). Repeat-all neighbours wrap, mirroring the
-     *  web's preResolveNeighbors. Empty-videoId placeholders get
-     *  no slot — the queue-advance paths skip them at play time. */
-    // Deferred refill (2026-12-20 speed audit): a tap-triggered
-    // refill (window seek / transition / native advance / queue
-    // sync) used to run its trims + slot checks + cache-hit fills
-    // on the main thread in the same millisecond as the switch.
-    // Now it runs 400ms after the LAST such trigger, so audio
-    // start owns the tap moment; extraction slots additionally
-    // still wait for READY via pendingRefillReason below.
-    // Lifecycle: ON at a tap-triggered refill call; latest reason
-    // replaces (rapid taps coalesce, timer re-arms); OFF when the
-    // runnable fires (reason re-enters with +deferred, exempt),
-    // onDestroy cancels; expiry is the 400ms itself. Immediate
-    // next-tap safety: the window already holds next2/prev, so a
-    // second tap inside 400ms still window-seeks; a refill owed
-    // at natural end is covered by the ENDED advance path.
-    private String deferredRefillReason = null;
-    private long deferredRefillFirstAtMs = 0;
-    private int deferredRefillRearms = 0;
-    private final Runnable deferredRefillRunnable = new Runnable() {
-        @Override public void run() {
-        String reason = deferredRefillReason;
-        if (reason == null) return;
-        // R3: firing into a pending advance / ENDED / IDLE used
-        // to lose the refill silently (early return, no re-arm)
-        // and drain the window. Re-arm bounded (5 x 400ms).
-        boolean blocked = player == null
-                || player.getCurrentMediaItem() == null
-                || player.getPlaybackState() == Player.STATE_ENDED
-                || player.getPlaybackState() == Player.STATE_IDLE
-                || sPendingAdvanceIndex >= 0;
-        if (blocked && deferredRefillRearms < 5) {
-            deferredRefillRearms++;
-            mainHandler.postDelayed(this, 400);
-            return;
-        }
-        deferredRefillReason = null;
-        deferredRefillFirstAtMs = 0;
-        deferredRefillRearms = 0;
-        refillWindowFromQueue(reason + "+deferred");
-        }
-    };
-
-    private void refillWindowFromQueue(String reason) {
-        // Web audio owns playback in unified mode; neighbour
-        // extraction would compete with the fallback/network
-        // retry. Native landing clears web mode first, then the
-        // normal +1/+2 refill resumes unchanged.
+    /** Strict Stage 1: the ExoPlayer timeline IS the full queue.
+     *  Reconcile it to the synced queue store; no neighbour
+     *  extraction, resolver loads each item just-in-time. */
+    private void reconcileTimeline(String reason) {
         if (sWebEngineActive) return;
-        // Stage 2: the timeline IS the queue — reconcile it
-        // instead of rebuilding a neighbour window. No neighbour
-        // extraction; resolver loads just-in-time.
-        if (isStage2Active()) {
-            applyStage2Timeline(reason, -1, 0, false);
-            return;
-        }
-        try {
-            // R1: "window seek+next" contains "+" — the old
-            // !contains("+") gate never deferred the common fast
-            // path. Exempt only our own suffixes. R2: "queue sync"
-            // is NOT deferred — a shuffle/queue-edit sync must
-            // trim stale neighbours NOW or natural end inside
-            // 400ms auto-advances into a removed song.
-            if (reason != null
-                    && !reason.contains("+deferred")
-                    && !reason.contains("+chain")
-                    && !reason.contains("+ready")
-                    && (reason.startsWith("window seek")
-                        || reason.startsWith("transition")
-                        || reason.equals("native advance"))) {
-                long now = System.currentTimeMillis();
-                if (deferredRefillReason == null) {
-                    deferredRefillFirstAtMs = now;
-                    deferredRefillRearms = 0;
-                }
-                deferredRefillReason = reason;
-                mainHandler.removeCallbacks(deferredRefillRunnable);
-                // R4/R5: cap at first-trigger +400ms — rapid taps
-                // / repeated triggers cannot starve the refill.
-                long delay = Math.max(0,
-                        400 - (now - deferredRefillFirstAtMs));
-                mainHandler.postDelayed(deferredRefillRunnable, delay);
-                return;
-            }
-            if (refillChainDepth(reason) > MAX_REFILL_CHAIN) {
-                DiagnosticsLog.log("ENGINE", "window refill chain capped ("
-                        + reason + ")");
-                return;
-            }
-            if (player == null) return;
-            MediaItem current = player.getCurrentMediaItem();
-            if (current == null || current.mediaId == null) return;
-            if (player.getPlaybackState() == Player.STATE_ENDED
-                    || player.getPlaybackState() == Player.STATE_IDLE) return;
-            if (sPendingAdvanceIndex >= 0) return;
-            final String currentMediaId = current.mediaId;
-            // Coalesce duplicate triggers (transition + queue sync
-            // + web hints all fire within ms for the same current
-            // item). Chain/deferred/repeat-mode refills are exempt:
-            // they carry new information.
-            long refillNow = System.currentTimeMillis();
-            if (currentMediaId.equals(lastRefillMediaId)
-                    && refillNow - lastRefillAtMs < REFILL_COALESCE_MS
-                    && !reason.contains("+")
-                    && !reason.startsWith("repeat mode")
-                    // A queue sync can carry CHANGED neighbours
-                    // (shuffle / queue edit) for the same current
-                    // item — coalescing it away left the old
-                    // neighbours in the window to auto-advance
-                    // into. The already-correct check below makes
-                    // an unchanged sync a cheap no-op anyway.
-                    && !"queue sync".equals(reason)) {
-                int coalesced = DiagnosticsLog.count("window-refill-coalesced");
-                if (coalesced % 50 == 0) {
-                    DiagnosticsLog.log("REFILL", "window refill coalesced "
-                            + coalesced + " duplicate triggers this session");
-                }
-                return;
-            }
-            final JSONObject[] neighbours =
-                    windowNeighbours(currentMediaId); // prev, next, next2
-            if (neighbours == null) return;
-            // Only a refill that actually reached the window work
-            // starts the coalesce clock — an early return above
-            // (queue not synced yet) must not swallow the sync's
-            // own refill moments later.
-            lastRefillMediaId = currentMediaId;
-            lastRefillAtMs = refillNow;
-            int windowRefills = DiagnosticsLog.count("window-refill");
-            if (windowRefills % 25 == 0) {
-                DiagnosticsLog.log("REFILL", "window refill #" + windowRefills
-                        + " this session (last reason \"" + reason
-                        + "\", coalesced " + DiagnosticsLog.countOf("window-refill-coalesced")
-                        + ") — high counts = refill loop, check reasons");
-            }
-            // Already-correct window: every slot holds its intended
-            // entry with a live format and nothing stale sits
-            // outside — no trims, no resolves, no churn.
-            {
-                int c0 = player.getCurrentMediaItemIndex();
-                int count0 = player.getMediaItemCount();
-                if (c0 >= 0 && c0 <= 1 && count0 <= c0 + 3
-                        && windowSlotMatches(c0 - 1, neighbours[0])
-                        && windowSlotMatches(c0 + 1, neighbours[1])
-                        && windowSlotMatches(c0 + 2, neighbours[2])) {
-                    verifyQueueOwnerTimeline("refill already-correct");
-                    return;
-                }
-            }
-            // While the current song is still buffering, neighbour
-            // EXTRACTION waits for READY (timer backstop); only
-            // cache/download-hit neighbours fill immediately.
-            boolean buffering =
-                    player.getPlaybackState() == Player.STATE_BUFFERING;
-            if (buffering && pendingRefillReason == null) {
-                pendingRefillReason = reason;
-                mainHandler.postDelayed(pendingRefillRunnable,
-                        REFILL_DEFER_BACKSTOP_MS);
-                DiagnosticsLog.log("ENGINE", "window refill deferred until READY ("
-                        + reason + ") — current still buffering");
-            }
-            // Trim stale items outside the window (mirrors the
-            // SET_PREV tail trim) so a leftover from an older queue
-            // can never slide into a slot.
-            int cur = player.getCurrentMediaItemIndex();
-            if (cur > 1) player.removeMediaItems(0, cur - 1);
-            cur = player.getCurrentMediaItemIndex();
-            if (cur >= 0 && player.getMediaItemCount() > cur + 3) {
-                player.removeMediaItems(cur + 3, player.getMediaItemCount());
-            }
-            // Audit (2026-12-16): a null neighbour (queue end/start
-            // or an empty-videoId placeholder) used to leave the
-            // STALE item from the previous queue in that slot —
-            // natural end then auto-advanced into a removed song
-            // instead of ENDED -> native queue advance (which skips
-            // placeholders). Clear slots the queue says are empty.
-            cur = player.getCurrentMediaItemIndex();
-            if (neighbours[1] == null && cur >= 0
-                    && player.getMediaItemCount() > cur + 1) {
-                player.removeMediaItems(cur + 1, player.getMediaItemCount());
-            } else if (neighbours[2] == null && cur >= 0
-                    && player.getMediaItemCount() > cur + 2) {
-                player.removeMediaItems(cur + 2, player.getMediaItemCount());
-            }
-            if (neighbours[0] == null && cur > 0) {
-                player.removeMediaItems(0, cur);
-            }
-            String[] slots = {"prev", "next", "next2"};
-            for (int i = 0; i < 3; i++) {
-                if (neighbours[i] != null) {
-                    refillWindowSlot(slots[i], neighbours[i], currentMediaId,
-                            reason, buffering);
-                }
-            }
-            verifyQueueOwnerTimeline("refill " + reason);
-        } catch (Throwable t) {
-            DiagnosticsLog.log("ENGINE", "window refill failed (" + reason + "): " + t);
-        }
+        applyTimeline(reason, -1, 0, false);
     }
 
-    /** [prev, next, next2] queue entries around the loaded item
-     *  (repeat-all wraps), or null when the queue is not synced /
-     *  the loaded item is not in it. Shared by the window refill
-     *  and the fresh-link prefetch so both agree on the slots. */
-    private JSONObject[] windowNeighbours(String currentMediaId) {
-        JSONObject[] neighbours = new JSONObject[3];
-        synchronized (sNativeQueueLock) {
-            if (!sNativeQueueSynced || sNativeQueue.isEmpty()) return null;
-            int idx = indexOfQueueEntryLocked(
-                    videoIdOf(currentMediaId), instanceIdOf(currentMediaId));
-            if (idx < 0) return null;
-            int size = sNativeQueue.size();
-            boolean wrap = sRepeatAll && size > 1;
-            int prevIdx = idx - 1 >= 0 ? idx - 1 : (wrap ? size - 1 : -1);
-            int nextIdx = idx + 1 < size ? idx + 1 : (wrap ? 0 : -1);
-            int next2Idx = idx + 2 < size ? idx + 2
-                    : (wrap && size > 2 ? (idx + 2) % size : -1);
-            int[] idxs = {prevIdx, nextIdx, next2Idx};
-            for (int i = 0; i < 3; i++) {
-                if (idxs[i] < 0 || idxs[i] == idx) continue;
-                JSONObject e = sNativeQueue.get(idxs[i]);
-                if (e != null && !e.optString("videoId", "").isEmpty()) {
-                    neighbours[i] = copyQueueEntry(e);
-                }
-            }
-        }
-        return neighbours;
-    }
-
-    // Stage 1 shadow invariant: last mismatch signature + time, so
-    // a persistent drift logs once per 30s instead of every refill.
-    // Lifecycle: ON when classifyTimeline reports MISMATCH; OFF
-    // (cleared) on the next OK; PENDING neither sets nor clears it
-    // (a neighbour extraction landing must not erase the proof
-    // that drift existed, and OK is the only all-clear).
-    private String lastOwnerMismatchKey = "";
-    private long lastOwnerMismatchAtMs = 0;
-
-    /** Stage 1: shadow-check the ExoPlayer window against the
-     *  queue store. Diagnostics only — never mutates playback.
-     *  Main thread only. Skips web-engine mode (web audio owns
-     *  playback, native timeline is retained/paused), pending
-     *  advances (current item is legitimately the pre-advance
-     *  song), and a current item not in the queue yet (explicit
-     *  play landed before its 150ms sync). */
-    private void verifyQueueOwnerTimeline(String reason) {
-        try {
-            // Stage 2 timeline is the full queue, not the window;
-            // the Stage 1 window invariant does not apply.
-            if (isStage2Active()) return;
-            if (sWebEngineActive || player == null) return;
-            if (sPendingAdvanceIndex >= 0) return;
-            MediaItem current = player.getCurrentMediaItem();
-            if (current == null || current.mediaId == null
-                    || current.mediaId.isEmpty()) return;
-            List<String> queueMediaIds = new ArrayList<>();
-            int queueIndex;
-            boolean repeatAll;
-            synchronized (sNativeQueueLock) {
-                if (!sNativeQueueSynced || sNativeQueue.isEmpty()) return;
-                queueIndex = indexOfQueueEntryLocked(
-                        videoIdOf(current.mediaId),
-                        instanceIdOf(current.mediaId));
-                if (queueIndex < 0) return;
-                for (JSONObject e : sNativeQueue) {
-                    String vid = e == null ? "" : e.optString("videoId", "");
-                    queueMediaIds.add(vid.isEmpty() ? ""
-                            : queueEntryMediaId(e));
-                }
-                repeatAll = sRepeatAll;
-            }
-            List<String> expected = FluteQueueOwner.expectedWindow(
-                    queueMediaIds, queueIndex, repeatAll);
-            List<String> actual = new ArrayList<>();
-            for (int i = 0; i < player.getMediaItemCount(); i++) {
-                MediaItem item = player.getMediaItemAt(i);
-                actual.add(item == null ? "" : item.mediaId);
-            }
-            int currentTimelineIndex = player.getCurrentMediaItemIndex();
-            // Bare-videoId current item (bridge play, no instance):
-            // same song as the queue entry, not drift.
-            if (currentTimelineIndex >= 0
-                    && currentTimelineIndex < actual.size()
-                    && expected.get(1) != null
-                    && videoIdOf(expected.get(1)).equals(
-                            actual.get(currentTimelineIndex))) {
-                actual.set(currentTimelineIndex, expected.get(1));
-            }
-            FluteQueueOwner.TimelineStatus status =
-                    FluteQueueOwner.classifyTimeline(
-                            expected, actual, currentTimelineIndex);
-            if (status == FluteQueueOwner.TimelineStatus.OK) {
-                lastOwnerMismatchKey = "";
-                lastOwnerMismatchAtMs = 0;
-                return;
-            }
-            if (status == FluteQueueOwner.TimelineStatus.PENDING) return;
-            String key = expected + "|" + actual + "|" + currentTimelineIndex;
-            long now = System.currentTimeMillis();
-            if (key.equals(lastOwnerMismatchKey)
-                    && now - lastOwnerMismatchAtMs < 30_000) return;
-            lastOwnerMismatchKey = key;
-            lastOwnerMismatchAtMs = now;
-            int mismatches = DiagnosticsLog.count("queue-owner-mismatch");
-            DiagnosticsLog.log("STATE", "queue-owner stage1 timeline MISMATCH #"
-                    + mismatches + " (" + reason + ") expected=" + expected
-                    + " actual=" + actual + " cur=" + currentTimelineIndex
-                    + " queueIndex=" + queueIndex
-                    + " nativeRev=" + sNativeQueueRevision
-                    + " webRev=" + sQueueWebRevision);
-        } catch (Throwable ignored) {
-            // Shadow check must never break playback.
-        }
-    }
-
-
-    // ---- Stage 2 full-queue timeline (separate checkpoint) ----
-    // Dormant unless isStage2Active(): flag ON + player built with
-    // the resolver factory. Every method here is a no-op / false
-    // return otherwise, so Stage 1 window behaviour is untouched.
+    // ---- Timeline = full queue ----
 
     /** One timeline MediaItem for a queue entry: resolver URI, no
      *  stream URL (resolved per open, never stale), mediaId keeps
      *  the Stage 1 videoId#instanceId identity, custom cache key
      *  stays the bare videoId so downloaded/streamed bytes are
      *  found exactly as today. Placeholders keep their slot. */
-    private MediaItem stage2MediaItem(JSONObject entry, int queueIndex) {
+    private MediaItem timelineMediaItem(JSONObject entry, int queueIndex) {
         String videoId = entry.optString("videoId", "");
         String instanceId = entry.optString("instanceId", "");
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
@@ -3991,18 +3080,25 @@ public class FlutePlaybackService extends MediaSessionService {
      * plain sync — a sync must not resurrect a dismissed card or
      * start an extraction; explicit play paths pass startPlaying.
      */
-    private boolean applyStage2Timeline(String reason, int seekIndex,
+    private boolean applyTimeline(String reason, int seekIndex,
                                         long seekPositionMs,
                                         boolean startPlaying) {
-        if (!isStage2Active() || player == null || sWebEngineActive) {
+        if (player == null || sWebEngineActive) {
             return false;
         }
         try {
             List<JSONObject> entries = new ArrayList<>();
             int pointer;
             synchronized (sNativeQueueLock) {
-                if (!sNativeQueueSynced || sNativeQueue.isEmpty()) {
-                    return false;
+                if (!sNativeQueueSynced) return false;
+                if (sNativeQueue.isEmpty()) {
+                    // Synced-empty: old timeline must not keep
+                    // auto-advancing a cleared queue.
+                    if (player.getMediaItemCount() > 0) {
+                        player.pause();
+                        player.clearMediaItems();
+                    }
+                    return true;
                 }
                 for (JSONObject e : sNativeQueue) {
                     entries.add(copyQueueEntry(e));
@@ -4016,7 +3112,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 targetIds.add(FluteQueueTimeline.mediaId(
                         e.optString("videoId", ""),
                         e.optString("instanceId", ""), i));
-                targetItems.add(stage2MediaItem(e, i));
+                targetItems.add(timelineMediaItem(e, i));
             }
             int targetPointer = Math.max(0, Math.min(
                     seekIndex >= 0 ? seekIndex : pointer,
@@ -4074,7 +3170,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     player.setMediaItems(targetItems, targetPointer,
                             sameCurrent ? positionMs
                                     : Math.max(0, seekPositionMs));
-                    player.prepare();
+                    // Paused boot restore: no prepare = no
+                    // extraction until Play. Explicit play /
+                    // was-playing rebuild prepares now.
+                    if (startPlaying || wasPlayWhenReady) {
+                        player.prepare();
+                    }
                     break;
                 }
             }
@@ -4082,7 +3183,7 @@ public class FlutePlaybackService extends MediaSessionService {
             boolean targetPlayable = FluteQueueTimeline
                     .isPlayableMediaId(targetIds.get(targetPointer));
             if (targetPlayable && nowIndex != targetPointer
-                    && (seekIndex >= 0 || sPendingAdvanceIndex < 0)) {
+                    && seekIndex >= 0) {
                 player.seekTo(targetPointer,
                         Math.max(0, seekPositionMs));
             } else if (seekIndex >= 0 && targetPlayable
@@ -4096,27 +3197,27 @@ public class FlutePlaybackService extends MediaSessionService {
                 player.play();
             }
             updateCustomLayout(startPlaying || wasPlayWhenReady);
-            DiagnosticsLog.log("STATE", "queue-owner stage2 timeline ("
+            DiagnosticsLog.log("STATE", "queue-owner timeline ("
                     + reason + ") plan=" + plan
                     + " count=" + player.getMediaItemCount()
                     + " pointer=" + targetPointer
                     + " nativeRev=" + sNativeQueueRevision);
             return true;
         } catch (Throwable t) {
-            DiagnosticsLog.log("ENGINE", "stage2 timeline failed ("
+            DiagnosticsLog.log("ENGINE", "timeline failed ("
                     + reason + "): " + t);
             return false;
         }
     }
 
-    /** Stage 2 advance: seek the full timeline to the target
+    /** Timeline advance: seek the full timeline to the target
      *  queue entry (resolver loads it just-in-time). Returns false
-     *  when Stage 2 is inactive or the timeline cannot be made
+     *  when Timeline is inactive or the timeline cannot be made
      *  exact — caller falls back to the proven resolve path. */
-    private boolean tryStage2SeekToQueueIndex(int targetIndex,
+    private boolean seekTimelineToQueueIndex(int targetIndex,
                                               int step,
                                               long startPositionMs) {
-        if (!isStage2Active() || player == null) return false;
+        if (player == null) return false;
         try {
             final JSONObject entry;
             final int playableIndex;
@@ -4125,17 +3226,21 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (playableIndex < 0) return false;
                 entry = copyQueueEntry(sNativeQueue.get(playableIndex));
             }
-            if (!applyStage2Timeline("seek", playableIndex,
+            sNativeAdvanceGen.incrementAndGet();
+            if (!applyTimeline("seek", playableIndex,
                     startPositionMs, true)) {
                 return false;
             }
             // Explicit seek even when already on the target (repeat
             // wrap to the same entry / resume position).
+            if (player.getPlaybackState() == Player.STATE_IDLE) {
+                player.prepare();
+            }
             player.seekTo(playableIndex, Math.max(0, startPositionMs));
             player.play();
             clearPendingAdvance();
             clearOptimisticCard();
-            clearWebEngineMode("stage2 timeline seek");
+            clearWebEngineMode("timeline seek");
             sNativePlaying = true;
             synchronized (sNativeQueueLock) {
                 sNativeQueueIndex = playableIndex;
@@ -4148,19 +3253,19 @@ public class FlutePlaybackService extends MediaSessionService {
             sCurrentVideoId = entry.optString("videoId", "");
             persistPlaybackIntent(true, true, startPositionMs);
             updateCustomLayout(true);
-            DiagnosticsLog.log("ENGINE", "stage2 timeline seek "
+            DiagnosticsLog.log("ENGINE", "timeline seek "
                     + (step > 0 ? "NEXT" : step < 0 ? "PREV" : "PLAY")
                     + " \"" + entry.optString("title", "")
                     + "\" index=" + playableIndex);
-            notifyTrackChangedIfNoController(entry);
+            notifyTrackChangedIfNoController(entry, playableIndex);
             return true;
         } catch (Throwable t) {
-            DiagnosticsLog.log("ENGINE", "stage2 seek failed: " + t);
+            DiagnosticsLog.log("ENGINE", "timeline seek failed: " + t);
             return false;
         }
     }
 
-    /** Synchronous resolve for the Stage 2 data-source resolver.
+    /** Synchronous resolve for the Timeline data-source resolver.
      *  Runs on the ExoPlayer loader thread (resolveDataSpec is
      *  allowed to block); the resolveQueueStream callback always
      *  lands on the main thread, so the latch cannot deadlock
@@ -4170,7 +3275,7 @@ public class FlutePlaybackService extends MediaSessionService {
             String videoId) throws IOException {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw new IOException(
-                    "stage2 resolver called on main thread");
+                    "timeline resolver called on main thread");
         }
         NewPipeAudio.AudioResult result = resolveQueueStreamOnce(
                 videoId, false);
@@ -4183,11 +3288,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 && NewPipeAudio.isFormatDeadForVideo(
                         videoId, result.formatClass)) {
             swapResultToLiveAlternate(videoId, result,
-                    "stage2 resolver");
+                    "timeline resolver");
         }
         if (result == null || result.url == null
                 || result.url.isEmpty()) {
-            throw new IOException("stage2 resolve failed for "
+            throw new IOException("timeline resolve failed for "
                     + videoId + (result != null && result.error != null
                             ? ": " + result.error : ""));
         }
@@ -4204,19 +3309,19 @@ public class FlutePlaybackService extends MediaSessionService {
             latch.countDown();
         };
         if (forceFresh) {
-            resolveQueueStream(videoId, true, true, false, cb);
+            resolveQueueStream(videoId, true, true, cb);
         } else {
             resolveQueueStream(videoId, cb);
         }
         try {
             if (!latch.await(25, TimeUnit.SECONDS)) {
                 throw new IOException(
-                        "stage2 resolve timeout for " + videoId);
+                        "timeline resolve timeout for " + videoId);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(
-                    "stage2 resolve interrupted for " + videoId);
+                    "timeline resolve interrupted for " + videoId);
         }
         return ref.get();
     }
@@ -4235,14 +3340,14 @@ public class FlutePlaybackService extends MediaSessionService {
 
     /** ResolvingDataSource resolver: flute-queue:// URIs become
      *  real stream URLs with the fetch UA in the request headers
-     *  (the Stage 2 HTTP factory sets no factory UA, because
+     *  (the Timeline HTTP factory sets no factory UA, because
      *  DefaultHttpDataSource applies the factory UA AFTER the
      *  DataSpec headers and would override the per-track UA).
      *  Direct URLs pass through with the current UA header, so
      *  ACTION_PLAY items keep today's behaviour. Position /
      *  length / flags / customData are preserved via buildUpon;
      *  the cache key is pinned to the bare videoId. */
-    private DataSpec resolveStage2DataSpec(DataSpec spec)
+    private DataSpec resolveTimelineDataSpec(DataSpec spec)
             throws IOException {
         String uri = spec.uri == null ? "" : spec.uri.toString();
         String[] parsed = FluteQueueTimeline.parseResolverUri(uri);
@@ -4263,7 +3368,9 @@ public class FlutePlaybackService extends MediaSessionService {
         String mediaId = instanceId.isEmpty()
                 ? videoId : videoId + "#" + instanceId;
         putUa(mediaId, uaOf(result));
-        noteWindowItemAgeProof(videoId, result.url);
+        if (result.formatClass != null && !result.formatClass.isEmpty()) {
+            sResolvedFormatByVideoId.put(videoId, result.formatClass);
+        }
         return spec.buildUpon()
                 .setUri(Uri.parse(result.url))
                 .setKey(videoId)
@@ -4272,542 +3379,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 .build();
     }
 
-    // ---- Fresh-link prefetch (2026-12-18 evening) ----
-    // ROOT CAUSE: a neighbour item inserted once was considered
-    // correct forever (windowSlotMatches checks mediaId + dead
-    // format only). StreamUrlCache TTL never applied to the URL
-    // already sitting in the player, so during a long song the
-    // next/prev link aged and 403'd on advance (Brothers of
-    // Blood prev-seek -> 403 -> READY after 4620ms; As the World
-    // Caves In opus 403 -> m4a ~10s).
-    // FIX: while the current song is READY + playing, a 45s tick
-    // checks next -> prev -> next2 (next first) and re-extracts
-    // ONE stale slot per tick in the background, replacing only
-    // that non-current slot. Stale = no cache entry, entry
-    // expired/dead-format, opus older than 100s, m4a older than
-    // 240s, or the slot URL no longer matches the cache URL.
-    // Downloaded neighbours are exempt (bytes from disk). On
-    // failure / dead-format result the OLD item stays exactly as
-    // it was (slot never cleared) and the slot backs off 60s via
-    // sWindowRefillFailedAt. No extraction while the current
-    // song is BUFFERING; disarmed on ENDED/IDLE/onDestroy. First
-    // check ~4s after READY / resume so a long pause's aged
-    // neighbours refresh before the next tap, not 45s later.
-    private static final long FRESH_LINK_TICK_MS = 45_000;
-    private static final long FRESH_LINK_FIRST_CHECK_MS = 4_000;
-    private static final Set<String> sFreshLinkInFlight =
-            Collections.synchronizedSet(new HashSet<>());
-
-    private final Runnable freshLinkRunnable = new Runnable() {
-        @Override public void run() {
-        try {
-            if (sInstance != FlutePlaybackService.this || player == null) return;
-            int state = player.getPlaybackState();
-            if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
-                return; // disarmed; READY/resume re-arms
-            }
-            // Extraction only while READY — never competing with
-            // the current load (BUFFERING). Paused READY counts
-            // too (stale-slot fix 2026-12-20): neighbour links
-            // age through a long pause, and gating on isPlaying
-            // meant the first Next after resume seeked into the
-            // aged slot before any tick could refresh it. One
-            // stale slot per tick, same backoff, while paused.
-            if (state == Player.STATE_READY) {
-                refreshOneStaleNeighbour();
-            }
-        } catch (Throwable t) {
-            DiagnosticsLog.log("ENGINE", "fresh-link tick failed: " + t);
-        } finally {
-            // Keep the 45s cadence while a song is loaded (paused
-            // ticks are a cheap no-op); ENDED/IDLE/onDestroy stop
-            // it via the checks above / removeCallbacks.
-            try {
-                if (sInstance == FlutePlaybackService.this && player != null
-                        && player.getPlaybackState() != Player.STATE_ENDED
-                        && player.getPlaybackState() != Player.STATE_IDLE) {
-                    mainHandler.postDelayed(this, FRESH_LINK_TICK_MS);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        }
-    };
-
-    /** (Re)arm the fresh-link tick: first check shortly after
-     *  READY/resume, then every 45s. Safe to call repeatedly. */
-    private void armFreshLinkRefresh() {
-        try {
-            mainHandler.removeCallbacks(freshLinkRunnable);
-            mainHandler.postDelayed(freshLinkRunnable,
-                    FRESH_LINK_FIRST_CHECK_MS);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private void disarmFreshLinkRefresh() {
-        try {
-            mainHandler.removeCallbacks(freshLinkRunnable);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static String freshLinkSlotPlain(String slot) {
-        if ("next".equals(slot)) return "next gaane";
-        if ("prev".equals(slot)) return "pichhle gaane";
-        return "next ke baad wale gaane";
-    }
-
-    /** One tick's work: find the highest-priority stale neighbour
-     *  slot and refresh it. At most ONE extraction per tick, and
-     *  none while a previous fresh-link extraction is in flight.
-     *  Main thread only (handler + extraction callbacks are). */
-    private void refreshOneStaleNeighbour() {
-        if (!sFreshLinkInFlight.isEmpty()) return;
-        if (sPendingAdvanceIndex >= 0) return; // advance owns the window
-        MediaItem current = player.getCurrentMediaItem();
-        if (current == null || current.mediaId == null) return;
-        final String currentMediaId = current.mediaId;
-        JSONObject[] neighbours = windowNeighbours(currentMediaId);
-        if (neighbours == null) return;
-        // Priority: next, prev, next2 (indices into neighbours[]).
-        String[] slots = {"next", "prev", "next2"};
-        int[] order = {1, 0, 2};
-        int cur = player.getCurrentMediaItemIndex();
-        if (cur < 0) return;
-        long now = System.currentTimeMillis();
-        for (int k = 0; k < 3; k++) {
-            JSONObject entry = neighbours[order[k]];
-            if (entry == null) continue;
-            String slot = slots[k];
-            int target = "prev".equals(slot) ? cur - 1
-                    : "next".equals(slot) ? cur + 1 : cur + 2;
-            // Slot must already hold exactly this neighbour — a
-            // missing/wrong slot is the refill's job, not ours.
-            if (target < 0 || target >= player.getMediaItemCount()) continue;
-            MediaItem existing = player.getMediaItemAt(target);
-            final String expectedId = queueEntryMediaId(entry);
-            if (existing == null || !expectedId.equals(existing.mediaId)) {
-                continue;
-            }
-            final String videoId = entry.optString("videoId", "");
-            if (videoId.isEmpty()) continue;
-            // Downloaded: bytes serve from disk by videoId key,
-            // the stored URL's age cannot 403 it. Exempt.
-            if (downloadedUrl(videoId) != null) continue;
-            final String itemUrl = existing.localConfiguration != null
-                    && existing.localConfiguration.uri != null
-                    ? existing.localConfiguration.uri.toString() : "";
-            // Local file item: never swapped for a stream link.
-            if (itemUrl.startsWith("file:") || itemUrl.startsWith("content:")) {
-                continue;
-            }
-            StreamUrlCache.Entry cached = StreamUrlCache.peek(videoId);
-            // Global-only death condemns the cached link only once
-            // aged past the stale threshold (Abyss 2026-12-18);
-            // a fresh both-globally-dead link is usable and must
-            // not re-extract every 45s tick.
-            // Master batch 2026-12-18 lifecycle: per-video death
-            // condemns the AGED link, not a fresh mint — the old
-            // test made every 45s tick re-extract a neighbour
-            // whose fresh link was already in the slot.
-            boolean cacheUsable = cached != null
-                    && !cached.isExpired(now)
-                    && !(NewPipeAudio.isFormatDead(
-                            videoId, cached.formatClass)
-                            && cached.isStaleForPrefetch(now));
-            // Compare Uri-normalised on both sides: the slot URL
-            // round-tripped through Uri.parse, the cache URL did
-            // not — a raw string compare could differ forever and
-            // re-swap the same link every tick.
-            boolean urlMatchesCache = cached != null
-                    && Uri.parse(cached.url).toString().equals(itemUrl);
-            boolean stale = !cacheUsable
-                    || cached.isStaleForPrefetch(now)
-                    || !urlMatchesCache;
-            if (!stale) continue;
-            // Shared 60s backoff with the window refill: a slot
-            // that just failed (either path) is left alone.
-            Long failedAt = sWindowRefillFailedAt.get(expectedId);
-            if (failedAt != null && now - failedAt < WINDOW_REFILL_RETRY_MS) {
-                continue;
-            }
-            // Cache already holds a FRESH link but the slot carries
-            // a different (older) URL: swap from cache, no
-            // extraction needed at all.
-            if (cacheUsable && !cached.isStaleForPrefetch(now)
-                    && !urlMatchesCache) {
-                MediaItem item = toMediaItem(cached.url, entry, cached.userAgent);
-                if (item == null) continue;
-                player.replaceMediaItem(target, item);
-                DiagnosticsLog.log("ENGINE", "fresh-link " + slot
-                        + " swapped to cached fresh link for \""
-                        + entry.optString("title", "") + "\" ("
-                        + (cached.ageMs(now) / 1000) + "s old, "
-                        + cached.formatClass + ")");
-                DiagnosticsLog.log("PLAY", freshLinkSlotPlain(slot)
-                        + " ka fresh link taiyaar: \""
-                        + entry.optString("title", "") + "\"");
-                return; // one slot per tick
-            }
-            if (!sFreshLinkInFlight.add(expectedId)) continue;
-            final JSONObject entryCopy = entry;
-            final String slotCopy = slot;
-            DiagnosticsLog.log("ENGINE", "fresh-link " + slot
-                    + " re-extracting stale link for \""
-                    + entry.optString("title", "") + "\" ("
-                    + (cached == null ? "no cache entry"
-                            : (cached.ageMs(now) / 1000) + "s old, "
-                                    + cached.formatClass) + ")");
-            resolveQueueStreamFreshPrefetch(videoId, result -> {
-                sFreshLinkInFlight.remove(expectedId);
-                try {
-                    String resultClass = result == null ? ""
-                            : result.formatClass != null
-                                    && !result.formatClass.isEmpty()
-                                    ? result.formatClass
-                                    : NewPipeAudio.formatClassOfUrl(
-                                            result.url == null ? "" : result.url);
-                    // Per-video death only (Abyss 2026-12-18): a
-                    // fresh global-only-dead link replaces the aged
-                    // slot link instead of backing off; a per-video-
-                    // dead primary tries its same-extraction
-                    // alternate before this counts as failed.
-                    if (result != null && result.url != null
-                            && !result.url.isEmpty()
-                            && NewPipeAudio.isFormatDeadForVideo(
-                                    videoId, resultClass)
-                            && downloadedUrl(videoId) == null
-                            && swapResultToLiveAlternate(videoId, result,
-                                    "fresh-link " + slotCopy)) {
-                        resultClass = result.formatClass;
-                    }
-                    boolean failed = result == null || result.url == null
-                            || result.url.isEmpty()
-                            || (!isFreshMint(result, videoId, resultClass)
-                                    && NewPipeAudio.isFormatDeadForVideo(
-                                            videoId, resultClass)
-                                    && downloadedUrl(videoId) == null);
-                    if (failed) {
-                        // KEEP the old item exactly as it was —
-                        // an aged link that might work beats an
-                        // empty slot. Back off 60s, no storm.
-                        if (sWindowRefillFailedAt.size() > 128) {
-                            long failNow = System.currentTimeMillis();
-                            sWindowRefillFailedAt.entrySet().removeIf(
-                                    e -> failNow - e.getValue()
-                                            >= WINDOW_REFILL_RETRY_MS);
-                        }
-                        sWindowRefillFailedAt.put(expectedId,
-                                System.currentTimeMillis());
-                        DiagnosticsLog.log("ENGINE", "fresh-link " + slotCopy
-                                + " refresh failed for \""
-                                + entryCopy.optString("title", "")
-                                + "\" — old item kept, backoff 60s");
-                        DiagnosticsLog.log("PLAY", freshLinkSlotPlain(slotCopy)
-                                + " ka fresh link nahi mila, purana rakha: \""
-                                + entryCopy.optString("title", "") + "\"");
-                        return;
-                    }
-                    if (player == null) return;
-                    int state = player.getPlaybackState();
-                    if (state == Player.STATE_ENDED
-                            || state == Player.STATE_IDLE) return;
-                    MediaItem nowCurrent = player.getCurrentMediaItem();
-                    if (nowCurrent == null
-                            || !currentMediaId.equals(nowCurrent.mediaId)) {
-                        return; // pointer moved — its window, its rules
-                    }
-                    int c = player.getCurrentMediaItemIndex();
-                    int t = "prev".equals(slotCopy) ? c - 1
-                            : "next".equals(slotCopy) ? c + 1 : c + 2;
-                    if (t < 0 || t >= player.getMediaItemCount()
-                            || t == c) return;
-                    MediaItem slotNow = player.getMediaItemAt(t);
-                    String slotUrlNow = slotNow != null
-                            && slotNow.localConfiguration != null
-                            && slotNow.localConfiguration.uri != null
-                            ? slotNow.localConfiguration.uri.toString() : "";
-                    // Replace only if the slot is unchanged since
-                    // the tick (same entry, same old URL) — a
-                    // refill/web hint that landed meanwhile wins.
-                    if (slotNow == null
-                            || !expectedId.equals(slotNow.mediaId)
-                            || !itemUrl.equals(slotUrlNow)) return;
-                    MediaItem item = toMediaItem(result.url, entryCopy, uaOf(result));
-                    if (item == null) return;
-                    player.replaceMediaItem(t, item);
-                    sWindowRefillFailedAt.remove(expectedId);
-                    DiagnosticsLog.log("ENGINE", "fresh-link " + slotCopy
-                            + " replaced with fresh " + resultClass
-                            + " link for \""
-                            + entryCopy.optString("title", "") + "\"");
-                    DiagnosticsLog.log("PLAY", freshLinkSlotPlain(slotCopy)
-                            + " ka fresh link taiyaar: \""
-                            + entryCopy.optString("title", "") + "\"");
-                } catch (Throwable t) {
-                    DiagnosticsLog.log("ENGINE",
-                            "fresh-link " + slotCopy + " land failed: " + t);
-                }
-            });
-            return; // one slot per tick
-        }
-    }
-
-    /** Slot already holds exactly this neighbour (or correctly
-     *  holds nothing) with a live, FRESH stream link. Age-blind
-     *  matching was the Wanting You root cause: a 10-14 min old
-     *  slot link counted as correct and was never refreshed. */
-    private boolean windowSlotMatches(int index, JSONObject neighbour) {
-        int count = player.getMediaItemCount();
-        if (neighbour == null) return index < 0 || index >= count;
-        if (index < 0 || index >= count) return false;
-        MediaItem existing = player.getMediaItemAt(index);
-        return existing != null
-                && queueEntryMediaId(neighbour).equals(existing.mediaId)
-                && !isDeadWindowItem(existing)
-                && !isStaleWindowItem(existing, false);
-    }
-
-    private void refillWindowSlot(final String slot, final JSONObject entry,
-                                  final String currentMediaId, final String reason,
-                                  boolean cacheOnly) {
-        final String expectedId = queueEntryMediaId(entry);
-        final String videoId = entry.optString("videoId", "");
-        // Already correct? (web hint landed first, or a prior refill)
-        // A dead-format item in the slot is NOT correct — it gets
-        // replaced below instead of seeked into later.
-        int cur = player.getCurrentMediaItemIndex();
-        int target = "prev".equals(slot) ? cur - 1
-                : "next".equals(slot) ? cur + 1 : cur + 2;
-        if (target >= 0 && target < player.getMediaItemCount()) {
-            MediaItem existing = player.getMediaItemAt(target);
-            if (existing != null && expectedId.equals(existing.mediaId)
-                    && !isDeadWindowItem(existing)
-                    && !isStaleWindowItem(existing, false)) return;
-            if (existing != null && expectedId.equals(existing.mediaId)
-                    && isStaleWindowItem(existing, false)) {
-                DiagnosticsLog.log("ENGINE", "window refill " + slot
-                        + " slot link stale for \""
-                        + entry.optString("title", "") + "\" (age="
-                        + windowItemAgeSec(existing)
-                        + "s) — re-extracting");
-            }
-        }
-        // Current still buffering: only neighbours that resolve
-        // with no extraction (download / FRESH stream-URL cache
-        // hit) fill now; a stale cache hit would need the
-        // refresh extraction, so it waits for the deferred
-        // refill at READY like any other extraction slot.
-        if (cacheOnly && downloadedUrl(videoId) == null) {
-            StreamUrlCache.Entry cacheHit = StreamUrlCache.get(videoId);
-            if (cacheHit == null || cacheHit.isStaleForPrefetch(
-                    System.currentTimeMillis())) {
-                return;
-            }
-        }
-        Long failedAt = sWindowRefillFailedAt.get(expectedId);
-        if (failedAt != null
-                && System.currentTimeMillis() - failedAt < WINDOW_REFILL_RETRY_MS) return;
-        // Dead item sitting in the slot: purge its cache entry so
-        // the resolve below is a fresh extraction of the alternate
-        // format, never a re-serve of the dead URL.
-        if (target >= 0 && target < player.getMediaItemCount()) {
-            MediaItem existingDead = player.getMediaItemAt(target);
-            if (existingDead != null && expectedId.equals(existingDead.mediaId)
-                    && isDeadWindowItem(existingDead)) {
-                StreamUrlCache.invalidate(videoId);
-            }
-        }
-        String flightKey = slot + "|" + currentMediaId + "|" + expectedId;
-        if (!sWindowRefillInFlight.add(flightKey)) return;
-        resolveQueueStreamBg(videoId, result -> {
-            sWindowRefillInFlight.remove(flightKey);
-            try {
-                if (result == null || result.url == null || result.url.isEmpty()) {
-                    long failNow = System.currentTimeMillis();
-                    if (sWindowRefillFailedAt.size() > 128) {
-                        // Never let failure bookkeeping grow for the
-                        // whole session: drop expired entries.
-                        sWindowRefillFailedAt.entrySet().removeIf(
-                                e -> failNow - e.getValue() >= WINDOW_REFILL_RETRY_MS);
-                    }
-                    sWindowRefillFailedAt.put(expectedId, failNow);
-                    DiagnosticsLog.log("ENGINE", "window refill " + slot
-                            + " resolve failed for \"" + entry.optString("title", "")
-                            + "\" (" + reason + ")");
-                    // Audit: a failed refill left the previous
-                    // queue's item in this slot, so natural end
-                    // auto-advanced into the wrong song. If the
-                    // slot does not already hold the intended
-                    // entry, clear it — ENDED/native advance is
-                    // the correct fallback, not a stale song.
-                    if (player != null) {
-                        MediaItem nowCur = player.getCurrentMediaItem();
-                        if (nowCur != null
-                                && currentMediaId.equals(nowCur.mediaId)) {
-                            int c = player.getCurrentMediaItemIndex();
-                            int t = "prev".equals(slot) ? c - 1
-                                    : "next".equals(slot) ? c + 1 : c + 2;
-                            if (t >= 0 && t < player.getMediaItemCount()) {
-                                MediaItem existing = player.getMediaItemAt(t);
-                                if (existing == null
-                                        || !expectedId.equals(existing.mediaId)) {
-                                    if ("prev".equals(slot)) {
-                                        player.removeMediaItems(t, t + 1);
-                                    } else {
-                                        player.removeMediaItems(
-                                                t, player.getMediaItemCount());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                // Fix 3+4 ROOT LOOP: extraction "succeeded" with a
-                // dead-format URL (both formats dead / only dead
-                // class offered). Inserting it made the slot never
-                // match (isDeadWindowItem), so the chain refill
-                // re-resolved it every 1-2s forever and headphone
-                // Next could never window-seek. Treat as a failed
-                // neighbour: purge cache, clear the dead slot,
-                // back off 60s, NO chain. Downloaded items exempt
-                // (bytes from disk, format cannot 2004 them).
-                // Abyss Watchers 2026-12-18: only PER-VIDEO death
-                // backs off now. Global-only death (other songs'
-                // 403s) with a URL minted by this extraction is
-                // pre-buffered — cache put + age-aware
-                // isDeadWindowItem keep the slot matching, so no
-                // loop returns. A per-video-dead primary first
-                // tries the same extraction's alternate.
-                String resultClass = result.formatClass != null
-                        && !result.formatClass.isEmpty() ? result.formatClass
-                        : NewPipeAudio.formatClassOfUrl(result.url);
-                if (NewPipeAudio.isFormatDeadForVideo(videoId, resultClass)
-                        && downloadedUrl(videoId) == null
-                        && swapResultToLiveAlternate(videoId, result,
-                                "window refill " + slot)) {
-                    resultClass = result.formatClass;
-                }
-                // Stale-flag fix 22:02: a FRESH extraction mint
-                // pre-buffers even when its format is dead-marked
-                // (background both-dead now mints fresh m4a);
-                // backing off left count=1 and every Next paid
-                // full load. Only an aged/cache result backs off.
-                if (!isFreshMint(result, videoId, resultClass)
-                        && NewPipeAudio.isFormatDeadForVideo(videoId, resultClass)
-                        && downloadedUrl(videoId) == null) {
-                    StreamUrlCache.invalidate(videoId);
-                    sWindowRefillFailedAt.put(expectedId,
-                            System.currentTimeMillis());
-                    DiagnosticsLog.log("ENGINE", "window refill " + slot
-                            + " dead-format " + resultClass + " for \""
-                            + entry.optString("title", "")
-                            + "\" — backed off, no chain (" + reason + ")");
-                    if (player != null) {
-                        MediaItem nowCur2 = player.getCurrentMediaItem();
-                        if (nowCur2 != null
-                                && currentMediaId.equals(nowCur2.mediaId)) {
-                            int c2 = player.getCurrentMediaItemIndex();
-                            int t2 = "prev".equals(slot) ? c2 - 1
-                                    : "next".equals(slot) ? c2 + 1 : c2 + 2;
-                            if (t2 >= 0 && t2 < player.getMediaItemCount()) {
-                                MediaItem ex2 = player.getMediaItemAt(t2);
-                                if (ex2 != null && isDeadWindowItem(ex2)) {
-                                    if ("prev".equals(slot)) {
-                                        player.removeMediaItems(t2, t2 + 1);
-                                    } else {
-                                        player.removeMediaItems(
-                                                t2, player.getMediaItemCount());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                if (player == null) return;
-                MediaItem nowCurrent = player.getCurrentMediaItem();
-                if (nowCurrent == null || !currentMediaId.equals(nowCurrent.mediaId)) {
-                    return; // pointer moved while resolving — its refill owns the window
-                }
-                // Aged-fallback land (refresh extraction failed,
-                // aged cached link served): the slot stays stale,
-                // so without a backoff the chain refill would
-                // re-extract in a loop. Back off 60s; if the slot
-                // already holds this entry keep the old item
-                // untouched, else still land the aged link (it
-                // beats an empty slot at natural end, and the
-                // seek age gate re-extracts on a manual tap).
-                boolean agedResult = result.mintedAtMs > 0
-                        && System.currentTimeMillis() - result.mintedAtMs
-                                > staleThresholdMs(resultClass)
-                        && downloadedUrl(videoId) == null;
-                if (agedResult) {
-                    sWindowRefillFailedAt.put(expectedId,
-                            System.currentTimeMillis());
-                    int ca = player.getCurrentMediaItemIndex();
-                    int ta = "prev".equals(slot) ? ca - 1
-                            : "next".equals(slot) ? ca + 1 : ca + 2;
-                    if (ta >= 0 && ta < player.getMediaItemCount()) {
-                        MediaItem exa = player.getMediaItemAt(ta);
-                        if (exa != null
-                                && expectedId.equals(exa.mediaId)) {
-                            DiagnosticsLog.log("ENGINE", "window refill " + slot
-                                    + " refresh failed for \""
-                                    + entry.optString("title", "")
-                                    + "\" — aged slot kept, backoff 60s");
-                            return;
-                        }
-                    }
-                } else {
-                    // Fresh land clears any earlier backoff so the
-                    // next stale cycle refreshes immediately.
-                    sWindowRefillFailedAt.remove(expectedId);
-                }
-                MediaItem item = toMediaItem(result.url, entry, uaOf(result));
-                if (item == null) return;
-                int c = player.getCurrentMediaItemIndex();
-                if (c < 0) return;
-                int t = "prev".equals(slot) ? c - 1
-                        : "next".equals(slot) ? c + 1 : c + 2;
-                if ("prev".equals(slot) && t < 0) {
-                    player.addMediaItem(0, item);
-                } else if (t >= 0 && t < player.getMediaItemCount()) {
-                    MediaItem existing = player.getMediaItemAt(t);
-                    if (existing != null && expectedId.equals(existing.mediaId)
-                            && !isDeadWindowItem(existing)
-                            && !isStaleWindowItem(existing, false)) return;
-                    player.replaceMediaItem(t, item);
-                } else if (t == player.getMediaItemCount()) {
-                    player.addMediaItem(item);
-                } else {
-                    // next2 before next landed — the chain call
-                    // below re-runs once next is in.
-                    return;
-                }
-                DiagnosticsLog.log("ENGINE", "window refill " + slot + " \""
-                        + entry.optString("title", "") + "\" current="
-                        + player.getCurrentMediaItemIndex() + " count="
-                        + player.getMediaItemCount() + " (" + reason + ")");
-                // Chain: filling next may unblock next2 (capped).
-                if (refillChainDepth(reason) < MAX_REFILL_CHAIN) {
-                    refillWindowFromQueue(reason + "+chain");
-                }
-            } catch (Throwable t) {
-                DiagnosticsLog.log("ENGINE", "window refill " + slot + " failed: " + t);
-            }
-        });
-    }
-
-    /** v1.8.14: tell the web the native pointer moved — but ONLY when
+    /** Report a native advance to the web only when
      *  the MediaController is disconnected. When it is connected its
      *  onMediaMetadataChanged already reports the move, and firing
      *  here too would double-deliver TrackChanged (and double-count
      *  the play for the web's auto-cache counter). Same guard as the
      *  transition backstop in playbackStateListener. */
-    private void notifyTrackChangedIfNoController(JSONObject entry) {
+    private void notifyTrackChangedIfNoController(JSONObject entry, int queueIndex) {
         try {
             if (MainActivity.isControllerConnected()) return;
             MainActivity a = MainActivity.getCurrent();
@@ -4820,73 +3398,48 @@ public class FlutePlaybackService extends MediaSessionService {
             DiagnosticsLog.log("STATE", "native advance TrackChanged -> web " + vid
                     + " (no controller)");
             a.callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
-                    + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
+                    + vid + "', '" + inst + "', " + queueIndex + ")");
         } catch (Throwable ignored) {
         }
     }
 
-    /**
-     * v1.8.2: GAPLESS manual Next. If the requested videoId is already
-     * the queued next item, seek to it — ExoPlayer has it pre-buffered,
-     * so the transition is seamless with no stop/re-prepare. Returns
-     * false when it is not queued (the web then falls back to the
-     * normal resolve-and-play path). MUST be called on the main thread:
-     * ExoPlayerImpl verifies the application thread in (nearly) every
-     * public method (1.4.1 ExoPlayerImpl.java — verifyApplicationThread
-     * at the head of replaceMediaItems / removeMediaItems / seekToNext
-     * etc.), so the bridge posts here via runOnUiThread and gets the
-     * answer through __fluteNativeAdvanceResult. APIs used (Player.java,
-     * media3-common 1.4.1): hasNextMediaItem() :2752,
-     * getCurrentMediaItemIndex() :2978, getMediaItemCount() :3041,
-     * getMediaItemAt(int) :3049, seekToNextMediaItem() :2780.
-     */
-    public static boolean advanceToNextIfQueued(String videoId) {
+    /** Gapless manual Next/Prev from the web: seek the timeline
+     *  to the exact queue index (instance-verified, duplicate-safe).
+     *  False when the timeline does not hold that entry — web
+     *  falls back to resolve-and-play. Main thread only. */
+    public static boolean seekToQueueIndexIfQueued(int queueIndex,
+                                                   String instanceId) {
         try {
             FlutePlaybackService s = sInstance;
             if (s == null || s.player == null) return false;
-            if (videoId == null || videoId.isEmpty()) return false;
-            if (!s.player.hasNextMediaItem()) {
-                // v1.9.12: a miss used to be silent — the web logged
-                // "not queued" with no way to tell an empty slot from
-                // a wrong one. Log the actual slot contents so the
-                // next diagnosis is instant.
-                DiagnosticsLog.log("ENGINE", "advance NEXT miss: no next item (count="
-                        + s.player.getMediaItemCount() + ", current="
-                        + s.player.getCurrentMediaItemIndex() + ")");
+            if (queueIndex < 0
+                    || queueIndex >= s.player.getMediaItemCount()) {
+                DiagnosticsLog.log("ENGINE", "advance miss: index "
+                        + queueIndex + " outside timeline count="
+                        + s.player.getMediaItemCount());
                 return false;
             }
-            int current = s.player.getCurrentMediaItemIndex();
-            int nextIndex = current + 1;
-            if (nextIndex < 0 || nextIndex >= s.player.getMediaItemCount()) return false;
-            MediaItem next = s.player.getMediaItemAt(nextIndex);
-            if (next == null || !videoId.equals(videoIdOf(next.mediaId))) {
-                DiagnosticsLog.log("ENGINE", "advance NEXT miss: expected " + videoId
-                        + " but slot holds " + (next == null ? "(null)" : next.mediaId));
+            MediaItem target = s.player.getMediaItemAt(queueIndex);
+            String targetInst = target == null ? ""
+                    : instanceIdOf(target.mediaId);
+            if (target == null
+                    || FluteQueueTimeline.isPlaceholderMediaId(target.mediaId)
+                    || (instanceId != null && !instanceId.isEmpty()
+                            && !instanceId.equals(targetInst))) {
+                DiagnosticsLog.log("ENGINE", "advance miss: index "
+                        + queueIndex + " holds "
+                        + (target == null ? "(null)" : target.mediaId)
+                        + " expected instance " + instanceId);
                 return false;
             }
-            if (!s.isStage2Active() && s.isDeadWindowItem(next)) {
-                // Dead-format URL in the slot: miss on purpose so
-                // the queue advance resolves a fresh alternate
-                // instead of seeking into a 2004.
-                DiagnosticsLog.log("ENGINE", "advance NEXT miss: slot item format dead for "
-                        + videoId + " — resolving fresh alternate");
-                return false;
-            }
-            if (!s.isStage2Active() && s.isStaleWindowItem(next, true)) {
-                // Aged prefetched link: miss so the caller
-                // re-extracts fresh instead of seeking into a 403.
-                DiagnosticsLog.log("ENGINE", "advance NEXT miss: slot link stale for "
-                        + videoId + " (age=" + s.windowItemAgeSec(next)
-                        + "s) — resolving fresh");
-                return false;
-            }
-            // An explicit window seek wins over any native
-            // advance / radio refill still resolving — otherwise
-            // its callback lands afterwards and reloads/skips.
-            s.cancelPendingLoad("window advance next");
-            s.clearWebEngineMode("native window advance next");
+            s.cancelPendingLoad("timeline advance");
+            s.clearWebEngineMode("native timeline advance");
             sNativePlaying = true;
-            s.player.seekToNextMediaItem();
+            synchronized (sNativeQueueLock) {
+                sNativeQueueIndex = queueIndex;
+                s.persistNativeQueueLocked(s.getApplicationContext());
+            }
+            s.player.seekTo(queueIndex, 0);
             s.player.play();
             s.updateCustomLayout(true);
             return true;
@@ -4950,10 +3503,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // Stage 1 owner protocol echo: web adopts the
                     // native revision as its next sync's base.
                     out.put("queueRevision", sNativeQueueRevision);
-                    out.put("queueOwnerStage", s.isStage2Active()
-                        ? FluteQueueTimeline.STAGE : FluteQueueOwner.STAGE);
-                    out.put("queueStage2Enabled", sQueueOwnerStage2);
-                    out.put("queueStage2Active", s.isStage2Active());
+                    out.put("queueOwnerStage", FluteQueueOwner.STAGE);
                     out.put("queueWebRevision", sQueueWebRevision);
                     // Audit Part B: let the web loading watchdog tell
                     // a user pause/Next during load (stamp) apart
@@ -4990,10 +3540,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 out.put("queue", nativeQueueJsonLocked());
                 out.put("index", idx);
                 out.put("queueRevision", sNativeQueueRevision);
-                out.put("queueOwnerStage", s != null && s.isStage2Active()
-                        ? FluteQueueTimeline.STAGE : FluteQueueOwner.STAGE);
-                    out.put("queueStage2Enabled", sQueueOwnerStage2);
-                    out.put("queueStage2Active", s != null && s.isStage2Active());
+                out.put("queueOwnerStage", FluteQueueOwner.STAGE);
                 out.put("queueWebRevision", sQueueWebRevision);
                 out.put("supersededAtMs", sExplicitPlaySupersededAtMs);
                 out.put("supersededReason", sExplicitPlaySupersededReason);
@@ -5001,67 +3548,6 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         } catch (Throwable ignored) {
             return null;
-        }
-    }
-
-    /**
-     * v1.8.5: INSTANT manual Prev — mirror of advanceToNextIfQueued.
-     * If the requested videoId is already the queued PREVIOUS item
-     * (the [prev, current, next] window), seek to it — ExoPlayer has
-     * it pre-buffered, so the transition is seamless with no
-     * stop/re-prepare and no NewPipe extraction. Returns false when
-     * it is not queued (the web then falls back to the normal
-     * resolve-and-play path). MUST be called on the main thread, same
-     * as advanceToNextIfQueued. APIs verified against the real
-     * media3-common 1.4.1 sources jar (Player.java):
-     * hasPreviousMediaItem() :2663, getCurrentMediaItemIndex() :2978,
-     * getMediaItemCount() :3041, getMediaItemAt(int) :3049,
-     * seekToPreviousMediaItem() :2691.
-     */
-    public static boolean advanceToPreviousIfQueued(String videoId) {
-        try {
-            FlutePlaybackService s = sInstance;
-            if (s == null || s.player == null) return false;
-            if (videoId == null || videoId.isEmpty()) return false;
-            if (!s.player.hasPreviousMediaItem()) {
-                // v1.9.12: same miss diagnostics as Next (see above).
-                DiagnosticsLog.log("ENGINE", "advance PREV miss: no previous item (count="
-                        + s.player.getMediaItemCount() + ", current="
-                        + s.player.getCurrentMediaItemIndex() + ")");
-                return false;
-            }
-            int current = s.player.getCurrentMediaItemIndex();
-            int prevIndex = current - 1;
-            if (prevIndex < 0 || prevIndex >= s.player.getMediaItemCount()) return false;
-            MediaItem prev = s.player.getMediaItemAt(prevIndex);
-            if (prev == null || !videoId.equals(videoIdOf(prev.mediaId))) {
-                DiagnosticsLog.log("ENGINE", "advance PREV miss: expected " + videoId
-                        + " but slot holds " + (prev == null ? "(null)" : prev.mediaId));
-                return false;
-            }
-            if (!s.isStage2Active() && s.isDeadWindowItem(prev)) {
-                // Seek-back into a dead-format item was the 20:28
-                // Company loop. Miss -> queue advance resolves a
-                // fresh alternate format instead.
-                DiagnosticsLog.log("ENGINE", "advance PREV miss: slot item format dead for "
-                        + videoId + " — resolving fresh alternate");
-                return false;
-            }
-            if (!s.isStage2Active() && s.isStaleWindowItem(prev, true)) {
-                DiagnosticsLog.log("ENGINE", "advance PREV miss: slot link stale for "
-                        + videoId + " (age=" + s.windowItemAgeSec(prev)
-                        + "s) — resolving fresh");
-                return false;
-            }
-            s.cancelPendingLoad("window advance prev");
-            s.clearWebEngineMode("native window advance prev");
-            sNativePlaying = true;
-            s.player.seekToPreviousMediaItem();
-            s.player.play();
-            s.updateCustomLayout(true);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
         }
     }
 
@@ -5706,8 +4192,17 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public int getPlaybackState() {
-            return sWebEngineActive
-                    ? Player.STATE_READY : super.getPlaybackState();
+            if (sWebEngineActive) return Player.STATE_READY;
+            int state = super.getPlaybackState();
+            if (state == Player.STATE_IDLE && errorMaskActive()) {
+                return Player.STATE_BUFFERING;
+            }
+            return state;
+        }
+
+        @Override
+        public PlaybackException getPlayerError() {
+            return errorMaskActive() ? null : super.getPlayerError();
         }
 
         @Override
@@ -5797,7 +4292,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     /** Keeps the custom play/pause icon in step with the player, and
      *  re-publishes the augmented player commands whenever ExoPlayer
-     *  changes its own set (window refill/empty) — otherwise the
+     *  changes its own set (timeline edit/empty) — otherwise the
      *  session would push the raw set to controllers and the system
      *  lockscreen would disable Next again mid-song. */
     private final Player.Listener layoutListener = new Player.Listener() {
@@ -5813,7 +4308,6 @@ public class FlutePlaybackService extends MediaSessionService {
             // Fresh-link prefetch: resume after a long pause
             // re-checks neighbour links in ~4s (they aged while
             // paused), instead of waiting for the next 45s tick.
-            if (isPlaying) armFreshLinkRefresh();
             // Speed re-assert (2026-12-17): if anything reset the
             // player to 1x (rebuild, session swap), the chosen
             // speed lands again on the next play instead of the
@@ -5929,7 +4423,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *   stage 1: seek-kick to the current position (restarts the
      *     loader on the same URL; no format is marked dead for
      *     what may be a plain network stall);
-     *   stage 2/3: the existing 2004 path (alternate format /
+     *   then: the existing 2004 path (alternate format /
      *     fresh extraction, its own MAX_ERROR_RETRIES budget);
      *   stage 4: handleTerminalError (web YT fallback, or native
      *     skip when no activity — same bounded path as errors).
@@ -6175,7 +4669,6 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
                 disarmStallWatchdog(false);
-                disarmFreshLinkRefresh();
                 // ENDED at queue end / IDLE on error: Media3 demotes
                 // and may remove the card — hold + re-post so Play /
                 // Next / Prev stay alive (toggle reloads/restarts).
@@ -6274,9 +4767,15 @@ public class FlutePlaybackService extends MediaSessionService {
                     // Downloaded bytes prove nothing about the
                     // stream format — only a streamed READY clears.
                     if (downloadedUrl(videoIdOf(readyNow.mediaId)) == null) {
+                        String readyClass =
+                                NewPipeAudio.formatClassOfUrl(readyUrl);
+                        if (readyClass.isEmpty()) {
+                            String resolved = sResolvedFormatByVideoId
+                                    .get(videoIdOf(readyNow.mediaId));
+                            if (resolved != null) readyClass = resolved;
+                        }
                         NewPipeAudio.markStreamSucceeded(
-                                videoIdOf(readyNow.mediaId),
-                                NewPipeAudio.formatClassOfUrl(readyUrl));
+                                videoIdOf(readyNow.mediaId), readyClass);
                     }
                 }
                 // A song that reached READY ended its 2004 incident:
@@ -6291,24 +4790,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 // retry that READYs then 2004s within 2s had its
                 // error swallowed and playback stuck errored.
                 sLastErrorKey = "";
+                sErrorMaskUntilMs = 0;
+                sErrorMaskMediaId = "";
                 sLastEndedMediaId = "";
                 sTerminalErrorSkips = 0;
-                // Deferred neighbour refill: current load is done,
-                // extraction no longer competes with it.
-                if (pendingRefillReason != null) {
-                    mainHandler.removeCallbacks(pendingRefillRunnable);
-                    String reason = pendingRefillReason;
-                    pendingRefillReason = null;
-                    refillWindowFromQueue(reason + "+ready");
-                }
-                // Fresh-link prefetch: first neighbour check ~4s
-                // after READY (refill lands first), then 45s ticks
-                // while playing. Catches links aged during a long
-                // buffering stall / previous song.
-                armFreshLinkRefresh();
-                // Stage 1 shadow invariant at the moment the song
-                // actually sounds (diagnostics only).
-                verifyQueueOwnerTimeline("ready");
             }
         }
 
@@ -6352,68 +4837,43 @@ public class FlutePlaybackService extends MediaSessionService {
                 currentUserAgent = itemUa != null && !itemUa.isEmpty()
                         ? itemUa : DEFAULT_UA;
             }
-            // Audit fix (item 6): background window auto-advance
-            // (AUTO) / gapless seek (SEEK) moved the player but
-            // never the native queue pointer — with the WebView
-            // frozen, notification Next then computed from the
-            // finished track and replayed/skipped. Align the
-            // pointer with the entry now playing. Exact
-            // instanceId match first (stacked copies); with no
-            // instanceId, only the expected next playable entry
-            // (or the repeat-all wrap entry) may claim the
-            // pointer, never a bare first-videoId match.
-            if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
-                    && mediaItem != null && mediaItem.mediaId != null) {
-                String vid = videoIdOf(mediaItem.mediaId);
-                String inst = instanceIdOf(mediaItem.mediaId);
+            // Strict Stage 1: timeline index IS queue index.
+            // No entry search, no pointer repair.
+            int timelineIndex = player != null
+                    ? player.getCurrentMediaItemIndex() : -1;
+            if (mediaItem != null
+                    && FluteQueueTimeline.isPlaceholderMediaId(mediaItem.mediaId)
+                    && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                // AUTO into an empty-videoId placeholder: skip to
+                // next playable (repeat-all wraps in the scan).
+                int target;
                 synchronized (sNativeQueueLock) {
-                    int match = -1;
-                    if (!inst.isEmpty()) {
-                        for (int i = 0; i < sNativeQueue.size(); i++) {
-                            JSONObject e = sNativeQueue.get(i);
-                            if (e != null && vid.equals(e.optString("videoId", ""))
-                                    && inst.equals(e.optString("instanceId", ""))) {
-                                match = i;
-                                break;
-                            }
-                        }
-                    } else if (!vid.isEmpty()) {
-                        int next = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
-                        if (next >= 0 && vid.equals(
-                                sNativeQueue.get(next).optString("videoId", ""))) {
-                            match = next;
-                        } else if (sRepeatAll) {
-                            int wrap = findPlayableIndexLocked(0, +1);
-                            if (wrap >= 0 && vid.equals(
-                                    sNativeQueue.get(wrap).optString("videoId", ""))) {
-                                match = wrap;
-                            }
-                        }
-                        int prev = reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
-                                ? findPlayableIndexLocked(sNativeQueueIndex - 1, -1) : -1;
-                        if (match < 0 && prev >= 0 && vid.equals(
-                                sNativeQueue.get(prev).optString("videoId", ""))) {
-                            match = prev;
-                        }
-                    }
-                    if (match >= 0 && match != sNativeQueueIndex) {
-                        sNativeQueueIndex = match;
-                        persistNativeQueueLocked(getApplicationContext());
-                        DiagnosticsLog.log("STATE", "native pointer aligned to index "
-                                + match + " on " + reasonName + " transition");
+                    target = findPlayableIndexLocked(timelineIndex + 1, +1);
+                    if (target < 0 && sRepeatAll) {
+                        target = findPlayableIndexLocked(0, +1);
                     }
                 }
+                DiagnosticsLog.log("STATE", "placeholder at index "
+                        + timelineIndex + " — skipping to " + target);
+                if (target >= 0 && target != timelineIndex) {
+                    playQueueEntryAt(target, +1);
+                } else {
+                    try { player.pause(); } catch (Throwable ignored) {}
+                    schedulePausedForegroundHold(true);
+                }
+                return;
             }
-            // Window refill (2026-12-16): a gapless AUTO/SEEK move
-            // consumed the next slot; with the WebView frozen no
-            // SET_NEXT2 ever refills it and the window shrinks to
-            // count=1 within two songs. Rebuild from the queue
-            // (pointer already aligned above).
             if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
-                    && mediaItem != null) {
-                refillWindowFromQueue("transition " + reasonName);
+                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+                    && timelineIndex >= 0) {
+                synchronized (sNativeQueueLock) {
+                    if (timelineIndex < sNativeQueue.size()
+                            && timelineIndex != sNativeQueueIndex) {
+                        sNativeQueueIndex = timelineIndex;
+                        persistNativeQueueLocked(getApplicationContext());
+                    }
+                }
             }
             // v1.9.47: heart follows the CURRENT song even with the
             // WebView dead (notification Next / auto-advance).
@@ -6448,8 +4908,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         // Item 7: single delivery vs controller race.
                         if (!claimTrackChangedDelivery(mediaItem.mediaId)) return;
                         DiagnosticsLog.log("STATE", "native transition backstop -> web TrackChanged " + vid + " (no controller)");
+                        int idx = player != null
+                                ? player.getCurrentMediaItemIndex() : -1;
                         a.callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
-                                + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
+                                + vid + "', '" + inst + "', " + idx + ")");
                     } else {
                         DiagnosticsLog.log("STATE", "native transition backstop skipped — no activity");
                     }
@@ -6625,6 +5087,16 @@ public class FlutePlaybackService extends MediaSessionService {
      */
     private boolean tryNativeRadioRefill() {
         if (sWebEngineActive) return false;
+        // REFILL gate (2026-12-21 blink log): radio fetch during
+        // 403 recovery competed for 4G with the retry extraction.
+        // Recovery owns the network until READY/terminal.
+        if (!sErrorRetryInFlightMediaId.isEmpty()
+                && System.currentTimeMillis() - sErrorRetryStartedAtMs
+                        < ERROR_RETRY_TIMEOUT_MS) {
+            DiagnosticsLog.log("REFILL",
+                    "native radio refill deferred — 403 recovery in flight");
+            return false;
+        }
         final String seedVideoId;
         final String seedInstanceId;
         final int seedIndex;
@@ -7313,29 +5785,10 @@ public class FlutePlaybackService extends MediaSessionService {
         // binding. A Factory fixed at player creation would stamp the
         // first track's UA on every later track and YouTube's CDN would
         // 403 the mismatched ones (ExoPlayer code 2004).
-        // Stage 2 capture: resolver factory only when the flag
-        // was ON at build time. Toggling later under this player
-        // is pending-rebuild (setQueueOwnerStage2), never a
-        // half-applied timeline this factory cannot resolve.
-        sStage2PlayerBuilt = isQueueOwnerStage2(this);
-        final boolean stage2Built = sStage2PlayerBuilt;
-        androidx.media3.datasource.DataSource.Factory httpFactory =
-                () -> {
-                    DefaultHttpDataSource.Factory factory =
-                            new DefaultHttpDataSource.Factory()
-                                    .setAllowCrossProtocolRedirects(true);
-                    // Stage 2: NO factory UA — the resolver stamps
-                    // the per-track fetch UA into DataSpec headers,
-                    // and DefaultHttpDataSource would otherwise
-                    // override it with the factory UA after the
-                    // headers (verified in Media3 source).
-                    if (!stage2Built) {
-                        factory.setUserAgent(currentUserAgent);
-                    }
-                    return factory.createDataSource();
-                };
-        DataSource.Factory upstreamFactory = httpFactory;
-        if (stage2Built) {
+        // Strict Stage 1: resolver factory always — timeline
+        // items are flute-queue:// and resolve just-in-time.
+        DataSource.Factory upstreamFactory;
+        {
             // Cache wraps resolver wraps HTTP: a fully cached /
             // downloaded song serves from disk by videoId key
             // without resolving; a cache miss resolves
@@ -7346,10 +5799,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         @Override
                         public DataSpec resolveDataSpec(DataSpec spec)
                                 throws IOException {
-                            return resolveStage2DataSpec(spec);
+                            return resolveTimelineDataSpec(spec);
                         }
                     });
-            DiagnosticsLog.log("STATE", "queue-owner stage2 player"
+            DiagnosticsLog.log("STATE", "queue-owner timeline player (strict Stage 1)"
                     + " built with resolver factory");
         }
         // v1.8.12: OFFLINE CACHE. Wrap the HTTP factory in a
@@ -7460,7 +5913,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // v1.8.9: apply the repeat mode the web asked for (or OFF when
         // the service was recreated after a swipe-away stop — the web
         // re-applies it on the next native play via tryPlayNative).
-        // Stage 2: effective mode (repeat-all = REPEAT_MODE_ALL on
+        // Timeline: effective mode (repeat-all = REPEAT_MODE_ALL on
         // the full timeline; Stage 1 stays ONE/OFF).
         applyEffectiveRepeatMode("player build");
         // Playback speed the web asked for (or the persisted copy
@@ -7559,6 +6012,8 @@ public class FlutePlaybackService extends MediaSessionService {
         sErrorRetryInFlightMediaId = "";
         sErrorRetryStartedAtMs = 0;
         sErrorRetrySeekPosMs = -1;
+        sErrorMaskUntilMs = 0;
+        sErrorMaskMediaId = "";
         mainHandler.removeCallbacks(errorRetryTimeoutRunnable);
     }
 
@@ -7685,6 +6140,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     ? failedItem.localConfiguration.uri.toString() : "";
             String failedClass = NewPipeAudio.formatClassOfUrl(failedUrl);
             if (failedClass.isEmpty()) {
+                String resolved = sResolvedFormatByVideoId.get(vid);
+                if (resolved != null) failedClass = resolved;
+            }
+            if (failedClass.isEmpty()) {
                 // Audit 2026-12-19: trust the cache peek ONLY when
                 // it is the failed URL itself. A newer neighbour
                 // re-resolve may have replaced the entry with the
@@ -7713,10 +6172,7 @@ public class FlutePlaybackService extends MediaSessionService {
             StreamUrlCache.invalidate(vid);
             int purgedCache = explicitClass
                     ? StreamUrlCache.invalidateFormat(marked) : 0;
-            // Same-video window items purge either way; the
-            // by-format purge needs the explicit class too.
-            int purgedWindow = purgeDeadWindowItems(vid,
-                    explicitClass ? marked : "");
+            int purgedWindow = 0;
             long now = System.currentTimeMillis();
             long[] incident = sErrorRetryIncident.get(vid);
             if (incident == null || incident.length < 3
@@ -7776,15 +6232,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     NewPipeAudio.noteChosenFormat(vid, alt.formatClass);
                     currentUserAgent = uaOf(alt);
                     putUa(failedMediaId, uaOf(alt));
-                    noteWindowItemAgeProof(vid, alt.url);
-                    MediaItem replacement = new MediaItem.Builder()
-                            .setMediaId(current.mediaId)
-                            .setUri(Uri.parse(alt.url))
-                            .setCustomCacheKey(vid)
-                            .setMediaMetadata(current.mediaMetadata)
-                            .build();
+                    // Timeline item keeps its flute-queue:// URI;
+                    // seek+prepare re-opens it and the resolver
+                    // cache-hits the alternate just stashed.
                     int index = player.getCurrentMediaItemIndex();
-                    player.replaceMediaItem(index, replacement);
                     player.seekTo(index, resumePosMs);
                     player.prepare();
                     if (player.getPlayWhenReady()) player.play();
@@ -7793,7 +6244,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             + " itag=" + alt.itag
                             + " (stashed from first extraction, no re-extract)"
                             + " pos=" + resumePosMs + "ms");
-                    refillWindowFromQueue("2004+retry");
+                    reconcileTimeline("2004+retry");
                     return true;
                 }
             }
@@ -7921,18 +6372,8 @@ public class FlutePlaybackService extends MediaSessionService {
                         }
                     }
                     StreamUrlCache.putResult(vid, result);
-                    // The retry URL carries its own fetch UA
-                    // (InnerTube fast path or NewPipe default),
-                    // whatever UA the failed item was fetched with.
                     currentUserAgent = uaOf(result);
                     putUa(failedMediaId, uaOf(result));
-                    noteWindowItemAgeProof(vid, result.url);
-                    MediaItem replacement = new MediaItem.Builder()
-                            .setMediaId(current.mediaId)
-                            .setUri(Uri.parse(result.url))
-                            .setCustomCacheKey(vid)
-                            .setMediaMetadata(current.mediaMetadata)
-                            .build();
                     int index = player.getCurrentMediaItemIndex();
                     // A seek tapped during the retry extraction moved
                     // the (errored) player's position — honour it
@@ -7948,7 +6389,6 @@ public class FlutePlaybackService extends MediaSessionService {
                             && seekedPosMs != resumePosMs) {
                         landingPosMs = seekedPosMs;
                     }
-                    player.replaceMediaItem(index, replacement);
                     player.seekTo(index, landingPosMs);
                     player.prepare();
                     // Play only if the user still wants playback:
@@ -7964,7 +6404,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             + " pos=" + landingPosMs + "ms");
                     // Neighbours purged above rebuild after READY
                     // (refill defers itself while buffering).
-                    refillWindowFromQueue("2004+retry"); // "+" exempts it from refill coalescing
+                    reconcileTimeline("2004+retry"); // "+" exempts it from refill coalescing
                 } catch (Throwable t) {
                     DiagnosticsLog.log("ERROR", "2004 in-place retry failed: " + t);
                     tombstoneErrorIncident(vid);
@@ -7974,39 +6414,6 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
             }, true);
     }
-
-    /** Remove non-current window items that must never be seeked
-     *  into again: same videoId as the failure, or carrying the
-     *  format that just died globally. The queue itself is
-     *  untouched — Prev/Next resolve from it fresh, and the
-     *  deferred refill rebuilds the slots. Returns the count. */
-    private int purgeDeadWindowItems(String failedVideoId, String deadClass) {
-        int removed = 0;
-        try {
-            if (player == null) return 0;
-            // Backwards so indices stay valid; current index is
-            // re-read each step because removing prev shifts it.
-            for (int i = player.getMediaItemCount() - 1; i >= 0; i--) {
-                if (i == player.getCurrentMediaItemIndex()) continue;
-                MediaItem item = player.getMediaItemAt(i);
-                if (item == null || item.mediaId == null) continue;
-                String url = item.localConfiguration != null
-                        && item.localConfiguration.uri != null
-                        ? item.localConfiguration.uri.toString() : "";
-                boolean sameVideo = failedVideoId.equals(videoIdOf(item.mediaId));
-                boolean deadFormat = !deadClass.isEmpty()
-                        && deadClass.equals(NewPipeAudio.formatClassOfUrl(url));
-                if (sameVideo || deadFormat) {
-                    player.removeMediaItem(i);
-                    removed++;
-                }
-            }
-        } catch (Throwable t) {
-            DiagnosticsLog.log("ERROR", "window purge failed: " + t);
-        }
-        return removed;
-    }
-
     private void sendNativeErrorToWeb(String detail) {
         try {
             String safe = detail.replace("\\", "\\\\")
@@ -8111,6 +6518,11 @@ public class FlutePlaybackService extends MediaSessionService {
                     ? errItem.localConfiguration.uri.toString() : "";
             String errFormat = NewPipeAudio.formatClassOfUrl(errUrl);
             if (errFormat.isEmpty()) {
+                String resolved = sResolvedFormatByVideoId
+                        .get(videoIdOf(errVid));
+                if (resolved != null) errFormat = resolved;
+            }
+            if (errFormat.isEmpty()) {
                 StreamUrlCache.Entry cachedErr =
                         StreamUrlCache.peek(videoIdOf(errVid));
                 if (cachedErr != null) errFormat = cachedErr.formatClass;
@@ -8127,6 +6539,10 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             sLastErrorKey = errKey;
             sLastErrorAtMs = errNow;
+            if (error.errorCode == 2004 || error.errorCode == 3003) {
+                sErrorMaskMediaId = errVid;
+                sErrorMaskUntilMs = errNow + ERROR_RETRY_TIMEOUT_MS;
+            }
             // 2004: native in-place alternate-format retry first
             // (see handleStreamError2004). The web is only told
             // when the budget is exhausted / retry impossible —
@@ -8134,17 +6550,20 @@ public class FlutePlaybackService extends MediaSessionService {
             // (Old APKs' web retry-fresh prefix is no longer sent;
             // the current web handles the plain error as YT
             // fallback, which is exactly the exhausted case.)
-            if (error.errorCode == 2004 && player != null
+            if ((error.errorCode == 2004 || error.errorCode == 3003)
+                    && player != null
                     && handleStreamError2004(player.getCurrentMediaItem())) {
                 return;
             }
+            sErrorMaskUntilMs = 0;
+            sErrorMaskMediaId = "";
             // Both formats dead / budget exhausted: tell the web
             // explicitly so it escalates straight to YT iframe
             // instead of spending its own native-reconnect budget
             // re-trying formats native already proved dead.
-            if (error.errorCode == 2004) {
+            if (error.errorCode == 2004 || error.errorCode == 3003) {
                 handleTerminalError("ExoPlayer: " + msg
-                        + " (code 2004) yt-fallback");
+                        + " (code " + error.errorCode + ") yt-fallback");
                 return;
             }
             // Terminal: web YT fallback when the web is alive,
@@ -8212,100 +6631,6 @@ public class FlutePlaybackService extends MediaSessionService {
         Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PLAY);
         putTrack(i, url, title, artist, artworkUrl, videoId);
         if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
-        safeStartService(ctx, i);
-    }
-
-    public static void startSetNext(Context ctx, String url, String title, String artist,
-                                    String artworkUrl, String videoId) {
-        startSetNext(ctx, url, title, artist, artworkUrl, videoId, null);
-    }
-
-    public static void startSetNext(Context ctx, String url, String title, String artist,
-                                    String artworkUrl, String videoId, String userAgent) {
-        startSetNext(ctx, url, title, artist, artworkUrl, videoId, userAgent, null);
-    }
-
-    /** v1.8.13: instanceId threads the web queue entry's id through
-     *  so toMediaItem can stamp it on the MediaItem (videoId#id). */
-    public static void startSetNext(Context ctx, String url, String title, String artist,
-                                    String artworkUrl, String videoId, String userAgent, String instanceId) {
-        if (!sNativePlaying) return; // native never started: nothing to queue
-        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
-        putTrack(i, url, title, artist, artworkUrl, videoId);
-        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
-        if (instanceId != null && !instanceId.isEmpty()) i.putExtra(EXTRA_INSTANCE_ID, instanceId);
-        safeStartService(ctx, i);
-    }
-
-    /** v1.8.5: mirror of startSetNext for the previous track — the
-     *  [prev, current, next] window that makes Prev instant. */
-    public static void startSetPrev(Context ctx, String url, String title, String artist,
-                                    String artworkUrl, String videoId) {
-        startSetPrev(ctx, url, title, artist, artworkUrl, videoId, null);
-    }
-
-    public static void startSetPrev(Context ctx, String url, String title, String artist,
-                                    String artworkUrl, String videoId, String userAgent) {
-        startSetPrev(ctx, url, title, artist, artworkUrl, videoId, userAgent, null);
-    }
-
-    /** v1.8.13: instanceId — see startSetNext. */
-    public static void startSetPrev(Context ctx, String url, String title, String artist,
-                                    String artworkUrl, String videoId, String userAgent, String instanceId) {
-        if (!sNativePlaying) return; // native never started: nothing to queue
-        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_PREV);
-        putTrack(i, url, title, artist, artworkUrl, videoId);
-        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
-        if (instanceId != null && !instanceId.isEmpty()) i.putExtra(EXTRA_INSTANCE_ID, instanceId);
-        safeStartService(ctx, i);
-    }
-
-    /** v1.8.7: mirror of startSetNext for the second-next track —
-     *  the [prev, current, next, next2] window. */
-    public static void startSetNext2(Context ctx, String url, String title, String artist,
-                                     String artworkUrl, String videoId) {
-        startSetNext2(ctx, url, title, artist, artworkUrl, videoId, null);
-    }
-
-    public static void startSetNext2(Context ctx, String url, String title, String artist,
-                                     String artworkUrl, String videoId, String userAgent) {
-        startSetNext2(ctx, url, title, artist, artworkUrl, videoId, userAgent, null);
-    }
-
-    /** v1.8.13: instanceId — see startSetNext. */
-    public static void startSetNext2(Context ctx, String url, String title, String artist,
-                                     String artworkUrl, String videoId, String userAgent, String instanceId) {
-        if (!sNativePlaying) return; // native never started: nothing to queue
-        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT2);
-        putTrack(i, url, title, artist, artworkUrl, videoId);
-        if (userAgent != null && !userAgent.isEmpty()) i.putExtra(EXTRA_USER_AGENT, userAgent);
-        if (instanceId != null && !instanceId.isEmpty()) i.putExtra(EXTRA_INSTANCE_ID, instanceId);
-        safeStartService(ctx, i);
-    }
-
-    /** v1.8.5: drop the queued next item (the track there was removed
-     *  or reordered away on the web side). Same guard as the set
-     *  calls — never start the service just to clear a slot. */
-    public static void startClearNext(Context ctx) {
-        if (!sNativePlaying) return;
-        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT);
-        i.putExtra(EXTRA_CLEAR_SLOT, true);
-        safeStartService(ctx, i);
-    }
-
-    /** v1.8.5: drop the queued previous item. */
-    public static void startClearPrev(Context ctx) {
-        if (!sNativePlaying) return;
-        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_PREV);
-        i.putExtra(EXTRA_CLEAR_SLOT, true);
-        safeStartService(ctx, i);
-    }
-
-    /** v1.8.7: drop the queued second-next item. */
-    public static void startClearNext2(Context ctx) {
-        if (!sNativePlaying) return;
-        Intent i = new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_SET_NEXT2);
-        i.putExtra(EXTRA_CLEAR_SLOT, true);
         safeStartService(ctx, i);
     }
 
@@ -8454,9 +6779,6 @@ public class FlutePlaybackService extends MediaSessionService {
      *  onStartCommand is @CallSuper and routes them to the session. */
     private static boolean isFluteAction(String action) {
         return ACTION_PLAY.equals(action)
-                || ACTION_SET_NEXT.equals(action)
-                || ACTION_SET_PREV.equals(action)
-                || ACTION_SET_NEXT2.equals(action)
                 || ACTION_PAUSE.equals(action)
                 || ACTION_RESUME.equals(action)
                 || ACTION_SEEK.equals(action)
@@ -8657,11 +6979,12 @@ public class FlutePlaybackService extends MediaSessionService {
                         // alone — the web re-syncs the queue + index
                         // with the play, and clobbering the pointer
                         // here would misplace the next native advance.
+                        int queueMatch;
                         synchronized (sNativeQueueLock) {
-                            int match = indexOfQueueEntryLocked(
+                            queueMatch = indexOfQueueEntryLocked(
                                     videoIdOf(item.mediaId), instanceIdOf(item.mediaId));
-                            if (match >= 0) {
-                                sNativeQueueIndex = match;
+                            if (queueMatch >= 0) {
+                                sNativeQueueIndex = queueMatch;
                                 persistNativeQueueLocked(getApplicationContext());
                             }
                         }
@@ -8685,293 +7008,45 @@ public class FlutePlaybackService extends MediaSessionService {
                             DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY deduped — \""
                                     + intent.getStringExtra(EXTRA_TITLE)
                                     + "\" already starting, no reload");
-                            refillWindowFromQueue("ACTION_PLAY dedupe");
+                            reconcileTimeline("ACTION_PLAY dedupe");
                             break;
                         }
-                        player.setMediaItems(Collections.singletonList(item),
-                                /* resetPosition= */ true);
-                        player.prepare();
-                        player.play();
-                        DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY \"" + intent.getStringExtra(EXTRA_TITLE) + "\"");
-                        // Window refill (2026-12-16): ACTION_PLAY
-                        // loads a singleton; after a sleep-timer
-                        // stop / boot resume nobody re-sent the
-                        // neighbours, so the window stayed count=1
-                        // and Next fell back to the web. Rebuild
-                        // from the synced queue around this item.
-                        refillWindowFromQueue("ACTION_PLAY");
+                        // Strict Stage 1: queue-matched play seeds
+                        // the resolver cache with the intent URL
+                        // and seeks the timeline — no singleton
+                        // teardown/rebuild double-load. Lone play
+                        // (not in queue) loads singleton; the web
+                        // sync that follows rebuilds the timeline.
+                        String intentUrl = intent.getStringExtra(EXTRA_URL);
+                        if (queueMatch >= 0 && intentUrl != null
+                                && !intentUrl.isEmpty()) {
+                            StreamUrlCache.putAt(
+                                    videoIdOf(item.mediaId), intentUrl,
+                                    0, "", "",
+                                    System.currentTimeMillis(), 0, 0,
+                                    currentUserAgent);
+                        }
+                        if (queueMatch >= 0
+                                && applyTimeline("ACTION_PLAY",
+                                        queueMatch, 0, true)) {
+                            player.seekTo(queueMatch, 0);
+                            player.play();
+                            DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY (timeline) \""
+                                    + intent.getStringExtra(EXTRA_TITLE)
+                                    + "\" index=" + queueMatch);
+                        } else {
+                            player.setMediaItems(
+                                    Collections.singletonList(item),
+                                    /* resetPosition= */ true);
+                            player.prepare();
+                            player.play();
+                            DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY \""
+                                    + intent.getStringExtra(EXTRA_TITLE) + "\"");
+                            reconcileTimeline("ACTION_PLAY");
+                        }
                     } else {
                         // Empty URL: nothing will promote us.
                         meetForegroundDeadlineOnFailure();
-                    }
-                    break;
-                }
-                case ACTION_SET_NEXT: {
-                    // Stage 2: neighbour hints are no-ops — the
-                    // timeline already holds the full queue and
-                    // the resolver loads just-in-time. A hint must
-                    // never trim/replace timeline items.
-                    if (isStage2Active()) {
-                        DiagnosticsLog.log("ENGINE", "ACTION_SET_NEXT ignored"
-                                + " — stage2 full-queue timeline");
-                        break;
-                    }
-                    // v1.8.2: GAPLESS FIX — the old code always wrote
-                    // index 1 ("keep at most current + next"). After an
-                    // auto-advance the playlist is [old, current] with
-                    // the CURRENT item at index 1, so replaceMediaItem(1)
-                    // replaced the item currently playing: ExoPlayer
-                    // 1.4.1 replaceMediaItems() computes
-                    // positionDiscontinuity from the periodUid
-                    // (ExoPlayerImpl.java ~line 775), so playback jumped
-                    // to the new item mid-song — the "next song cut"
-                    // the user feels at every change. Now: trim played
-                    // items behind the current index first (removing
-                    // non-current periods keeps the periodUid, so no
-                    // discontinuity — removeMediaItems, same file),
-                    // then write at current+1.
-                    // v1.8.5: WINDOW — keep ONE item behind the current
-                    // index (the previous track), so the playlist is
-                    // [prev, current, next] and Prev is a pre-buffered
-                    // seek. The old trim removed everything before
-                    // current, which is exactly why the previous song
-                    // was never queued and Prev had to re-extract.
-                    if (intent.getBooleanExtra(EXTRA_CLEAR_SLOT, false)) {
-                        try {
-                            int current = player.getCurrentMediaItemIndex();
-                            if (current >= 0 && current + 1 < player.getMediaItemCount()) {
-                                // Drop the whole tail, not just one item:
-                                // a stale next-next would otherwise slide
-                                // into the next slot after the remove.
-                                player.removeMediaItems(current + 1, player.getMediaItemCount());
-                                DiagnosticsLog.log("ENGINE", "SET_NEXT cleared tail after current=" + current);
-                            }
-                        } catch (Throwable t) {
-                            DiagnosticsLog.log("ENGINE", "SET_NEXT clear failed: " + t);
-                        }
-                        break;
-                    }
-                    // U5: capture slot UA before toMediaItem
-                    // overwrites it; dedupe-skip keeps the old
-                    // item, so its UA must be restored.
-                    final String prevSlotUa = sUserAgentByMediaId.get(
-                            expectedMediaId(intent));
-                    MediaItem item = toMediaItem(intent);
-                    if (rejectDeadHintItem(item, "NEXT")) {
-                        int cDead = player.getCurrentMediaItemIndex();
-                        if (cDead >= 0 && cDead + 1 < player.getMediaItemCount()) {
-                            player.removeMediaItems(cDead + 1, player.getMediaItemCount());
-                        }
-                        refillWindowFromQueue("dead-hint+refill");
-                        break;
-                    }
-                    if (item != null && player.getMediaItemCount() > 0) {
-                        try {
-                            int current = player.getCurrentMediaItemIndex();
-                            if (current < 0) current = 0;
-                            if (current > 1) player.removeMediaItems(0, current - 1);
-                            // v1.8.3: RACE HARDENING — re-read the current
-                            // index AFTER the trim. A transition landing
-                            // between the first read and the replace (e.g.
-                            // the current track ending while this intent
-                            // was queued) would otherwise retarget the
-                            // playing item with a hard-coded index 1. The
-                            // replace target is always current+1, never a
-                            // fixed index.
-                            int afterTrim = player.getCurrentMediaItemIndex();
-                            if (afterTrim < 0) afterTrim = 0;
-                            int target = afterTrim + 1;
-                            if (target < player.getMediaItemCount()) {
-                                // v1.8.5: skip when the slot already holds
-                                // this track — a repeat call must not
-                                // re-extract or touch a buffered item.
-                                // v1.8.13: dedup by INSTANCE (the full
-                                // mediaId, videoId#instanceId), not the
-                                // bare videoId — the same song stacked
-                                // twice is two different entries, and
-                                // the slot must be rewritten when the
-                                // pointer moves from copy 1 to copy 2.
-                                MediaItem existing = player.getMediaItemAt(target);
-                                if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
-                                        && expectedMediaId(intent).equals(existing.mediaId)
-                                        && !isDeadWindowItem(existing)
-                                        && !isStaleWindowItem(existing, false)) {
-                                    restoreUa(expectedMediaId(intent), prevSlotUa);
-                                    DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
-                                    break;
-                                }
-                                player.replaceMediaItem(target, item);
-                            } else {
-                                player.addMediaItem(item);
-                            }
-                            DiagnosticsLog.log("ENGINE", "SET_NEXT \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + afterTrim + " count=" + player.getMediaItemCount() + " target=" + target);
-                        } catch (Throwable t) {
-                            DiagnosticsLog.log("ENGINE", "SET_NEXT failed: " + t);
-                        }
-                    } else {
-                        DiagnosticsLog.log("ENGINE", "SET_NEXT skipped — " + (item == null ? "no item" : "empty playlist"));
-                    }
-                    break;
-                }
-                case ACTION_SET_NEXT2: {
-                    // Stage 2: neighbour hints are no-ops — the
-                    // timeline already holds the full queue and
-                    // the resolver loads just-in-time. A hint must
-                    // never trim/replace timeline items.
-                    if (isStage2Active()) {
-                        DiagnosticsLog.log("ENGINE", "ACTION_SET_NEXT2 ignored"
-                                + " — stage2 full-queue timeline");
-                        break;
-                    }
-                    // v1.8.7: the second-next slot — [prev, current,
-                    // next, next2]. Same rules as SET_NEXT: trim
-                    // behind to one prev item, re-read the index
-                    // after the trim, write at current+2, skip when
-                    // the slot already holds it. The addMediaItem
-                    // path only runs when target == count (the slot
-                    // does not exist yet); when target > count the
-                    // next slot is not filled yet (intents are
-                    // delivered in order, so SET_NEXT normally lands
-                    // first — but never write a next2 into the next
-                    // slot by mistake), so skip and wait for the
-                    // next sync instead of misplacing the item.
-                    if (intent.getBooleanExtra(EXTRA_CLEAR_SLOT, false)) {
-                        try {
-                            int current = player.getCurrentMediaItemIndex();
-                            if (current >= 0 && current + 2 < player.getMediaItemCount()) {
-                                player.removeMediaItems(current + 2, player.getMediaItemCount());
-                                DiagnosticsLog.log("ENGINE", "SET_NEXT2 cleared tail after current=" + current);
-                            }
-                        } catch (Throwable t) {
-                            DiagnosticsLog.log("ENGINE", "SET_NEXT2 clear failed: " + t);
-                        }
-                        break;
-                    }
-                    // U5: capture slot UA before toMediaItem
-                    // overwrites it; dedupe-skip keeps the old
-                    // item, so its UA must be restored.
-                    final String prevSlotUa = sUserAgentByMediaId.get(
-                            expectedMediaId(intent));
-                    MediaItem item = toMediaItem(intent);
-                    if (rejectDeadHintItem(item, "NEXT2")) {
-                        int cDead = player.getCurrentMediaItemIndex();
-                        if (cDead >= 0 && cDead + 2 < player.getMediaItemCount()) {
-                            player.removeMediaItems(cDead + 2, player.getMediaItemCount());
-                        }
-                        refillWindowFromQueue("dead-hint+refill");
-                        break;
-                    }
-                    if (item != null && player.getMediaItemCount() > 0) {
-                        try {
-                            int current = player.getCurrentMediaItemIndex();
-                            if (current < 0) current = 0;
-                            if (current > 1) player.removeMediaItems(0, current - 1);
-                            int afterTrim = player.getCurrentMediaItemIndex();
-                            if (afterTrim < 0) afterTrim = 0;
-                            int target = afterTrim + 2;
-                            if (target < player.getMediaItemCount()) {
-                                MediaItem existing = player.getMediaItemAt(target);
-                                if (existing != null && intent.getStringExtra(EXTRA_VIDEO_ID) != null
-                                        && expectedMediaId(intent).equals(existing.mediaId)
-                                        && !isDeadWindowItem(existing)
-                                        && !isStaleWindowItem(existing, false)) {
-                                    restoreUa(expectedMediaId(intent), prevSlotUa);
-                                    DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
-                                    break;
-                                }
-                                player.replaceMediaItem(target, item);
-                            } else if (target == player.getMediaItemCount()) {
-                                player.addMediaItem(item);
-                            } else {
-                                DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — next slot not filled yet (target=" + target + " count=" + player.getMediaItemCount() + ")");
-                                break;
-                            }
-                            DiagnosticsLog.log("ENGINE", "SET_NEXT2 \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + afterTrim + " count=" + player.getMediaItemCount() + " target=" + target);
-                        } catch (Throwable t) {
-                            DiagnosticsLog.log("ENGINE", "SET_NEXT2 failed: " + t);
-                        }
-                    } else {
-                        DiagnosticsLog.log("ENGINE", "SET_NEXT2 skipped — " + (item == null ? "no item" : "empty playlist"));
-                    }
-                    break;
-                }
-                case ACTION_SET_PREV: {
-                    // Stage 2: neighbour hints are no-ops — the
-                    // timeline already holds the full queue and
-                    // the resolver loads just-in-time. A hint must
-                    // never trim/replace timeline items.
-                    if (isStage2Active()) {
-                        DiagnosticsLog.log("ENGINE", "ACTION_SET_PREV ignored"
-                                + " — stage2 full-queue timeline");
-                        break;
-                    }
-                    // v1.8.5: the other half of the [prev, current,
-                    // next] window. The previous track is written at
-                    // current-1 (inserted at 0 when there is no slot
-                    // yet — the current index shifts right by one, but
-                    // the current periodUid is unchanged, so playback
-                    // does not jump). Replacing / inserting a
-                    // NON-current period never fires a media-item
-                    // transition, so the web is not told twice. The
-                    // tail is trimmed to current+2 so stale next-next
-                    // entries from back-seeks can't accumulate.
-                    if (intent.getBooleanExtra(EXTRA_CLEAR_SLOT, false)) {
-                        try {
-                            int current = player.getCurrentMediaItemIndex();
-                            if (current > 0) {
-                                player.removeMediaItems(current - 1, current);
-                                DiagnosticsLog.log("ENGINE", "SET_PREV cleared slot before current=" + current);
-                            }
-                        } catch (Throwable t) {
-                            DiagnosticsLog.log("ENGINE", "SET_PREV clear failed: " + t);
-                        }
-                        break;
-                    }
-                    // U5: capture slot UA before toMediaItem
-                    // overwrites it; dedupe-skip keeps the old
-                    // item, so its UA must be restored.
-                    final String prevSlotUa = sUserAgentByMediaId.get(
-                            expectedMediaId(intent));
-                    MediaItem item = toMediaItem(intent);
-                    if (rejectDeadHintItem(item, "PREV")) {
-                        int cDead = player.getCurrentMediaItemIndex();
-                        if (cDead > 0) player.removeMediaItems(cDead - 1, cDead);
-                        refillWindowFromQueue("dead-hint+refill");
-                        break;
-                    }
-                    if (item != null && player.getMediaItemCount() > 0) {
-                        try {
-                            int current = player.getCurrentMediaItemIndex();
-                            if (current < 0) current = 0;
-                            String videoId = intent.getStringExtra(EXTRA_VIDEO_ID);
-                            if (current == 0) {
-                                player.addMediaItem(0, item);
-                            } else {
-                                MediaItem existing = player.getMediaItemAt(current - 1);
-                                // v1.8.13: instance-aware dedup, same as
-                                // SET_NEXT (see above).
-                                if (existing != null && videoId != null && expectedMediaId(intent).equals(existing.mediaId)
-                                        && !isDeadWindowItem(existing)
-                                        && !isStaleWindowItem(existing, false)) {
-                                    restoreUa(expectedMediaId(intent), prevSlotUa);
-                                    DiagnosticsLog.log("ENGINE", "SET_PREV skipped — \"" + intent.getStringExtra(EXTRA_TITLE) + "\" already queued");
-                                    break;
-                                }
-                                player.replaceMediaItem(current - 1, item);
-                            }
-                            int after = player.getCurrentMediaItemIndex();
-                            if (after < 0) after = 0;
-                            int count = player.getMediaItemCount();
-                            // v1.8.7: the tail is now current+3 (next2),
-                            // not current+2 — trimming to +2 would drop
-                            // the second-next item on every back-seek.
-                            if (count > after + 3) player.removeMediaItems(after + 3, count);
-                            DiagnosticsLog.log("ENGINE", "SET_PREV \"" + intent.getStringExtra(EXTRA_TITLE) + "\" current=" + after + " count=" + player.getMediaItemCount());
-                        } catch (Throwable t) {
-                            DiagnosticsLog.log("ENGINE", "SET_PREV failed: " + t);
-                        }
-                    } else {
-                        DiagnosticsLog.log("ENGINE", "SET_PREV skipped — " + (item == null ? "no item" : "empty playlist"));
                     }
                     break;
                 }
@@ -9188,7 +7263,6 @@ public class FlutePlaybackService extends MediaSessionService {
         putUa(expectedMediaId(intent), itemUa);
         // Stale-slot fix: age proof for the slot this item lands
         // in (cache mint time when the URL is cached, else now).
-        noteWindowItemAgeProof(intent.getStringExtra(EXTRA_VIDEO_ID), url);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .setTitle(intent.getStringExtra(EXTRA_TITLE))
                 .setArtist(intent.getStringExtra(EXTRA_ARTIST));
@@ -9290,7 +7364,6 @@ public class FlutePlaybackService extends MediaSessionService {
         String instanceId = entry.optString("instanceId", "");
         putUa(instanceId.isEmpty() ? videoId : videoId + "#" + instanceId,
                 userAgent);
-        noteWindowItemAgeProof(videoId, url);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .setTitle(entry.optString("title", ""))
                 .setArtist(entry.optString("artist", ""));
@@ -9325,7 +7398,6 @@ public class FlutePlaybackService extends MediaSessionService {
         sWebEngineActive = false;
         cancelErrorRetry("onDestroy");
         disarmStallWatchdog(true);
-        disarmFreshLinkRefresh();
         unregisterNetworkDiagnostics();
         // Item 9: no pending load may land after teardown.
         try { cancelPendingLoad("onDestroy"); } catch (Throwable ignored) {}
@@ -9347,12 +7419,6 @@ public class FlutePlaybackService extends MediaSessionService {
         mediaSessionTier = 0;
         // No deferred refill may fire into a destroyed service.
         try {
-            mainHandler.removeCallbacks(pendingRefillRunnable);
-            pendingRefillReason = null;
-            mainHandler.removeCallbacks(deferredRefillRunnable);
-            deferredRefillReason = null;
-            deferredRefillFirstAtMs = 0;
-            deferredRefillRearms = 0;
             clearOptimisticCard();
         } catch (Throwable ignored) {
         }

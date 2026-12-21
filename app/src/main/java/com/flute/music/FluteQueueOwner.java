@@ -1,31 +1,17 @@
 package com.flute.music;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Stage 1 of the ExoPlayer single-queue-owner migration.
+ * Strict Stage 1: ExoPlayer's timeline IS the whole queue.
+ * The web authors user edits and syncs them with a session id +
+ * monotonic revision; native rejects stale revisions, bumps its
+ * own revision on every native queue/pointer mutation, and the
+ * web mirrors native index verbatim. There is no second timeline
+ * representation to reconcile against.
  *
- * Today three representations of the queue exist:
- *   1. the web queue (author of user edits),
- *   2. FlutePlaybackService.sNativeQueue (persisted decision store),
- *   3. the ExoPlayer timeline window [prev, current, next, next2].
- *
- * Stage 1 does NOT cut playback over to a full-queue timeline. It
- * establishes the ownership protocol and the invariant the cutover
- * will rely on:
- *   - every web queue sync carries a session id + monotonic revision;
- *   - native rejects a same-session stale revision instead of letting
- *     a debounced/old sync overwrite a newer queue;
- *   - every native queue/pointer mutation bumps a persisted native
- *     revision that the web adopts back as its base revision;
- *   - the ExoPlayer window is shadow-checked against the queue store
- *     (diagnostics only, never a playback mutation).
- *
- * This class is deliberately pure Java (no Android / org.json) so the
- * protocol and timeline classification can be compiled and tested on
- * a plain JVM. Stage 2 can move the timeline itself behind the same
- * revision contract; Stage 1 keeps the proven window playback path.
+ * Pure Java (no Android / org.json) so the protocol compiles and
+ * tests on a plain JVM.
  */
 public final class FluteQueueOwner {
 
@@ -41,18 +27,6 @@ public final class FluteQueueOwner {
         REJECT_STALE,
         /** Payload from an older web build (no revision fields). */
         ACCEPT_LEGACY
-    }
-
-    public enum TimelineStatus {
-        /** Window exactly matches [prev, current, next, next2]. */
-        OK,
-        /** A neighbour slot is not filled yet (extraction/refill in
-         *  flight) or the current item is not in the queue yet
-         *  (explicit play landed before its sync). Not an error. */
-        PENDING,
-        /** A slot holds the wrong entry, stale items sit outside the
-         *  window, or the current item is not where the queue says. */
-        MISMATCH
     }
 
     private FluteQueueOwner() {
@@ -128,96 +102,4 @@ public final class FluteQueueOwner {
         return h;
     }
 
-    /**
-     * Expected window mediaIds around queueIndex:
-     * [prev, current, next, next2]. A null slot means the queue says
-     * nothing playable belongs there (queue edge, or an empty-videoId
-     * placeholder that advance paths skip). Repeat-all wraps exactly
-     * like the existing window refill; a 2-entry repeat-all queue has
-     * no distinct next2, and a 1-entry queue has no neighbours.
-     *
-     * queueMediaIds entries are "videoId#instanceId" (or bare
-     * videoId); an empty string marks a placeholder entry.
-     */
-    public static List<String> expectedWindow(List<String> queueMediaIds,
-                                              int queueIndex,
-                                              boolean repeatAll) {
-        List<String> window = new ArrayList<>(4);
-        for (int i = 0; i < 4; i++) window.add(null);
-        if (queueMediaIds == null || queueIndex < 0
-                || queueIndex >= queueMediaIds.size()) {
-            return window;
-        }
-        int size = queueMediaIds.size();
-        boolean wrap = repeatAll && size > 1;
-        int[] idxs = {
-                queueIndex - 1 >= 0 ? queueIndex - 1 : (wrap ? size - 1 : -1),
-                queueIndex,
-                queueIndex + 1 < size ? queueIndex + 1 : (wrap ? 0 : -1),
-                queueIndex + 2 < size ? queueIndex + 2
-                        : (wrap && size > 2 ? (queueIndex + 2) % size : -1),
-        };
-        for (int slot = 0; slot < 4; slot++) {
-            int idx = idxs[slot];
-            if (idx < 0 || (slot != 1 && idx == queueIndex)) continue;
-            String mediaId = queueMediaIds.get(idx);
-            if (mediaId != null && !mediaId.isEmpty()) {
-                window.set(slot, mediaId);
-            }
-        }
-        return window;
-    }
-
-    /**
-     * Classify the live ExoPlayer timeline against the expected
-     * window. actualMediaIds is the timeline in order;
-     * currentTimelineIndex is player.getCurrentMediaItemIndex().
-     *
-     * Missing neighbour slots are PENDING (refill/extraction has not
-     * landed yet). A wrong entry in any slot, an item where the
-     * queue says the slot is empty, stale items outside the window,
-     * or a current index beyond the window head are MISMATCH — the
-     * exact drift Stage 2 must eliminate before the timeline can be
-     * the queue itself.
-     */
-    public static TimelineStatus classifyTimeline(
-            List<String> expectedWindow,
-            List<String> actualMediaIds,
-            int currentTimelineIndex) {
-        if (expectedWindow == null || expectedWindow.size() != 4
-                || actualMediaIds == null || actualMediaIds.isEmpty()
-                || currentTimelineIndex < 0
-                || currentTimelineIndex >= actualMediaIds.size()) {
-            return TimelineStatus.PENDING;
-        }
-        String expectedCurrent = expectedWindow.get(1);
-        if (expectedCurrent == null) return TimelineStatus.PENDING;
-        if (!expectedCurrent.equals(actualMediaIds.get(currentTimelineIndex))) {
-            return TimelineStatus.MISMATCH;
-        }
-        // Window head invariant: at most one item (prev) may sit
-        // before current; anything earlier is a stale leftover.
-        if (currentTimelineIndex > 1) return TimelineStatus.MISMATCH;
-        // Nothing may sit beyond next2.
-        if (actualMediaIds.size() > currentTimelineIndex + 3) {
-            return TimelineStatus.MISMATCH;
-        }
-        boolean pending = false;
-        int[] offsets = {-1, 1, 2};
-        int[] slots = {0, 2, 3};
-        for (int i = 0; i < offsets.length; i++) {
-            String expected = expectedWindow.get(slots[i]);
-            int timelineIndex = currentTimelineIndex + offsets[i];
-            boolean present = timelineIndex >= 0
-                    && timelineIndex < actualMediaIds.size();
-            if (expected == null) {
-                if (present) return TimelineStatus.MISMATCH;
-            } else if (!present) {
-                pending = true;
-            } else if (!expected.equals(actualMediaIds.get(timelineIndex))) {
-                return TimelineStatus.MISMATCH;
-            }
-        }
-        return pending ? TimelineStatus.PENDING : TimelineStatus.OK;
-    }
 }

@@ -6,45 +6,25 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Stage 2 of the ExoPlayer single-queue-owner migration.
+ * Strict Stage 1 timeline planner: the ExoPlayer timeline IS the
+ * full queue. Every entry is one MediaItem with a flute-queue://
+ * resolver URI; a ResolvingDataSource turns it into a real stream
+ * URL just-in-time on the loader thread (download cache, then
+ * StreamUrlCache, then extraction). No neighbour extraction, no
+ * slot hints: queue edits diff the timeline, Next/Prev/auto are
+ * timeline seeks, repeat-all is ExoPlayer REPEAT_MODE_ALL.
  *
- * Stage 1 (FluteQueueOwner) established the ownership protocol:
- * web syncs carry session+revision, native rejects stale syncs,
- * every native queue mutation bumps a persisted revision, and the
- * [prev, current, next, next2] window is shadow-checked.
- *
- * Stage 2 makes the ExoPlayer timeline itself the full queue:
- * every queue entry becomes one MediaItem whose URI is a
- * flute-queue:// resolver URI (see {@link #resolverUri}); a
- * ResolvingDataSource turns that URI into a real stream URL
- * just-in-time on the loader thread (download cache, then
- * StreamUrlCache, then extraction — the same resolveQueueStream
- * path the window advance uses today). No neighbour extraction,
- * no window refill, no SET_NEXT/PREV/NEXT2 slot writes: queue
- * edits diff the timeline, Next/Prev/auto-advance are timeline
- * seeks, and repeat-all is ExoPlayer REPEAT_MODE_ALL.
- *
- * This class is the pure planner for that cutover: resolver URI
- * encode/decode, timeline mediaIds (including placeholders),
- * the diff plan between the live timeline and the target queue,
- * playable-index scans that skip placeholders, and the repeat
- * mapping. It is deliberately pure Java (no Android / org.json)
- * so it can be compiled and tested on a plain JVM, exactly like
- * FluteQueueOwner.
- *
- * The service only uses this planner when the Stage 2 flag is
- * ON (persisted pref, default OFF) AND the player was built
- * with the resolver data-source factory. Flag OFF = the proven
- * Stage 1 window path, byte-for-byte the same behaviour.
+ * Pure Java planner: resolver URI encode/decode, timeline
+ * mediaIds (including placeholders), diff plan, playable scans,
+ * repeat mapping. Compiles/tests on a plain JVM.
  */
 public final class FluteQueueTimeline {
 
-    public static final int STAGE = 2;
+    public static final int STAGE = 1;
 
     /** Resolver URI scheme. A MediaItem with this URI carries no
      *  stream URL at all; the URL is resolved per open, so it can
-     *  never go stale sitting in the timeline (the Wanting You
-     *  aged-slot 403 class of bug is structurally impossible). */
+     *  never go stale sitting in the timeline. */
     public static final String SCHEME = "flute-queue";
     private static final String URI_PREFIX = SCHEME + "://entry/";
 
@@ -148,9 +128,9 @@ public final class FluteQueueTimeline {
 
     /**
      * The MediaItem.mediaId for one queue entry. Playable entries
-     * keep the Stage 1 identity "videoId#instanceId" (bare videoId
-     * when the entry has no instanceId) so TrackChanged, heart,
-     * pointer alignment and diagnostics read exactly as today.
+     * are "videoId#instanceId" (bare videoId when the entry has
+     * no instanceId) so TrackChanged/heart/diagnostics read the
+     * exact queue copy.
      * Placeholders get "placeholder#<instanceId>", or
      * "placeholder#idx<index>" when even the instanceId is missing
      * (index keeps them distinct within one timeline build).
@@ -210,10 +190,7 @@ public final class FluteQueueTimeline {
         /** Repeat-one and Repeat-2: player loops the item; the
          *  double-tap Next/Prev rule stays in the service. */
         ONE,
-        /** Repeat-all: the full timeline loops inside ExoPlayer.
-         *  Only Stage 2 may use this — the Stage 1 window must
-         *  never see REPEAT_MODE_ALL (its wrap neighbours are
-         *  materialised by refill instead). */
+        /** Repeat-all: the full timeline loops in ExoPlayer. */
         ALL
     }
 

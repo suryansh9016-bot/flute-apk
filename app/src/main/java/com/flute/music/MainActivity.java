@@ -890,76 +890,6 @@ public class MainActivity extends Activity {
         connectController();
     }
 
-    /** Hand the next track to the native player so it can auto-advance. */
-    void setNativeNext(String url, String title, String artist, String artworkUrl,
-                       long durationMs, String videoId) {
-        setNativeNext(url, title, artist, artworkUrl, durationMs, videoId, null);
-    }
-
-    void setNativeNext(String url, String title, String artist, String artworkUrl,
-                       long durationMs, String videoId, String userAgent) {
-        setNativeNext(url, title, artist, artworkUrl, durationMs, videoId, userAgent, null);
-    }
-
-    /** v1.8.13: instanceId — the web queue entry's id, threaded to the
-     *  service so the MediaItem carries videoId#instanceId. */
-    void setNativeNext(String url, String title, String artist, String artworkUrl,
-                       long durationMs, String videoId, String userAgent, String instanceId) {
-        FlutePlaybackService.startSetNext(this, url, title, artist, artworkUrl, videoId, userAgent, instanceId);
-    }
-
-    /** v1.8.5: hand the previous track to the native player so Prev
-     *  is a pre-buffered seek — the other half of the [prev, current,
-     *  next] window. */
-    void setNativePrev(String url, String title, String artist, String artworkUrl,
-                       long durationMs, String videoId) {
-        setNativePrev(url, title, artist, artworkUrl, durationMs, videoId, null);
-    }
-
-    void setNativePrev(String url, String title, String artist, String artworkUrl,
-                       long durationMs, String videoId, String userAgent) {
-        setNativePrev(url, title, artist, artworkUrl, durationMs, videoId, userAgent, null);
-    }
-
-    /** v1.8.13: instanceId — see setNativeNext. */
-    void setNativePrev(String url, String title, String artist, String artworkUrl,
-                       long durationMs, String videoId, String userAgent, String instanceId) {
-        FlutePlaybackService.startSetPrev(this, url, title, artist, artworkUrl, videoId, userAgent, instanceId);
-    }
-
-    /** v1.8.7: hand the second-next track to the native player so a
-     *  rapid second Next tap seeks to an already-queued item. */
-    void setNativeNext2(String url, String title, String artist, String artworkUrl,
-                        long durationMs, String videoId) {
-        setNativeNext2(url, title, artist, artworkUrl, durationMs, videoId, null);
-    }
-
-    void setNativeNext2(String url, String title, String artist, String artworkUrl,
-                        long durationMs, String videoId, String userAgent) {
-        setNativeNext2(url, title, artist, artworkUrl, durationMs, videoId, userAgent, null);
-    }
-
-    /** v1.8.13: instanceId — see setNativeNext. */
-    void setNativeNext2(String url, String title, String artist, String artworkUrl,
-                        long durationMs, String videoId, String userAgent, String instanceId) {
-        FlutePlaybackService.startSetNext2(this, url, title, artist, artworkUrl, videoId, userAgent, instanceId);
-    }
-
-    /** v1.8.5: drop the queued next / previous item (the track there
-     *  was removed or reordered away on the web side). */
-    void clearNativeNext() {
-        FlutePlaybackService.startClearNext(this);
-    }
-
-    void clearNativePrev() {
-        FlutePlaybackService.startClearPrev(this);
-    }
-
-    /** v1.8.7: drop the queued second-next item. */
-    void clearNativeNext2() {
-        FlutePlaybackService.startClearNext2(this);
-    }
-
     void pauseNative() {
         FlutePlaybackService.startPause(this);
     }
@@ -1202,8 +1132,10 @@ public class MainActivity extends Activity {
                 String inst = FlutePlaybackService.instanceIdOf(item.mediaId);
                 // Item 7: single delivery vs service backstop race.
                 if (!FlutePlaybackService.claimTrackChangedDelivery(item.mediaId)) return;
+                int idx = mediaController != null
+                        ? mediaController.getCurrentMediaItemIndex() : -1;
                 callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
-                        + vid + "'" + (inst.isEmpty() ? "" : ", '" + inst + "'") + ")");
+                        + vid + "', '" + inst + "', " + idx + ")");
             }
         }
 

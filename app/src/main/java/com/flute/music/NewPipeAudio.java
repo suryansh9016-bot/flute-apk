@@ -64,7 +64,7 @@ public class NewPipeAudio {
 
     private static volatile boolean initialized = false;
     // 2026-12-16 load-speed fix: was an unbounded cached pool with NO
-    // in-flight dedupe — window refill + web neighbour hints + prewarm
+    // in-flight dedupe — timeline resolve + prewarm
     // + the actual play could all extract the SAME videoId in parallel
     // (and 3 neighbours at once), competing for bandwidth/CPU while the
     // tapped song waited. Now: 3 threads, urgent (play/advance/retry)
@@ -391,7 +391,7 @@ public class NewPipeAudio {
 
     /** Stale-flag fix 2026-12-18 22:02 log: opus played fine
      *  (Holding On, NewPipe OK opus) yet both formats stayed
-     *  marked dead, so every window refill backed off and
+     *  marked dead, so every background resolve backed off and
      *  nothing pre-buffered. A format that just reached
      *  READY/PLAYING has proved itself alive: clear its
      *  per-video AND global dead marks immediately. Only the
