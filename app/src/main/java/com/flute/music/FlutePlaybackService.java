@@ -5787,6 +5787,15 @@ public class FlutePlaybackService extends MediaSessionService {
         // 403 the mismatched ones (ExoPlayer code 2004).
         // Strict Stage 1: resolver factory always — timeline
         // items are flute-queue:// and resolve just-in-time.
+        // NO factory UA — the resolver stamps the per-track fetch
+        // UA into DataSpec headers, and DefaultHttpDataSource
+        // would otherwise override it with the factory UA after
+        // the headers (verified in Media3 source), 403ing the
+        // CDN link fetched under a different UA.
+        DataSource.Factory httpFactory =
+                () -> new DefaultHttpDataSource.Factory()
+                        .setAllowCrossProtocolRedirects(true)
+                        .createDataSource();
         DataSource.Factory upstreamFactory;
         {
             // Cache wraps resolver wraps HTTP: a fully cached /
