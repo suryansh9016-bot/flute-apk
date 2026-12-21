@@ -199,6 +199,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             MediaMetadata metadata = service.optimisticCardMetadata();
             if (metadata == null) metadata = service.webEngineMetadata();
             if (metadata == null) metadata = player.getMediaMetadata();
+            if (metadata == null) metadata = MediaMetadata.EMPTY;
             builder
                     .setContentTitle(metadata.title)
                     .setContentText(metadata.artist);
@@ -206,7 +207,10 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     ? metadata.artworkUri.toString() : null;
             @Nullable
             ListenableFuture<Bitmap> bitmapFuture =
-                    mediaSession.getBitmapLoader().loadBitmapFromMetadata(metadata);
+                    mediaSession.getBitmapLoader() != null
+                            ? mediaSession.getBitmapLoader()
+                                    .loadBitmapFromMetadata(metadata)
+                            : null;
             if (bitmapFuture != null) {
                 if (bitmapFuture.isDone()) {
                     try {
@@ -312,6 +316,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         if (Build.VERSION.SDK_INT < 26) {
             return;
         }
+        if (notificationManager == null) return;
         if (notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,

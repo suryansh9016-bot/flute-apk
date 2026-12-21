@@ -411,6 +411,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     ? title : "Flute";
             boolean sameTrack = sWebEngineActive
                     && nextTitle.equals(webEngineTitle);
+            // Duplicate keepAliveStart (web fires it on every play
+            // event): same track already PLAYING = no re-enter, no
+            // card re-post, no second foreground promotion.
+            if (sameTrack && playing && sWebEnginePlaying) return;
             long now = System.currentTimeMillis();
             if (!sameTrack) {
                 webEnginePositionBaseMs = 0;
@@ -454,6 +458,13 @@ public class FlutePlaybackService extends MediaSessionService {
             if (playing) acquireWebEngineWakeLock();
             else releaseWebEngineWakeLock(true);
             updateCustomLayout(playing);
+            // ExoPlayer sits IDLE/paused under web mode, so Media3
+            // may never post a card (user: card not appearing).
+            // Post/promote explicitly with the same channel/id;
+            // Media3 replaces it in place when it does post.
+            if (lastMediaNotification == null) {
+                promoteResurrectionForeground(true);
+            }
             schedulePausedForegroundHold(true);
             DiagnosticsLog.log("NOTIFY",
                     "unified media card — web engine \"" + webEngineTitle
@@ -467,6 +478,9 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void setWebEnginePlaying(boolean playing, boolean softStop) {
+        if (sWebEngineActive && playing == sWebEnginePlaying && !softStop) {
+            return; // duplicate state intent — no card re-post
+        }
         if (!sWebEngineActive) {
             // State/stop can arrive after a process restart before
             // the start intent: restore the persisted card paused
@@ -962,8 +976,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     >= Build.VERSION_CODES.O
                     ? new NotificationCompat.Builder(this, channelId)
                     : new NotificationCompat.Builder(this);
-            String title = entry != null ? entry.optString("title", "") : "";
-            String artist = entry != null ? entry.optString("artist", "") : "";
+            String title = entry != null ? entry.optString("title", "")
+                    : (sWebEngineActive ? webEngineTitle : "");
+            String artist = entry != null ? entry.optString("artist", "")
+                    : (sWebEngineActive ? webEngineArtist : "");
             Notification notification = builder
                     .setSmallIcon(androidx.media3.session.R.drawable
                             .media3_notification_small_icon)

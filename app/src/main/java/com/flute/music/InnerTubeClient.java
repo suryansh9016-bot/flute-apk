@@ -1114,7 +1114,7 @@ public class InnerTubeClient {
                     sid.put("poToken", poToken);
                     body.put("serviceIntegrityDimensions", sid);
                 }
-                JSONObject res = postOnce(HOSTS[0], "player", body, c,
+                JSONObject res = postOnce(HOSTS[2], "player", body, c,
                         attemptBudgetMs);
                 StreamResult r = parsePlayer(res, c.name, videoId,
                         preferClass == null ? "" : preferClass);
@@ -1334,8 +1334,17 @@ public class InnerTubeClient {
             if (!INNER_TUBE_API_KEY.isEmpty()) {
                 conn.setRequestProperty("X-Goog-Api-Key", INNER_TUBE_API_KEY);
             }
-            conn.setRequestProperty("Origin", "https://music.youtube.com");
-            conn.setRequestProperty("Referer", c.referer);
+            // Mobile player clients (ANDROID_VR/IOS) must not carry a
+            // web Origin/Referer: music.youtube.com Origin on an IOS
+            // /player POST is HTTP 400, VR answers LOGIN_REQUIRED.
+            // Only DESKTOP web clients send them, matched to the host.
+            if ("DESKTOP".equals(c.platform)) {
+                conn.setRequestProperty("Origin",
+                        host.contains("music.youtube.com")
+                                ? "https://music.youtube.com"
+                                : "https://www.youtube.com");
+                conn.setRequestProperty("Referer", c.referer);
+            }
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
             conn.setRequestProperty("Content-Length", String.valueOf(bytes.length));
             try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
