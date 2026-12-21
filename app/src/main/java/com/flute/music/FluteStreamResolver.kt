@@ -16,8 +16,8 @@ import java.util.concurrent.TimeUnit
  * stream minting, the URL cache, in-flight joining and stale-skip
  * cancellation. The only minting path is InnerTubeClient's direct
  * /player request (ANDROID_VR, then IOS, one visitorData session,
- * exact mint UA forwarded to ExoPlayer). There is no NewPipe main
- * path, no global format-health window, no alternate stash layer
+ * exact mint UA forwarded to ExoPlayer). NewPipeExtractor runs
+ * only as fallback when both clients fail. No global format-health
  * and no second cache: the alternate format is simply the other
  * direct stream from the same /player response.
  *
@@ -288,7 +288,17 @@ object FluteStreamResolver {
         val fast = client.getStreamFastSync(videoId, prefer, DEADLINE_MS)
         val out = AudioResult()
         if (fast == null || fast.url.isNullOrEmpty()) {
-            out.error = "InnerTube resolve failed"
+            // Real NewPipeExtractor v0.27.1 fallback (2026-12-21):
+            // both InnerTube clients failed — extract for real
+            // BEFORE the caller drops to the YT iframe. Its own
+            // error (class+message) is what surfaces on failure.
+            val np = NewPipeFallback.extract(videoId, prefer)
+            if (np.url.isNotEmpty()) {
+                noteChosenFormat(videoId, np.formatClass)
+                stashAlternate(videoId, np)
+                return np
+            }
+            out.error = np.error.ifEmpty { "InnerTube + NewPipeExtractor failed" }
             return out
         }
         out.url = fast.url

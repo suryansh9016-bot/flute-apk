@@ -451,19 +451,28 @@ public class FlutePlaybackService extends MediaSessionService {
                             .setMediaId("flute-web-engine")
                             .setMediaMetadata(webEngineMetadata)
                             .build();
-                    player.setMediaItem(placeholder);
+                    try { player.setMediaItem(placeholder); }
+                    catch (Throwable t) { logCardStepFailure("placeholder", t); }
                     player.pause();
                 }
             }
             if (playing) acquireWebEngineWakeLock();
             else releaseWebEngineWakeLock(true);
-            updateCustomLayout(playing);
+            // Each card step isolated (2026-12-21 NPE): one step
+            // throwing must not abort the rest of the card update
+            // or the success log — that abort was the missing card.
+            try { updateCustomLayout(playing); }
+            catch (Throwable t) { logCardStepFailure("updateCustomLayout", t); }
             // ExoPlayer sits IDLE/paused under web mode, so Media3
             // may never post a card (user: card not appearing).
             // Post/promote explicitly with the same channel/id;
             // Media3 replaces it in place when it does post.
-            if (lastMediaNotification == null) {
-                promoteResurrectionForeground(true);
+            // Dedupe: ACTION handler already promoted a transient
+            // card this same second — do not post a second one.
+            if (lastMediaNotification == null
+                    && resurrectionNotification == null) {
+                try { promoteResurrectionForeground(true); }
+                catch (Throwable t) { logCardStepFailure("promote", t); }
             }
             schedulePausedForegroundHold(true);
             DiagnosticsLog.log("NOTIFY",
@@ -473,8 +482,22 @@ public class FlutePlaybackService extends MediaSessionService {
                     + " (same session, no channel swap)");
         } catch (Throwable t) {
             DiagnosticsLog.log("NOTIFY",
-                    "unified web-engine card failed: " + t);
+                    "unified web-engine card failed: " + t
+                    + " at " + firstStackFrame(t));
         }
+    }
+
+    private static String firstStackFrame(Throwable t) {
+        try {
+            StackTraceElement[] st = t.getStackTrace();
+            return st != null && st.length > 0 ? st[0].toString() : "?";
+        } catch (Throwable ignored) { return "?"; }
+    }
+
+    private static void logCardStepFailure(String step, Throwable t) {
+        DiagnosticsLog.log("NOTIFY", "unified card step " + step
+                + " failed: " + t + " at " + firstStackFrame(t)
+                + " — card update continues");
     }
 
     private void setWebEnginePlaying(boolean playing, boolean softStop) {
@@ -496,7 +519,8 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         if (playing) acquireWebEngineWakeLock();
         else releaseWebEngineWakeLock(true);
-        updateCustomLayout(playing);
+        try { updateCustomLayout(playing); }
+        catch (Throwable t) { logCardStepFailure("updateCustomLayout(state)", t); }
         schedulePausedForegroundHold(true);
         DiagnosticsLog.log("NOTIFY",
                 "unified media card updated ("

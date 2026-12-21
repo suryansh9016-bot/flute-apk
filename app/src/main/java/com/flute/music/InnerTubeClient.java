@@ -411,7 +411,8 @@ public class InnerTubeClient {
             "com.google.android.apps.youtube.music/6.42.55 (Linux; U; Android 13; Pixel 7) gzip");
     private static final ClientDef IOS = new ClientDef(
             "IOS", "19.29.1", "5",
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)");
+            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+            "MOBILE", "Apple", "iPhone16,2", "iOS", "17.5.1", 0);
     private static final ClientDef WEB_REMIX = new ClientDef(
             "WEB_REMIX", "1.20250407.01.00", "67",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1057,6 +1058,10 @@ public class InnerTubeClient {
                     else if ((best.url == null || best.url.isEmpty())
                             && !"OK".equals(r.playabilityStatus)) best = r;
                     lastErr = c.name + ": " + r.playabilityStatus
+                        + (r.playabilityReason != null
+                                && !r.playabilityReason.isEmpty()
+                                ? " reason=\"" + r.playabilityReason + "\"" : "")
+                        + " visitorData=" + (visitorData.isEmpty() ? "missing" : "present")
                             + (r.sabrOnly ? " SABR-only" : "")
                             + (r.cipherOnly ? " cipher-only" : "");
                     noteClientFailure(c, videoId, lastErr);
@@ -1086,6 +1091,7 @@ public class InnerTubeClient {
                                           String preferClass,
                                           long deadlineMs) {
         long start = System.currentTimeMillis();
+        if (visitorData.isEmpty()) refreshVisitorData();
         ClientDef[] ladder = {ANDROID_VR, IOS};
         String lastErr = "";
         for (int i = 0; i < ladder.length; i++) {
@@ -1134,6 +1140,10 @@ public class InnerTubeClient {
                     return r;
                 }
                 lastErr = c.name + ": " + r.playabilityStatus
+                        + (r.playabilityReason != null
+                                && !r.playabilityReason.isEmpty()
+                                ? " reason=\"" + r.playabilityReason + "\"" : "")
+                        + " visitorData=" + (visitorData.isEmpty() ? "missing" : "present")
                         + (r.sabrOnly ? " SABR-only" : "")
                         + (r.cipherOnly ? " cipher-only" : "")
                         + (!directAudio && r.url != null && !r.url.isEmpty()
@@ -1349,7 +1359,17 @@ public class InnerTubeClient {
             conn.setRequestProperty("Content-Length", String.valueOf(bytes.length));
             try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
             int code = conn.getResponseCode();
-            if (code != 200) throw new Exception("HTTP " + code + " from " + host + endpoint);
+            if (code != 200) {
+                String errBody = "";
+                try {
+                    InputStream es = conn.getErrorStream();
+                    if (es != null) errBody = readAll(es, deadlineAbsMs);
+                } catch (Exception ignored) {}
+                if (errBody.length() > 200) errBody = errBody.substring(0, 200);
+                throw new Exception("HTTP " + code + " from " + host + endpoint
+                        + " client=" + c.name + "/" + c.version
+                        + (errBody.isEmpty() ? "" : " body=" + errBody.replace('\n', ' ')));
+            }
             // Absolute deadline from postOnce entry (extraction
             // audit 2026-12-19): now+remaining here re-granted the
             // full budget after connect/write/response-code had

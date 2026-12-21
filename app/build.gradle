@@ -39,8 +39,8 @@ android {
         // v1.6: native Kotlin playback engine +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 84
-        versionName "1.8.66"
+        versionCode 85
+        versionName "1.8.67"
     }
 
     signingConfigs {
@@ -113,6 +113,9 @@ dependencies {
     // already VERSION_17. minifyEnabled is false, so no ProGuard /
     // Rhino keep rules are needed.
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
+    // Real NewPipeExtractor fallback (2026-12-21): InnerTube fast
+    // path first, this only when both clients fail, before iframe.
+    implementation 'com.github.TeamNewPipe:NewPipeExtractor:v0.27.1'
     // One-place Kotlin playback engine: direct InnerTube only.
     // Broadcast notifications (2026-12-17): FCM topic flute_all.
     // 24.0.3 pairs with compileSdk 34. No google-services plugin
