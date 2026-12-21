@@ -103,6 +103,21 @@ public final class MixSongPlayer {
         return sInstance;
     }
 
+    /** Night hunt 2026-12-20: exit-path stop. This player has no
+     *  service/session/card of its own, so when the main playback
+     *  service ends for good (task removed / hard stop / destroy)
+     *  nothing else stopped the second song — it kept playing
+     *  (range-looping, even) with no notification to stop it from
+     *  while the process lingered. No-op when inactive, so the
+     *  overlapping exit paths can all call it. */
+    public static void stopIfActive(String reason) {
+        MixSongPlayer mix = peek();
+        if (mix != null && mix.isActive()) {
+            DiagnosticsLog.log("MIX", "mixStop (" + reason + ")");
+            mix.stop();
+        }
+    }
+
     private final Context appContext;
     private volatile MainGainSetter mainGainSetter;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());

@@ -610,6 +610,21 @@ public class FlutePlaybackService extends MediaSessionService {
     // still end exactly where they always did.
     private volatile Notification lastMediaNotification;
     private volatile Notification resurrectionNotification;
+    // Blink audit (2026-12-20 night): the exact notification
+    // object this service last promoted itself with. ON in
+    // startForegroundWith on success; OFF in
+    // cancelPausedForegroundHold (hard stop / task removal /
+    // destroy), when Media3 owns foreground again, and whenever
+    // the card is found missing (cancel/swipe) before a re-post.
+    // Readers: startForegroundWith + runPausedForegroundHold,
+    // which skip a redundant notify/startForeground re-post of
+    // the identical, still-posted card — every pause/web-state
+    // used to post the same card 2-3x (manager update, hold,
+    // verify), which OEM media cards animate as a blink. A new
+    // card build is a new object, so a Media3 demote (which
+    // builds first) or a cancel (card missing) always re-runs
+    // the hold for real; expiry is the next build/cancel.
+    private volatile Notification foregroundHeldNotification;
     private boolean foregroundHoldRepost = false;
     private boolean foregroundHoldVerifyArmed = false;
 
@@ -684,6 +699,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     private void cancelPausedForegroundHold() {
         try {
+            foregroundHeldNotification = null;
             foregroundHoldRepost = false;
             foregroundHoldVerifyArmed = false;
             mainHandler.removeCallbacks(foregroundHoldRunnable);
@@ -710,9 +726,31 @@ public class FlutePlaybackService extends MediaSessionService {
                     && player.getPlayWhenReady()
                     && (state == Player.STATE_READY
                             || state == Player.STATE_BUFFERING);
-            if (media3Foreground) return; // Media3 owns foreground now
+            if (media3Foreground) {
+                foregroundHeldNotification = null;
+                return; // Media3 owns foreground now
+            }
             Notification notification = lastMediaNotification;
             if (notification == null) return;
+            if (notification == foregroundHeldNotification
+                    && isCardPosted()) {
+                // Identical card already posted and promoted by
+                // us, and no new build/cancel since (either would
+                // change the object or remove the card): the
+                // verify/hold re-post would only blink it.
+                if (armVerify && !foregroundHoldVerifyArmed) {
+                    foregroundHoldVerifyArmed = true;
+                    mainHandler.postDelayed(
+                            foregroundHoldVerifyRunnable, 750);
+                }
+                return;
+            }
+            if (!isCardPosted()) {
+                // Cancelled/swiped since our promotion: the
+                // held marker must not let startForegroundWith
+                // skip the re-promotion after the re-post below.
+                foregroundHeldNotification = null;
+            }
             if (repost) {
                 NotificationManager nm =
                         getSystemService(NotificationManager.class);
@@ -736,7 +774,44 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** True while our media card (id 1001) is actually posted.
+     *  Own-app active notifications need no permission. Any
+     *  failure reads as not-posted, so callers re-post (the
+     *  pre-audit behaviour) rather than skip. */
+    private boolean isCardPosted() {
+        try {
+            NotificationManager nm =
+                    getSystemService(NotificationManager.class);
+            if (nm == null) return false;
+            for (android.service.notification.StatusBarNotification sbn
+                    : nm.getActiveNotifications()) {
+                if (sbn != null && sbn.getId()
+                        == DefaultMediaNotificationProvider
+                                .DEFAULT_NOTIFICATION_ID) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     private boolean startForegroundWith(Notification notification) {
+        // Blink audit: re-promoting with the identical, still-
+        // posted card (web-engine state intents did this on
+        // every call, before the real update) is a visible
+        // re-post on OEM media cards and changes nothing: a
+        // Media3 demote builds a NEW card object first, and a
+        // cancel/swipe makes isCardPosted() false, so either
+        // one defeats this skip and promotion runs for real.
+        // The foreground-start deadline is already met while
+        // this marker holds; hard stop/task removal/destroy
+        // clear it via cancelPausedForegroundHold.
+        if (notification != null
+                && notification == foregroundHeldNotification
+                && isCardPosted()) {
+            return true;
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -748,10 +823,32 @@ public class FlutePlaybackService extends MediaSessionService {
                         DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
                         notification);
             }
+            foregroundHeldNotification = notification;
             return true;
         } catch (Throwable t) {
             DiagnosticsLog.log("NOTIF", "startForeground failed: " + t);
             return false;
+        }
+    }
+
+    /** Night hunt 2026-12-20: foreground-start deadline guard.
+     *  safeStartService retries ACTION_PLAY / RESUME / WEB_ENGINE_*
+     *  as startForegroundService when the background start is
+     *  refused; Android then crashes the app
+     *  (ForegroundServiceDidNotStartInTimeException, API 31+) if
+     *  startForeground is not called within ~5s. The success paths
+     *  rely on Media3 promoting on BUFFERING/READY, but the
+     *  failure paths (player build failed, empty URL, nothing to
+     *  resume) never promoted at all. Call this on those paths:
+     *  re-promote with the exact last card when there is one,
+     *  else post the transient same-channel/id placeholder and
+     *  let its cleanup remove it + stop the empty service. */
+    private void meetForegroundDeadlineOnFailure() {
+        if (lastMediaNotification != null) {
+            startForegroundWith(lastMediaNotification);
+        } else if (promoteResurrectionForeground(true)) {
+            mainHandler.removeCallbacks(resurrectionCleanupRunnable);
+            mainHandler.postDelayed(resurrectionCleanupRunnable, 4000);
         }
     }
 
@@ -921,6 +1018,12 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Runnable resurrectionCleanupRunnable = () -> {
         try {
             if (sInstance != this || resurrectionNotification == null) return;
+            if (sWebEngineActive) {
+                // Web audio owns this same card/service now; a
+                // stale placeholder cleanup must never stop it.
+                resurrectionNotification = null;
+                return;
+            }
             if (player != null && player.getCurrentMediaItem() != null) {
                 resurrectionNotification = null;
                 return;
@@ -2636,7 +2739,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private void setOptimisticCard(JSONObject entry) {
         try {
             String title = entry != null ? entry.optString("title", "") : "";
-            if (title.isEmpty()) { clearOptimisticCard(); return; }
+            if (title.isEmpty()) { clearOptimisticCardAndRepost(); return; }
             MediaMetadata.Builder meta = new MediaMetadata.Builder()
                     .setTitle(title)
                     .setArtist(entry.optString("artist", ""));
@@ -2934,7 +3037,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     // card — clear it or the wrong title pins for
                     // the 15s expiry. (Newer-tap discards do not
                     // match pending, so their card survives.)
-                    clearOptimisticCard();
+                    // AndRepost: clearing alone left the stale
+                    // title posted (no player event follows a
+                    // sync discard while paused).
+                    clearOptimisticCardAndRepost();
                 }
                 return;
             }
@@ -3087,7 +3193,33 @@ public class FlutePlaybackService extends MediaSessionService {
      *  reverts to the entry actually loaded in the player, so
      *  resume/Next do not skip an extra track. */
     private void cancelPendingLoad(String reason) {
+        // Blink/stale-title audit: cancelling an advance while
+        // the old audio is already paused (toggle during
+        // resolve, ACTION_PAUSE/STOP, sleep timer, session
+        // stop) cleared the optimistic card with NO re-post and
+        // no player event follows — the incoming song's title
+        // stayed posted over the paused old song, and the
+        // foreground hold faithfully re-posted that stale card.
+        // Defer the re-post one main-loop turn: callers that
+        // seek/play/land in the same stack re-post first and
+        // the layout signature dedupe makes this a no-op;
+        // teardown callers (hard stop/task removed/destroy)
+        // fail the guards below and never resurrect the card.
+        boolean hadOptimisticCard = optimisticCardMetadata != null;
         clearOptimisticCard();
+        if (hadOptimisticCard) {
+            mainHandler.post(() -> {
+                try {
+                    if (sInstance == this
+                            && (sWebEngineActive || sNativePlaying)
+                            && player != null
+                            && player.getCurrentMediaItem() != null) {
+                        updateCustomLayout(showPauseIcon());
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        }
         // Pause/stop/restart/window-seek also supersede a bridge tap
         // extraction still in flight (see sExplicitPlaySupersededAtMs).
         noteExplicitPlaySuperseded(reason);
@@ -4818,10 +4950,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     // Stage 1 owner protocol echo: web adopts the
                     // native revision as its next sync's base.
                     out.put("queueRevision", sNativeQueueRevision);
-                    out.put("queueOwnerStage", (s != null && s.isStage2Active())
+                    out.put("queueOwnerStage", s.isStage2Active()
                         ? FluteQueueTimeline.STAGE : FluteQueueOwner.STAGE);
                     out.put("queueStage2Enabled", sQueueOwnerStage2);
-                    out.put("queueStage2Active", s != null && s.isStage2Active());
+                    out.put("queueStage2Active", s.isStage2Active());
                     out.put("queueWebRevision", sQueueWebRevision);
                     // Audit Part B: let the web loading watchdog tell
                     // a user pause/Next during load (stamp) apart
@@ -4858,7 +4990,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 out.put("queue", nativeQueueJsonLocked());
                 out.put("index", idx);
                 out.put("queueRevision", sNativeQueueRevision);
-                out.put("queueOwnerStage", (s != null && s.isStage2Active())
+                out.put("queueOwnerStage", s != null && s.isStage2Active()
                         ? FluteQueueTimeline.STAGE : FluteQueueOwner.STAGE);
                     out.put("queueStage2Enabled", sQueueOwnerStage2);
                     out.put("queueStage2Active", s != null && s.isStage2Active());
@@ -6650,12 +6782,71 @@ public class FlutePlaybackService extends MediaSessionService {
         return true;
     }
 
+    // Blink audit (2026-12-20 night): signature of the last
+    // card layout actually published. ON in updateCustomLayout
+    // after a successful setCustomLayout; OFF (null) whenever
+    // the session is (re)built, so a fresh session always gets
+    // its layout; no expiry — any visible change (icon, heart,
+    // title, artist, artwork, duration, item, engine) changes
+    // the signature and publishes. Readers: updateCustomLayout
+    // only. Position/state are deliberately excluded: the
+    // icon already encodes play/pause, and Media3's own
+    // manager updates cover buffering/seek/position, so a
+    // buffering flap or the onIsPlayingChanged +
+    // onPlayWhenReadyChanged pair no longer re-posts the
+    // identical card twice per pause/play.
+    private volatile String lastLayoutSignature = null;
+
+    private String cardLayoutSignature(boolean isPlaying) {
+        try {
+            MediaMetadata meta = optimisticCardMetadata();
+            String source = "optimistic";
+            if (meta == null) {
+                meta = webEngineMetadata();
+                source = "web";
+            }
+            String mediaId = "";
+            if (meta == null) {
+                source = "native";
+                if (player != null) {
+                    meta = player.getMediaMetadata();
+                    MediaItem cur = player.getCurrentMediaItem();
+                    if (cur != null && cur.mediaId != null) {
+                        mediaId = cur.mediaId;
+                    }
+                }
+            }
+            String title = meta != null && meta.title != null
+                    ? meta.title.toString() : "";
+            String artist = meta != null && meta.artist != null
+                    ? meta.artist.toString() : "";
+            String artwork = meta != null && meta.artworkUri != null
+                    ? meta.artworkUri.toString() : "";
+            long duration = meta != null && meta.durationMs != null
+                    ? meta.durationMs : 0;
+            return source + "\u001f" + isPlaying + "\u001f"
+                    + isNotificationHeartRed() + "\u001f" + mediaId
+                    + "\u001f" + title + "\u001f" + artist
+                    + "\u001f" + artwork + "\u001f" + duration
+                    + "\u001f" + sWebEngineActive
+                    + "\u001f" + sWebEnginePlaying;
+        } catch (Throwable ignored) {
+            return null; // never dedupe on a failed signature
+        }
+    }
+
     private void updateCustomLayout(boolean isPlaying) {
         if (mediaSession == null) return;
+        String signature = cardLayoutSignature(isPlaying);
+        if (signature != null && signature.equals(lastLayoutSignature)) {
+            return; // identical card already published — no blink
+        }
         try {
             mediaSession.setCustomLayout(buildCustomLayout(isPlaying));
+            lastLayoutSignature = signature;
         } catch (Throwable ignored) {
-            // A layout refresh must never break playback.
+            // A layout refresh must never break playback. The
+            // signature stays unpublished so the next call retries.
         }
     }
 
@@ -7301,6 +7492,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // two sessions never compete for the notification.
             try { mediaSession.release(); } catch (Throwable ignored) {}
             mediaSession = null;
+            lastLayoutSignature = null;
         }
         if (mediaSession != null) return;
         try {
@@ -7321,6 +7513,7 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             return;
         }
+        lastLayoutSignature = null;
         try {
             mediaSession.setCustomLayout(buildCustomLayout(false));
             mediaSessionTier = 2;
@@ -8337,20 +8530,39 @@ public class FlutePlaybackService extends MediaSessionService {
             // transient card first (no-op when a card/item exists
             // or native was not the active engine), then let the
             // base class route the tap as before.
-            if (!sWebEngineActive
-                    && (player == null || player.getCurrentMediaItem() == null)) {
-                if (!promoteResurrectionForeground()
-                        && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction())) {
-                    // Receiver started us as a foreground service
-                    // but native is not active: meet the start
-                    // deadline with the transient placeholder, then
-                    // cleanup stops us (resumption/transport gates
-                    // above refuse playback). Without this the app
-                    // crashes ~5s after a headphone press that
-                    // follows a swipe-away.
-                    promoteResurrectionForeground(true);
-                    mainHandler.removeCallbacks(resurrectionCleanupRunnable);
-                    mainHandler.postDelayed(resurrectionCleanupRunnable, 4000);
+            // Night hunt 2026-12-20: the old gate skipped web-engine
+            // mode entirely — after a process kill in web mode,
+            // onCreate restores the web card paused but no card has
+            // been BUILT yet (lastMediaNotification == null) and
+            // Media3 does not promote a paused placeholder, so a
+            // headphone press / detached-card tap that started us
+            // as a foreground service missed the ~5s deadline and
+            // crashed. Same for a custom notification action (not
+            // just MEDIA_BUTTON) when native was not active. Gate
+            // on "no built card yet" instead: alive-service taps
+            // (card exists, already foreground) stay untouched.
+            if (lastMediaNotification == null
+                    && (sWebEngineActive || player == null
+                        || player.getCurrentMediaItem() == null)) {
+                if (!promoteResurrectionForeground()) {
+                    // Started as a foreground service but nothing
+                    // above promoted us: meet the start deadline
+                    // with the transient placeholder on the same
+                    // channel/id. Its 20s cleanup removes it only
+                    // if no item landed; the media-button
+                    // swipe-away case shortens that to 4s as before
+                    // (resumption/transport gates refuse playback
+                    // there, and a custom-action extraction may
+                    // legitimately need longer than 4s).
+                    if (promoteResurrectionForeground(true)
+                            && !sWebEngineActive
+                            && Intent.ACTION_MEDIA_BUTTON
+                                    .equals(intent.getAction())) {
+                        mainHandler.removeCallbacks(
+                                resurrectionCleanupRunnable);
+                        mainHandler.postDelayed(
+                                resurrectionCleanupRunnable, 4000);
+                    }
                 }
             }
             DiagnosticsLog.log("NOTIF", "forwarding library intent to super: " + intent.getAction());
@@ -8410,12 +8622,25 @@ public class FlutePlaybackService extends MediaSessionService {
                     // Crash audit (2026-12-04): a throw here kills the
                     // whole process — a failed player build just means
                     // this track cannot play natively.
+                    // Known card: promote with it now so a
+                    // foreground-service start deadline is met even
+                    // if this item errors before Media3's own
+                    // BUFFERING promotion. Same card, no visual
+                    // change. First-ever play (no card) still
+                    // promotes via Media3 on BUFFERING.
+                    if (lastMediaNotification != null) {
+                        startForegroundWith(lastMediaNotification);
+                    }
                     try {
                         buildPlayer(null);
                     } catch (Throwable ignored) {
+                        meetForegroundDeadlineOnFailure();
                         break;
                     }
-                    if (player == null) break;
+                    if (player == null) {
+                        meetForegroundDeadlineOnFailure();
+                        break;
+                    }
                     MediaItem item = toMediaItem(intent);
                     if (item != null) {
                         clearWebEngineMode("ACTION_PLAY landed");
@@ -8475,6 +8700,9 @@ public class FlutePlaybackService extends MediaSessionService {
                         // and Next fell back to the web. Rebuild
                         // from the synced queue around this item.
                         refillWindowFromQueue("ACTION_PLAY");
+                    } else {
+                        // Empty URL: nothing will promote us.
+                        meetForegroundDeadlineOnFailure();
                     }
                     break;
                 }
@@ -8760,7 +8988,17 @@ public class FlutePlaybackService extends MediaSessionService {
                     schedulePausedForegroundHold(false);
                     break;
                 case ACTION_RESUME:
+                    // Same deadline guard as ACTION_PLAY: known
+                    // card promotes now (extraction reload below
+                    // can outlast the deadline); failure paths
+                    // promote the transient placeholder.
+                    if (lastMediaNotification != null) {
+                        startForegroundWith(lastMediaNotification);
+                    }
                     if (sWebEngineActive) {
+                        if (lastMediaNotification == null) {
+                            meetForegroundDeadlineOnFailure();
+                        }
                         if (!sWebEnginePlaying) routeWebTransport("toggle");
                         break;
                     }
@@ -8768,7 +9006,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         // Build failed earlier: resume retries the
                         // build, then loads the queue entry below.
                         try { buildPlayer(null); } catch (Throwable ignored) {}
-                        if (player == null) break;
+                        if (player == null) {
+                            meetForegroundDeadlineOnFailure();
+                            break;
+                        }
                     }
                     // v1.9.46: resume on an empty/ENDED player did
                     // nothing (mini-player Play dead after reopen).
@@ -8855,6 +9096,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("STATE", "stop -> paused, session+card kept");
                     break;
                 case ACTION_HARD_STOP:
+                    MixSongPlayer.stopIfActive("hard stop");
                     clearWebEngineMode("hard stop");
                     cancelErrorRetry("ACTION_HARD_STOP");
                     cancelPendingLoad("ACTION_HARD_STOP");
@@ -8886,9 +9128,16 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 }
                 case ACTION_WEB_ENGINE_STATE: {
+                    // Night hunt 2026-12-20: was `else if
+                    // (!sWebEngineActive)` — web mode restored in
+                    // onCreate after a kill has no built card yet,
+                    // so a foreground-service start missed its
+                    // deadline. Promote the transient same-id
+                    // placeholder whenever no card is known;
+                    // Media3 replaces it in place.
                     if (lastMediaNotification != null) {
                         startForegroundWith(lastMediaNotification);
-                    } else if (!sWebEngineActive) {
+                    } else {
                         promoteResurrectionForeground(true);
                     }
                     setWebEnginePlaying(
@@ -8899,7 +9148,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 case ACTION_WEB_ENGINE_STOP: {
                     if (lastMediaNotification != null) {
                         startForegroundWith(lastMediaNotification);
-                    } else if (!sWebEngineActive) {
+                    } else {
                         promoteResurrectionForeground(true);
                     }
                     setWebEnginePlaying(false, true);
@@ -9068,6 +9317,9 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        // Second Mix song has no card/session of its own: with
+        // this service gone it would play on unstoppable.
+        MixSongPlayer.stopIfActive("playback service destroy");
         releaseWebEngineWakeLock(true);
         sWebEnginePlaying = false;
         sWebEngineActive = false;
@@ -9142,6 +9394,7 @@ public class FlutePlaybackService extends MediaSessionService {
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         try {
             DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
+            MixSongPlayer.stopIfActive("task removed");
             clearWebEngineMode("task removed");
             cancelErrorRetry("task removed");
             cancelPendingLoad("task removed");

@@ -516,7 +516,13 @@ final class EngagementNotifications {
                     .setContentIntent(pi)
                     .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT);
-            int notifId = 9500 + (entry.optString("id", "").hashCode() & 0xFFFFF);
+            // Night hunt 2026-12-20: id range must not overlap the
+            // broadcast range (9200..109199) or the media card
+            // (1001) — same id + null tag REPLACES the other
+            // notification even across channels, so an engagement
+            // reminder could silently eat an unread announcement
+            // (and vice versa). 200000..1248575 is disjoint.
+            int notifId = 200000 + (entry.optString("id", "").hashCode() & 0xFFFFF);
             nm.notify(notifId, builder.build());
             DiagnosticsLog.log("ENGAGE", "notification shown: \"" + title + "\"");
             return true;

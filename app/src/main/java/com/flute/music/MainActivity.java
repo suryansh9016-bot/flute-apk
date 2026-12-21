@@ -636,6 +636,16 @@ public class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url,
                                       android.graphics.Bitmap favicon) {
                 mainFrameLoadFailed = false;
+                // Night hunt: a reload that does not go through
+                // loadSite() (404.html redirect, restoreState, JS
+                // location reload) left pageReady=true from the
+                // old page, so drainPendingNativeCommand consumed
+                // the queued lockscreen tap and evaluated it into
+                // a page with no __fluteNativeCommand handler yet
+                // — tap silently lost. Not ready until the new
+                // page finishes. (SPA pushState does not fire
+                // onPageStarted, so in-app navigation is safe.)
+                pageReady = false;
             }
 
             @Override
@@ -1220,6 +1230,14 @@ public class MainActivity extends Activity {
         }
     };
 
+    // Night hunt: last paused-duration JS call ("videoId:durMs").
+    // The progress loop survives onStop while native plays, so a
+    // song paused from the notification while backgrounded got
+    // __fluteNativeDuration evaluated into the WebView every
+    // second forever. Send once per (song, duration); a track
+    // change or a real duration change re-sends.
+    private String lastDurationSentKey = "";
+
     private void reportProgress() {
         if (FlutePlaybackService.isWebEngineActive()) return;
         // Crash audit (2026-12-04): this runs every second from the
@@ -1242,8 +1260,12 @@ public class MainActivity extends Activity {
                     MediaItem item = mediaController.getCurrentMediaItem();
                     String vid = item != null && item.mediaId != null
                             ? FlutePlaybackService.videoIdOf(item.mediaId) : "";
-                    callJs("window.__fluteNativeDuration && window.__fluteNativeDuration("
-                            + dur + ", '" + vid + "')");
+                    String key = vid + ":" + dur;
+                    if (!key.equals(lastDurationSentKey)) {
+                        lastDurationSentKey = key;
+                        callJs("window.__fluteNativeDuration && window.__fluteNativeDuration("
+                                + dur + ", '" + vid + "')");
+                    }
                 }
                 return;
             }

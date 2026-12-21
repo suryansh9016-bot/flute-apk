@@ -35,6 +35,34 @@ public class FluteApplication extends Application {
         // Announcements channel must exist before any killed-app
         // FCM notification lands (manifest default channel id).
         BroadcastNotifications.ensureChannel(this);
+        // Night hunt 2026-12-20: retire stale media channels from
+        // older builds. KeepAliveService (flute_media_silent_v3/v2)
+        // is dormant/not declared since the unified card, and
+        // Media3's default channel is superseded by
+        // flute_media_playback_v2 — but all three lingered in
+        // system Settings on upgraded phones (the provider only
+        // deleted the Media3 default in the same breath as first
+        // creating v2), where toggling a dead channel looks like
+        // it should affect the card and does nothing. Deleting is
+        // safe: nothing posts to these ids any more, and a rollback
+        // build recreates its channel on first use.
+        try {
+            if (android.os.Build.VERSION.SDK_INT
+                    >= android.os.Build.VERSION_CODES.O) {
+                android.app.NotificationManager nm =
+                        (android.app.NotificationManager) getSystemService(
+                                NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.deleteNotificationChannel("flute_media_silent_v3");
+                    nm.deleteNotificationChannel("flute_media_silent_v2");
+                    nm.deleteNotificationChannel(
+                            androidx.media3.session
+                                    .DefaultMediaNotificationProvider
+                                    .DEFAULT_CHANNEL_ID);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         // Engagement reminders: channel up front + re-arm any stored
         // alarms (covers update/reinstall paths BOOT_COMPLETED
         // misses). Guarded inside; never blocks app start.

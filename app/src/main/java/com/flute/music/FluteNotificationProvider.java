@@ -118,6 +118,23 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     @Nullable
     private OnBitmapLoadedFutureCallback pendingBitmapCallback;
 
+    // Blink audit (2026-12-20 night): last artwork bitmap this
+    // provider actually loaded, keyed by its exact URI. ON
+    // when a bitmap future completes (inline or callback);
+    // replaced only by a different URI's loaded bitmap; no
+    // expiry (one notification-size bitmap). Reader:
+    // createNotification — while the same URI reloads async,
+    // the re-posted card keeps its art instead of dropping to
+    // no-art and popping back when the callback lands, which
+    // read as a blink on every pause/layout re-post whenever
+    // the loader cache missed (optimistic vs real artwork URL,
+    // web vs native URL, cache eviction). A different URI
+    // never reuses it, so a new song never shows stale art.
+    @Nullable
+    private String cachedArtworkUri;
+    @Nullable
+    private Bitmap cachedArtwork;
+
     public FluteNotificationProvider(FlutePlaybackService service) {
         this.service = service;
         this.context = service.getApplicationContext();
@@ -185,23 +202,42 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             builder
                     .setContentTitle(metadata.title)
                     .setContentText(metadata.artist);
+            String artworkUri = metadata.artworkUri != null
+                    ? metadata.artworkUri.toString() : null;
             @Nullable
             ListenableFuture<Bitmap> bitmapFuture =
                     mediaSession.getBitmapLoader().loadBitmapFromMetadata(metadata);
             if (bitmapFuture != null) {
                 if (bitmapFuture.isDone()) {
                     try {
-                        builder.setLargeIcon(Futures.getDone(bitmapFuture));
+                        Bitmap bitmap = Futures.getDone(bitmapFuture);
+                        builder.setLargeIcon(bitmap);
+                        if (bitmap != null && artworkUri != null) {
+                            cachedArtworkUri = artworkUri;
+                            cachedArtwork = bitmap;
+                        }
                     } catch (CancellationException | ExecutionException e) {
                         DiagnosticsLog.log("NOTIF", "artwork load failed: " + e.getMessage());
+                        if (artworkUri != null
+                                && artworkUri.equals(cachedArtworkUri)
+                                && cachedArtwork != null) {
+                            builder.setLargeIcon(cachedArtwork);
+                        }
                     }
                 } else {
+                    if (artworkUri != null
+                            && artworkUri.equals(cachedArtworkUri)
+                            && cachedArtwork != null) {
+                        builder.setLargeIcon(cachedArtwork);
+                    }
                     pendingBitmapCallback = new OnBitmapLoadedFutureCallback(
                             DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
                             builder,
                             onNotificationChangedCallback,
                             mediaSession,
                             service,
+                            this,
+                            artworkUri,
                             metadata.title != null
                                     ? metadata.title.toString() : "");
                     Futures.addCallback(bitmapFuture, pendingBitmapCallback,
@@ -338,6 +374,9 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         private final MediaNotification.Provider.Callback onNotificationChangedCallback;
         private final MediaSession mediaSession;
         private final FlutePlaybackService service;
+        private final FluteNotificationProvider provider;
+        @Nullable
+        private final String artworkUri;
         private final String expectedTitle;
 
         private boolean discarded;
@@ -348,12 +387,16 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 MediaNotification.Provider.Callback onNotificationChangedCallback,
                 MediaSession mediaSession,
                 FlutePlaybackService service,
+                FluteNotificationProvider provider,
+                @Nullable String artworkUri,
                 String expectedTitle) {
             this.notificationId = notificationId;
             this.builder = builder;
             this.onNotificationChangedCallback = onNotificationChangedCallback;
             this.mediaSession = mediaSession;
             this.service = service;
+            this.provider = provider;
+            this.artworkUri = artworkUri;
             this.expectedTitle = expectedTitle == null ? "" : expectedTitle;
         }
 
@@ -390,6 +433,11 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 return;
             }
             if (!discarded) {
+                if (result != null && artworkUri != null
+                        && provider != null) {
+                    provider.cachedArtworkUri = artworkUri;
+                    provider.cachedArtwork = result;
+                }
                 builder.setLargeIcon(result);
                 Notification withArt = builder.build();
                 // Keep the service's foreground-hold copy current

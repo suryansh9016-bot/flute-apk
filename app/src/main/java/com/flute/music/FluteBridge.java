@@ -1864,9 +1864,37 @@ public class FluteBridge {
         }
         a.runOnUiThread(() -> {
             try {
-                JSONObject state = FlutePlaybackService.getCurrentStateJson();
                 JSONObject out = new JSONObject();
                 out.put("requestId", requestId);
+                // Night hunt (notification blink): in unified
+                // web-engine mode (YT fallback/downloaded audio in
+                // the WebView) getCurrentStateJson falls through
+                // to the queue-only branch — playing:false,
+                // loaded:false, position 0 — and the web's
+                // unlock/boot adopt then flipped a PLAYING web
+                // song to paused + native-owned and re-synced the
+                // queue over the live card. Web owns playback in
+                // this mode; there is nothing native to adopt.
+                // Answer empty (adopt returns false, boot resume
+                // still runs after a reload) and say why.
+                if (FlutePlaybackService.isWebEngineActive()) {
+                    out.put("playing", false);
+                    out.put("loaded", false);
+                    out.put("webEngine", true);
+                    out.put("videoId", "");
+                    out.put("instanceId", "");
+                    out.put("title", "");
+                    out.put("artist", "");
+                    out.put("artworkUrl", "");
+                    out.put("durationMs", 0);
+                    out.put("positionMs", 0);
+                    out.put("queue", new JSONArray());
+                    out.put("index", 0);
+                    callJs("window.__fluteNativeStateResult && window.__fluteNativeStateResult("
+                            + jsString(out.toString()) + ")");
+                    return;
+                }
+                JSONObject state = FlutePlaybackService.getCurrentStateJson();
                 if (state != null) {
                     out.put("playing", state.optBoolean("playing", false));
                     out.put("loaded", state.optBoolean("loaded", true));
@@ -1884,6 +1912,17 @@ public class FluteBridge {
                     // never reach the web.
                     if (state.has("queue")) out.put("queue", state.optJSONArray("queue"));
                     out.put("index", state.optInt("index", 0));
+                    // Stage 1 owner protocol echo: the service
+                    // provides these and the web reads
+                    // native.queueRevision as its next sync's base
+                    // — dropping them here left baseNativeRevision
+                    // stuck at 0, so every web sync looked
+                    // stale-based to native. Pass through verbatim.
+                    if (state.has("queueRevision")) out.put("queueRevision", state.optLong("queueRevision", 0));
+                    if (state.has("queueOwnerStage")) out.put("queueOwnerStage", state.optString("queueOwnerStage", ""));
+                    if (state.has("queueStage2Enabled")) out.put("queueStage2Enabled", state.optBoolean("queueStage2Enabled", false));
+                    if (state.has("queueStage2Active")) out.put("queueStage2Active", state.optBoolean("queueStage2Active", false));
+                    if (state.has("queueWebRevision")) out.put("queueWebRevision", state.optLong("queueWebRevision", 0));
                     out.put("supersededAtMs", state.optLong("supersededAtMs", 0));
                     out.put("supersededReason", state.optString("supersededReason", ""));
                 } else {
