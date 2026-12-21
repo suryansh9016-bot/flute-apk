@@ -211,7 +211,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     /** v1.8.12: the UA background downloads must use. The stream URL
      *  was extracted with NewPipe's Chrome UA, which is this same
-     *  string (StreamUrlCache), and YouTube's CDN 403s a mismatched
+     *  string (FluteStreamResolver.Cache), and YouTube's CDN 403s a mismatched
      *  UA — so the CacheWriter's upstream stamps DEFAULT_UA, exactly
      *  as the player does for a NewPipe track (no explicit UA is ever
      *  passed for those). */
@@ -2345,7 +2345,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     /**
      * v1.8.14: resolve one queue entry's stream URL exactly the way
-     * FluteBridge.resolveAudio does — StreamUrlCache first (8-min
+     * FluteBridge.resolveAudio does — FluteStreamResolver.Cache first (8-min
      * TTL, 3 for opus, keyed on the bare videoId), else NewPipe
      * extraction on its background pool (its callback fires on
      * the main thread). The
@@ -2374,12 +2374,12 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void resolveQueueStream(final String videoId,
-                                    final NewPipeAudio.AudioCallback cb) {
+                                    final FluteStreamResolver.AudioCallback cb) {
         resolveQueueStream(videoId, false, true, cb);
     }
 
     private void resolveQueueStream(final String videoId, boolean forceFresh, boolean urgent,
-                                    final NewPipeAudio.AudioCallback cb) {
+                                    final FluteStreamResolver.AudioCallback cb) {
         // Item 12: downloaded tracks advance from disk first —
         // before the stream-URL cache (which can hold a stale,
         // soon-403 URL) and before any network extraction.
@@ -2387,7 +2387,7 @@ public class FlutePlaybackService extends MediaSessionService {
         if (offline != null) {
             DiagnosticsLog.log("ENGINE", "advance from download cache for \""
                     + videoId + "\" — no extraction");
-            final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+            final FluteStreamResolver.AudioResult hit = new FluteStreamResolver.AudioResult();
             hit.url = offline;
             new android.os.Handler(android.os.Looper.getMainLooper())
                     .post(() -> cb.onResult(hit));
@@ -2395,19 +2395,19 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         // Urgent advance never gambles on an aged cached link;
         // the aged entry stays as last-resort fallback below.
-        StreamUrlCache.Entry agedFallback = null;
+        FluteStreamResolver.Cache.Entry agedFallback = null;
         if (forceFresh) {
             // Item 8 retry: never reuse the cached URL that just
             // failed / went stale — extract fresh.
-            StreamUrlCache.invalidate(videoId);
-            NewPipeAudio.markStreamFailed(videoId);
+            FluteStreamResolver.Cache.invalidate(videoId);
+            FluteStreamResolver.markStreamFailed(videoId);
         } else {
-            StreamUrlCache.Entry cached = urgent
-                    ? StreamUrlCache.getForUrgent(videoId)
-                    : StreamUrlCache.get(videoId);
+            FluteStreamResolver.Cache.Entry cached = urgent
+                    ? FluteStreamResolver.Cache.getForUrgent(videoId)
+                    : FluteStreamResolver.Cache.get(videoId);
             if (cached != null) {
                 DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
-                final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+                final FluteStreamResolver.AudioResult hit = new FluteStreamResolver.AudioResult();
                 hit.url = cached.url;
                 hit.bitrate = cached.bitrate;
                 hit.mimeType = cached.mimeType;
@@ -2423,16 +2423,16 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             if (urgent) {
-                agedFallback = StreamUrlCache.peek(videoId);
+                agedFallback = FluteStreamResolver.Cache.peek(videoId);
             }
         }
-        final StreamUrlCache.Entry fallback = agedFallback;
-        NewPipeAudio.extractAudio(videoId, result -> {
+        final FluteStreamResolver.Cache.Entry fallback = agedFallback;
+        FluteStreamResolver.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
                 // putResult, not put (extraction audit 2026-12-19):
                 // a joined/late extraction keeps its real mint
                 // age instead of resetting the URL age clock.
-                StreamUrlCache.putResult(videoId, result);
+                FluteStreamResolver.Cache.putResult(videoId, result);
                 cb.onResult(result);
                 return;
             }
@@ -2441,12 +2441,12 @@ public class FlutePlaybackService extends MediaSessionService {
             // lands in the 2004 in-place retry). Never first.
             if (fallback != null
                     && !fallback.isExpired(System.currentTimeMillis())
-                    && !NewPipeAudio.isFormatDead(videoId,
+                    && !FluteStreamResolver.isFormatDead(videoId,
                             fallback.formatClass)) {
                 DiagnosticsLog.log("ENGINE", "fresh extraction failed for \""
                         + videoId + "\" — aged cached link as last resort");
-                final NewPipeAudio.AudioResult hit =
-                        new NewPipeAudio.AudioResult();
+                final FluteStreamResolver.AudioResult hit =
+                        new FluteStreamResolver.AudioResult();
                 hit.url = fallback.url;
                 hit.bitrate = fallback.bitrate;
                 hit.mimeType = fallback.mimeType;
@@ -2473,14 +2473,14 @@ public class FlutePlaybackService extends MediaSessionService {
      *  mint); cache it for the timeline resolver.
      *  Returns true when the result now carries the alternate. */
     private boolean swapResultToLiveAlternate(
-            String videoId, NewPipeAudio.AudioResult result, String why) {
+            String videoId, FluteStreamResolver.AudioResult result, String why) {
         try {
             if (result == null || result.alternateUrl == null
                     || result.alternateUrl.isEmpty()
                     || result.alternateFormatClass == null
                     || result.alternateFormatClass.isEmpty()
                     || result.alternateFormatClass.equals(result.formatClass)
-                    || NewPipeAudio.isFormatDeadForVideo(
+                    || FluteStreamResolver.isFormatDeadForVideo(
                             videoId, result.alternateFormatClass)) {
                 return false;
             }
@@ -2495,10 +2495,10 @@ public class FlutePlaybackService extends MediaSessionService {
             result.formatName = result.alternateFormatName;
             result.formatClass = result.alternateFormatClass;
             result.itag = result.alternateItag;
-            NewPipeAudio.noteChosenFormat(videoId, result.formatClass);
+            FluteStreamResolver.noteChosenFormat(videoId, result.formatClass);
             // Alternate shares the extraction's mintedAtMs, so
             // putResult caches its real age, not swap time.
-            StreamUrlCache.putResult(videoId, result);
+            FluteStreamResolver.Cache.putResult(videoId, result);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -2787,7 +2787,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private void onAdvanceResolved(final JSONObject entry, final int playableIndex,
                                    final int step, final int skipsLeft,
                                    final boolean retriedFresh, final long gen,
-                                   NewPipeAudio.AudioResult result,
+                                   FluteStreamResolver.AudioResult result,
                                    final long startPositionMs) {
         final String videoId = entry.optString("videoId", "");
         final String instanceId = entry.optString("instanceId", "");
@@ -3281,13 +3281,13 @@ public class FlutePlaybackService extends MediaSessionService {
      *  lands on the main thread, so the latch cannot deadlock
      *  unless this is called FROM the main thread — guarded.
      *  One fresh retry mirrors onAdvanceResolved. */
-    private NewPipeAudio.AudioResult resolveQueueStreamSync(
+    private FluteStreamResolver.AudioResult resolveQueueStreamSync(
             String videoId) throws IOException {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw new IOException(
                     "timeline resolver called on main thread");
         }
-        NewPipeAudio.AudioResult result = resolveQueueStreamOnce(
+        FluteStreamResolver.AudioResult result = resolveQueueStreamOnce(
                 videoId, false);
         if (result == null || result.url == null
                 || result.url.isEmpty()) {
@@ -3295,7 +3295,7 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         if (result != null && result.url != null
                 && !result.url.isEmpty()
-                && NewPipeAudio.isFormatDeadForVideo(
+                && FluteStreamResolver.isFormatDeadForVideo(
                         videoId, result.formatClass)) {
             swapResultToLiveAlternate(videoId, result,
                     "timeline resolver");
@@ -3309,12 +3309,12 @@ public class FlutePlaybackService extends MediaSessionService {
         return result;
     }
 
-    private NewPipeAudio.AudioResult resolveQueueStreamOnce(
+    private FluteStreamResolver.AudioResult resolveQueueStreamOnce(
             String videoId, boolean forceFresh) throws IOException {
         CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<NewPipeAudio.AudioResult> ref =
+        AtomicReference<FluteStreamResolver.AudioResult> ref =
                 new AtomicReference<>();
-        NewPipeAudio.AudioCallback cb = result -> {
+        FluteStreamResolver.AudioCallback cb = result -> {
             ref.set(result);
             latch.countDown();
         };
@@ -3373,7 +3373,7 @@ public class FlutePlaybackService extends MediaSessionService {
             throw new IOException(
                     "flute queue placeholder has no stream");
         }
-        NewPipeAudio.AudioResult result =
+        FluteStreamResolver.AudioResult result =
                 resolveQueueStreamSync(videoId);
         // 403 diagnostic (2026-12-21, Claude patch 6): src/ua/c/pot
         // of the exact stream ExoPlayer is about to fetch — never
@@ -3383,7 +3383,7 @@ public class FlutePlaybackService extends MediaSessionService {
             String ua = uaOf(result);
             String diag = "stream resolved \"" + videoId
                     + "\" src=" + (result.source == null || result.source.isEmpty()
-                            ? "NewPipe" : result.source)
+                            ? "InnerTube" : result.source)
                     + " ua=" + (ua.startsWith("Mozilla") ? "chrome"
                             : ua.split("/")[0])
                     + " c=" + u.getQueryParameter("c")
@@ -4802,13 +4802,13 @@ public class FlutePlaybackService extends MediaSessionService {
                     // stream format — only a streamed READY clears.
                     if (downloadedUrl(videoIdOf(readyNow.mediaId)) == null) {
                         String readyClass =
-                                NewPipeAudio.formatClassOfUrl(readyUrl);
+                                FluteStreamResolver.formatClassOfUrl(readyUrl);
                         if (readyClass.isEmpty()) {
                             String resolved = sResolvedFormatByVideoId
                                     .get(videoIdOf(readyNow.mediaId));
                             if (resolved != null) readyClass = resolved;
                         }
-                        NewPipeAudio.markStreamSucceeded(
+                        FluteStreamResolver.markStreamSucceeded(
                                 videoIdOf(readyNow.mediaId), readyClass);
                     }
                 }
@@ -6181,7 +6181,7 @@ public class FlutePlaybackService extends MediaSessionService {
             String failedUrl = failedItem.localConfiguration != null
                     && failedItem.localConfiguration.uri != null
                     ? failedItem.localConfiguration.uri.toString() : "";
-            String failedClass = NewPipeAudio.formatClassOfUrl(failedUrl);
+            String failedClass = FluteStreamResolver.formatClassOfUrl(failedUrl);
             if (failedClass.isEmpty()) {
                 String resolved = sResolvedFormatByVideoId.get(vid);
                 if (resolved != null) failedClass = resolved;
@@ -6192,7 +6192,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // re-resolve may have replaced the entry with the
                 // other format — marking/purging that class on a
                 // guess punished a format that never failed.
-                StreamUrlCache.Entry cached = StreamUrlCache.peek(vid);
+                FluteStreamResolver.Cache.Entry cached = FluteStreamResolver.Cache.peek(vid);
                 if (cached != null
                         && Uri.parse(cached.url).toString()
                                 .equals(failedUrl)) {
@@ -6204,7 +6204,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // infer per-video-only from last-chosen; an inferred
             // class must never purge cache/window by format.
             boolean explicitClass = !failedClass.isEmpty();
-            String marked = NewPipeAudio.markStreamFailed(vid, failedClass, true);
+            String marked = FluteStreamResolver.markStreamFailed(vid, failedClass);
             // For the plain [PLAY] READY line's reason.
             if (sRecent403AtMs.size() > 128) {
                 long pruneNow = System.currentTimeMillis();
@@ -6212,9 +6212,8 @@ public class FlutePlaybackService extends MediaSessionService {
                         e -> pruneNow - e.getValue() >= RECENT_403_WINDOW_MS);
             }
             sRecent403AtMs.put(vid, System.currentTimeMillis());
-            StreamUrlCache.invalidate(vid);
-            int purgedCache = explicitClass
-                    ? StreamUrlCache.invalidateFormat(marked) : 0;
+            FluteStreamResolver.Cache.invalidate(vid);
+            int purgedCache = 0; // one-place: no global format purge
             int purgedWindow = 0;
             long now = System.currentTimeMillis();
             long[] incident = sErrorRetryIncident.get(vid);
@@ -6262,8 +6261,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // here with a stream URL, so no offline path changes.
             // Check download BEFORE taking: take is one-shot and
             // destroys the stash even when we then refuse it.
-            NewPipeAudio.AudioResult alt = downloadedUrl(vid) == null
-                    ? NewPipeAudio.takeFreshAlternate(vid, marked) : null;
+            FluteStreamResolver.AudioResult alt = null; // stash deleted: re-extract below
             if (alt != null) {
                 MediaItem current = player.getCurrentMediaItem();
                 if (current != null && failedMediaId.equals(current.mediaId)) {
@@ -6271,8 +6269,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     // alt.mintedAtMs = first extraction's mint:
                     // an alternate swapped in minutes later is
                     // that old, not fresh (audit 2026-12-19).
-                    StreamUrlCache.putResult(vid, alt);
-                    NewPipeAudio.noteChosenFormat(vid, alt.formatClass);
+                    FluteStreamResolver.Cache.putResult(vid, alt);
+                    FluteStreamResolver.noteChosenFormat(vid, alt.formatClass);
                     currentUserAgent = uaOf(alt);
                     putUa(failedMediaId, uaOf(alt));
                     // Timeline item keeps its flute-queue:// URI;
@@ -6323,7 +6321,7 @@ public class FlutePlaybackService extends MediaSessionService {
             mainHandler.removeCallbacks(errorRetryTimeoutRunnable);
             mainHandler.postDelayed(errorRetryTimeoutRunnable,
                     ERROR_RETRY_TIMEOUT_MS);
-            NewPipeAudio.extractAudio(vid, result -> {
+            FluteStreamResolver.extractAudio(vid, result -> {
                 if (gen != sErrorRetryGen.get()) {
                     // Superseded (explicit play/advance, newer
                     // retry, timeout): never land, never clear
@@ -6373,7 +6371,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (result.formatClass != null
                             && !result.formatClass.isEmpty()
                             && (result.formatClass.equals(failedClass)
-                                || NewPipeAudio.isFormatDeadForVideo(
+                                || FluteStreamResolver.isFormatDeadForVideo(
                                         vid, result.formatClass))
                             && downloadedUrl(vid) == null) {
                         swapResultToLiveAlternate(vid, result,
@@ -6399,7 +6397,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // path decides, no silent dead-end.
                     if (result.formatClass != null
                             && !result.formatClass.isEmpty()
-                            && NewPipeAudio.isFormatDead(vid,
+                            && FluteStreamResolver.isFormatDead(vid,
                                     result.formatClass)) {
                         DiagnosticsLog.log("RECONNECT", "2004 retry fresh "
                                 + result.formatClass + " for \"" + vid
@@ -6414,7 +6412,7 @@ public class FlutePlaybackService extends MediaSessionService {
                                     + (result.durationSec * 1000) + ", '" + vid + "')");
                         }
                     }
-                    StreamUrlCache.putResult(vid, result);
+                    FluteStreamResolver.Cache.putResult(vid, result);
                     currentUserAgent = uaOf(result);
                     putUa(failedMediaId, uaOf(result));
                     int index = player.getCurrentMediaItemIndex();
@@ -6559,15 +6557,15 @@ public class FlutePlaybackService extends MediaSessionService {
             String errUrl = errItem != null && errItem.localConfiguration != null
                     && errItem.localConfiguration.uri != null
                     ? errItem.localConfiguration.uri.toString() : "";
-            String errFormat = NewPipeAudio.formatClassOfUrl(errUrl);
+            String errFormat = FluteStreamResolver.formatClassOfUrl(errUrl);
             if (errFormat.isEmpty()) {
                 String resolved = sResolvedFormatByVideoId
                         .get(videoIdOf(errVid));
                 if (resolved != null) errFormat = resolved;
             }
             if (errFormat.isEmpty()) {
-                StreamUrlCache.Entry cachedErr =
-                        StreamUrlCache.peek(videoIdOf(errVid));
+                FluteStreamResolver.Cache.Entry cachedErr =
+                        FluteStreamResolver.Cache.peek(videoIdOf(errVid));
                 if (cachedErr != null) errFormat = cachedErr.formatClass;
             }
             long[] errIncident = sErrorRetryIncident.get(videoIdOf(errVid));
@@ -7063,7 +7061,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         String intentUrl = intent.getStringExtra(EXTRA_URL);
                         if (queueMatch >= 0 && intentUrl != null
                                 && !intentUrl.isEmpty()) {
-                            StreamUrlCache.putAt(
+                            FluteStreamResolver.Cache.putAt(
                                     videoIdOf(item.mediaId), intentUrl,
                                     0, "", "",
                                     System.currentTimeMillis(), 0, 0,
@@ -7387,7 +7385,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
     /** UA a resolved result must be played with: its own fetch UA
      *  (InnerTube fast path), else the NewPipe/download default. */
-    private static String uaOf(NewPipeAudio.AudioResult result) {
+    private static String uaOf(FluteStreamResolver.AudioResult result) {
         return result != null && result.userAgent != null
                 && !result.userAgent.isEmpty()
                 ? result.userAgent : DEFAULT_UA;

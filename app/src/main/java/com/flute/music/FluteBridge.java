@@ -523,21 +523,21 @@ public class FluteBridge {
      *  result (no network, no extraction); on a miss it extracts
      *  and stores the result for the next 15 minutes. The callback
      *  always runs on the main thread, exactly like
-     *  NewPipeAudio.extractAudio's own contract. */
-    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb) {
+     *  FluteStreamResolver.extractAudio's own contract. */
+    private void resolveAudio(final String videoId, final FluteStreamResolver.AudioCallback cb) {
         resolveAudio(videoId, cb, true);
     }
 
-    private void resolveAudioBg(final String videoId, final NewPipeAudio.AudioCallback cb) {
+    private void resolveAudioBg(final String videoId, final FluteStreamResolver.AudioCallback cb) {
         resolveAudio(videoId, cb, false);
     }
 
-    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
+    private void resolveAudio(final String videoId, final FluteStreamResolver.AudioCallback cb,
                               boolean urgent) {
         resolveAudio(videoId, cb, urgent, 0, false);
     }
 
-    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
+    private void resolveAudio(final String videoId, final FluteStreamResolver.AudioCallback cb,
                               boolean urgent, int deferrals) {
         resolveAudio(videoId, cb, urgent, deferrals, false);
     }
@@ -552,7 +552,7 @@ public class FluteBridge {
      *  last-resort fallback if the refresh extraction fails.
      *  Neighbour resolves keep the full-TTL hit exactly as
      *  before (the service's fresh-link tick owns their age). */
-    private void resolveAudio(final String videoId, final NewPipeAudio.AudioCallback cb,
+    private void resolveAudio(final String videoId, final FluteStreamResolver.AudioCallback cb,
                               boolean urgent, int deferrals,
                               boolean refreshStaleForPrefetch) {
         // Audit fix (item 12): a fully-downloaded track resolves
@@ -567,9 +567,9 @@ public class FluteBridge {
                         && FluteAudioCache.isFullyCached(appCtx, videoId, dl.bytes)) {
                     DiagnosticsLog.log("ENGINE", "download cache hit for \"" + videoId
                             + "\" — no extraction");
-                    final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+                    final FluteStreamResolver.AudioResult hit = new FluteStreamResolver.AudioResult();
                     hit.url = dl.url;
-                    hit.formatClass = NewPipeAudio.formatClassOfUrl(dl.url);
+                    hit.formatClass = FluteStreamResolver.formatClassOfUrl(dl.url);
                     mainHandler.post(() -> cb.onResult(hit));
                     return;
                 }
@@ -584,9 +584,9 @@ public class FluteBridge {
         // resolve (full TTL) and as a last-resort fallback below
         // if the fresh extraction fails. Background neighbour
         // resolve keeps the full TTL exactly as before.
-        StreamUrlCache.Entry cached = urgent
-                ? StreamUrlCache.getForUrgent(videoId)
-                : StreamUrlCache.get(videoId);
+        FluteStreamResolver.Cache.Entry cached = urgent
+                ? FluteStreamResolver.Cache.getForUrgent(videoId)
+                : FluteStreamResolver.Cache.get(videoId);
         if (cached != null && refreshStaleForPrefetch
                 && cached.isStaleForPrefetch(System.currentTimeMillis())) {
             DiagnosticsLog.log("ENGINE", "search prefetch refreshing stale cached link for \""
@@ -597,7 +597,7 @@ public class FluteBridge {
         }
         if (cached != null) {
             DiagnosticsLog.log("ENGINE", "stream URL cache hit for \"" + videoId + "\"");
-            final NewPipeAudio.AudioResult hit = new NewPipeAudio.AudioResult();
+            final FluteStreamResolver.AudioResult hit = new FluteStreamResolver.AudioResult();
             hit.url = cached.url;
             hit.bitrate = cached.bitrate;
             hit.mimeType = cached.mimeType;
@@ -619,9 +619,9 @@ public class FluteBridge {
         // still inside TTL with a live format: only a fallback.
         // Same for a prefetch refresh: if the refresh extraction
         // fails, the aged link is still better than nothing.
-        final StreamUrlCache.Entry agedFallback = (urgent
+        final FluteStreamResolver.Cache.Entry agedFallback = (urgent
                 || refreshStaleForPrefetch)
-                ? StreamUrlCache.peek(videoId) : null;
+                ? FluteStreamResolver.Cache.peek(videoId) : null;
         // Load-path fix (2026-12-16): background neighbour
         // extraction must not compete with the tapped song still
         // buffering (log 20:28:16-18). Cache/download hits above
@@ -645,12 +645,12 @@ public class FluteBridge {
     }
 
     private void extractAndCache(final String videoId,
-                                 final NewPipeAudio.AudioCallback cb,
+                                 final FluteStreamResolver.AudioCallback cb,
                                  boolean urgent,
-                                 final StreamUrlCache.Entry agedFallback) {
-        NewPipeAudio.extractAudio(videoId, result -> {
+                                 final FluteStreamResolver.Cache.Entry agedFallback) {
+        FluteStreamResolver.extractAudio(videoId, result -> {
             if (result.url != null && !result.url.isEmpty()) {
-                StreamUrlCache.putResult(videoId, result);
+                FluteStreamResolver.Cache.putResult(videoId, result);
                 cb.onResult(result);
                 return;
             }
@@ -660,12 +660,12 @@ public class FluteBridge {
             // still owns recovery. Never served first any more.
             if (agedFallback != null
                     && !agedFallback.isExpired(System.currentTimeMillis())
-                    && !NewPipeAudio.isFormatDead(videoId,
+                    && !FluteStreamResolver.isFormatDead(videoId,
                             agedFallback.formatClass)) {
                 DiagnosticsLog.log("ENGINE", "fresh extraction failed for \""
                         + videoId + "\" — aged cached link as last resort");
-                final NewPipeAudio.AudioResult hit =
-                        new NewPipeAudio.AudioResult();
+                final FluteStreamResolver.AudioResult hit =
+                        new FluteStreamResolver.AudioResult();
                 hit.url = agedFallback.url;
                 hit.bitrate = agedFallback.bitrate;
                 hit.mimeType = agedFallback.mimeType;
@@ -722,7 +722,7 @@ public class FluteBridge {
                 out.put("requestId", requestId);
                 if (result.url != null && !result.url.isEmpty()) {
                     out.put("ok", true);
-                    out.put("backend", "NewPipe");
+                    out.put("backend", "InnerTube");
                     out.put("bitrate", result.bitrate);
                     out.put("mimeType", result.mimeType == null ? "" : result.mimeType);
                     out.put("format", result.formatName == null ? "" : result.formatName);
@@ -740,7 +740,7 @@ public class FluteBridge {
                             : Math.max(0, durationMs);
                     out.put("durationMs", knownDurationMs);
                     DiagnosticsLog.log("ENGINE", (result.source != null
-                            && !result.source.isEmpty() ? result.source : "NewPipe")
+                            && !result.source.isEmpty() ? result.source : "InnerTube")
                             + " OK: " + (result.formatName == null ? "" : result.formatName)
                             + " bitrate=" + result.bitrate
                             + " track=" + (result.audioTrackName == null ? "" : result.audioTrackName)
@@ -756,7 +756,7 @@ public class FluteBridge {
                 } else {
                     out.put("ok", false);
                     out.put("error", result.error == null ? "extraction failed" : result.error);
-                    DiagnosticsLog.log("ENGINE", "NewPipe FAILED: " + (result.error == null ? "extraction failed" : result.error) + " — falling back to YT.Player");
+                    DiagnosticsLog.log("ENGINE", "InnerTube FAILED: " + (result.error == null ? "extraction failed" : result.error) + " — falling back to YT.Player");
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
                 }
@@ -770,7 +770,7 @@ public class FluteBridge {
      *  the full NewPipe extraction AFTER the tap, then buffering.
      *  The web now asks for the top search results' stream URLs
      *  while the user is still reading the list; resolveAudioBg
-     *  stores them in StreamUrlCache, so the tap is a cache hit
+     *  stores them in FluteStreamResolver.Cache, so the tap is a cache hit
      *  and only buffering remains. Cache-only: no playback, no
      *  queue/window slot, no notification/session touch. A tap
      *  during the prefetch joins the same in-flight extraction

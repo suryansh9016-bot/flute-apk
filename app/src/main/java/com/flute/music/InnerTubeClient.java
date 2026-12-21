@@ -257,7 +257,7 @@ public class InnerTubeClient {
          *  MUST send this same UA, or YouTube's CDN rejects it with 403
          *  (ExoPlayer code 2004). */
         public String userAgent = "";
-        /** Fast-path parity with NewPipeAudio.AudioResult: best
+        /** Fast-path parity with FluteStreamResolver.AudioResult: best
          *  other-format stream from the SAME /player response, so a
          *  2004 can swap instantly instead of re-extracting. */
         public String alternateUrl = "";
@@ -432,77 +432,17 @@ public class InnerTubeClient {
     private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
-    // Per-client player cooldown (2026-12-21, Claude patch 1):
-    // network trouble never counts; a real block (HTTP 403/429
-    // from /player) cools the client 60s; other failures only
-    // count when 3 DIFFERENT videos fail inside 2 minutes, then
-    // 45s. Lifecycle: ON as above; OFF on that profile's next
-    // playable direct-audio success or expiry. Other profiles
-    // keep trying; NewPipe remains the same-task fallback.
-    private static final long CLIENT_BLOCK_COOLDOWN_MS = 60 * 1000;
-    private static final long CLIENT_SOFT_COOLDOWN_MS = 45 * 1000;
-    private static final int CLIENT_DISTINCT_VIDEO_THRESHOLD = 3;
-    private static final long CLIENT_FAILURE_WINDOW_MS = 2 * 60 * 1000;
-    private static final java.util.Map<String, Long> CLIENT_COOLDOWN_UNTIL =
-            new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.Map<String, java.util.Map<String, Long>> CLIENT_VIDEO_FAILS =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
-    private static synchronized long clientCooldownRemainingMs(ClientDef c) {
-        Long until = CLIENT_COOLDOWN_UNTIL.get(c.name);
-        if (until == null) return 0;
-        long remaining = until - System.currentTimeMillis();
-        if (remaining <= 0) {
-            CLIENT_COOLDOWN_UNTIL.remove(c.name);
-            return 0;
-        }
-        return remaining;
-    }
-
-    private static synchronized void noteClientSuccess(ClientDef c) {
-        CLIENT_COOLDOWN_UNTIL.remove(c.name);
-        CLIENT_VIDEO_FAILS.remove(c.name);
-    }
-
-    private static boolean isNetworkTrouble(String r) {
-        return r.contains("timeout") || r.contains("timed out")
-                || r.contains("deadline") || r.contains("budget")
-                || r.contains("unable to resolve") || r.contains("unreachable")
-                || r.contains("failed to connect");
-    }
-
-    private static synchronized void noteClientFailure(ClientDef c,
-                                                       String videoId,
-                                                       String reason) {
-        String r = reason == null ? ""
-                : reason.toLowerCase(java.util.Locale.ROOT);
-        if (isNetworkTrouble(r)) {
-            DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
-                    + " network trouble (" + reason + ") — not counted");
-            return;
-        }
-        long now = System.currentTimeMillis();
-        boolean blocked = r.contains("http 403") || r.contains("http 429");
-        if (!blocked) {
-            java.util.Map<String, Long> m = CLIENT_VIDEO_FAILS
-                    .computeIfAbsent(c.name,
-                            k -> new java.util.concurrent.ConcurrentHashMap<>());
-            m.values().removeIf(t -> now - t > CLIENT_FAILURE_WINDOW_MS);
-            m.put(videoId == null ? "?" : videoId, now);
-            if (m.size() < CLIENT_DISTINCT_VIDEO_THRESHOLD) {
-                DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
-                        + " per-video failure for \"" + videoId + "\" ("
-                        + reason + ") — " + m.size() + "/"
-                        + CLIENT_DISTINCT_VIDEO_THRESHOLD + " videos");
-                return;
-            }
-            m.clear();
-        }
-        long ms = blocked ? CLIENT_BLOCK_COOLDOWN_MS : CLIENT_SOFT_COOLDOWN_MS;
-        CLIENT_COOLDOWN_UNTIL.put(c.name, now + ms);
-        DiagnosticsLog.log("ENGINE", "InnerTube client " + c.name
-                + " cooled down " + (ms / 1000) + "s (" + reason
-                + ") — other clients still allowed");
+    // One-place engine (2026-12-21): NO client cooldown machinery.
+    // RiMusic shape — every resolve tries the player clients in
+    // order, a failure is logged with its exact reason and the
+    // next client (then the engine reports failure) runs in
+    // the same request. A client is never benched for later songs.
+    private static void noteClientFailure(ClientDef c,
+                                          String videoId,
+                                          String reason) {
+        DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                + " failed for \"" + videoId + "\" (" + reason
+                + ") — next client/fallback, no cooldown");
     }
 
     // ------------------------------------------------------------------
@@ -1064,12 +1004,6 @@ public class InnerTubeClient {
             StreamResult best = null;
             String lastErr = "";
             for (ClientDef c : PLAYER_CLIENTS) {
-                long cooldownMs = clientCooldownRemainingMs(c);
-                if (cooldownMs > 0) {
-                    lastErr = c.name + ": cooling down "
-                            + ((cooldownMs + 999) / 1000) + "s";
-                    continue;
-                }
                 if (System.currentTimeMillis() - start > PLAYER_DEADLINE_MS) {
                     lastErr = "deadline " + PLAYER_DEADLINE_MS + "ms exceeded";
                     break;
@@ -1104,7 +1038,6 @@ public class InnerTubeClient {
                                 || r.playabilityStatus.isEmpty()
                                 || "OK".equals(r.playabilityStatus);
                         if (playable) {
-                            noteClientSuccess(c);
                             best = r;
                             break;
                         }
@@ -1145,8 +1078,8 @@ public class InnerTubeClient {
      *  skipping only a profile in its own cooldown. Each early
      *  profile is capped so a slow first answer cannot consume
      *  the whole urgent budget. Returns null on any failure
-     *  so the caller falls back to NewPipe extraction unchanged.
-     *  preferClass is NewPipeAudio's format-health decision
+     *  so the caller reports resolve failure.
+     *  preferClass is the resolver's format decision
      *  ("" = default opus-first); it is honoured exactly, including
      *  the urgent fresh-mint rule that ignores GLOBAL dead marks. */
     public StreamResult getStreamFastSync(String videoId,
@@ -1157,14 +1090,6 @@ public class InnerTubeClient {
         String lastErr = "";
         for (int i = 0; i < ladder.length; i++) {
             ClientDef c = ladder[i];
-            long cooldownMs = clientCooldownRemainingMs(c);
-            if (cooldownMs > 0) {
-                lastErr = c.name + ": cooling down "
-                        + ((cooldownMs + 999) / 1000) + "s";
-                DiagnosticsLog.log("ENGINE", "InnerTube fast skip "
-                        + lastErr + " — trying next client");
-                continue;
-            }
             long remaining = deadlineMs - (System.currentTimeMillis() - start);
             if (remaining < 250) break;
             // Reserve a usable slice for the next profile; the
@@ -1206,7 +1131,6 @@ public class InnerTubeClient {
                         && (r.itag == 251 || r.itag == 140)
                         && !r.sabrOnly && !r.cipherOnly;
                 if (playable && directAudio) {
-                    noteClientSuccess(c);
                     return r;
                 }
                 lastErr = c.name + ": " + r.playabilityStatus
@@ -1225,7 +1149,7 @@ public class InnerTubeClient {
         DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
                 + videoId + "\" (" + lastErr + ") in "
                 + (System.currentTimeMillis() - start)
-                + "ms — NewPipe fallback");
+                + "ms");
         return null;
     }
 
@@ -1459,7 +1383,7 @@ public class InnerTubeClient {
 
     /** Audio-only format preference: opus 251, aac 140, then bitrate. */
     /** v1.8.9: tier for InnerTube adaptive audio formats — the same
-     *  rule as NewPipeAudio.audioTrackTier on the live path. This is
+     *  rule as FluteStreamResolver.audioTrackTier on the live path. This is
      *  the legacy path (innerTubePlay / innerTubeStreamUrl — currently uncalled by the web, which plays
      *  through playNativeTrack/NewPipe), fixed for the same bug class:
      *  the old formatRank/bitrate sort let a higher-bitrate AI-dubbed
@@ -1502,7 +1426,7 @@ public class InnerTubeClient {
     }
 
     /** preferClass null = legacy getStream ranking (dead-format
-     *  aware). Non-null (fast path) = NewPipeAudio already decided
+     *  aware). Non-null (fast path) = FluteStreamResolver already decided
      *  from format health; honour it exactly and do NOT re-apply
      *  the global dead marks the urgent fresh-mint rule ignores. */
     static StreamResult parsePlayer(JSONObject res, String clientName,
@@ -1577,9 +1501,9 @@ public class InnerTubeClient {
                     // the opus shape that just 2004'd (per-video /
                     // global dead window) and burn the in-place
                     // retry budget on a known-dead format.
-                    String ca = NewPipeAudio.formatClassOf(a.optInt("itag", 0),
+                    String ca = FluteStreamResolver.formatClassOf(a.optInt("itag", 0),
                             a.optString("mimeType", ""), "");
-                    String cb2 = NewPipeAudio.formatClassOf(b.optInt("itag", 0),
+                    String cb2 = FluteStreamResolver.formatClassOf(b.optInt("itag", 0),
                             b.optString("mimeType", ""), "");
                     if (preferClass != null) {
                         if (!preferClass.isEmpty()) {
@@ -1594,18 +1518,18 @@ public class InnerTubeClient {
                         if (ra2 != rb2) return Integer.compare(ra2, rb2);
                         return Long.compare(b.optLong("bitrate", 0), a.optLong("bitrate", 0));
                     }
-                    boolean da = NewPipeAudio.isFormatDead(videoId, ca);
-                    boolean db = NewPipeAudio.isFormatDead(videoId, cb2);
+                    boolean da = FluteStreamResolver.isFormatDead(videoId, ca);
+                    boolean db = FluteStreamResolver.isFormatDead(videoId, cb2);
                     if (da != db) return da ? 1 : -1;
                     // Both dead (extraction audit 2026-12-19): this
                     // fresh mint is the last native try and may sit
                     // in the cache — m4a ages better there
-                    // (same rule as NewPipeAudio background
+                    // (same rule as FluteStreamResolver background
                     // both-dead), instead of default ranking
                     // re-picking opus.
                     if (da && db) {
-                        boolean aM4a = NewPipeAudio.FORMAT_M4A.equals(ca);
-                        boolean bM4a = NewPipeAudio.FORMAT_M4A.equals(cb2);
+                        boolean aM4a = FluteStreamResolver.FORMAT_M4A.equals(ca);
+                        boolean bM4a = FluteStreamResolver.FORMAT_M4A.equals(cb2);
                         if (aM4a != bM4a) return aM4a ? -1 : 1;
                     }
                     int ra = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
@@ -1625,13 +1549,13 @@ public class InnerTubeClient {
             } catch (Throwable ignored) {}
             // Alternate other-format stream, same response (2004
             // instant swap parity with NewPipe extraction). Same
-            // audio-track tier rule as NewPipeAudio: untagged (1)
+            // audio-track tier rule as FluteStreamResolver: untagged (1)
             // matches anything, a dub never becomes the alternate
             // for an original best.
-            String bestClass = NewPipeAudio.formatClassOf(
+            String bestClass = FluteStreamResolver.formatClassOf(
                     r.itag, r.mimeType, "");
             for (JSONObject f : audio) {
-                String cls = NewPipeAudio.formatClassOf(
+                String cls = FluteStreamResolver.formatClassOf(
                         f.optInt("itag", 0), f.optString("mimeType", ""), "");
                 if (cls.isEmpty() || cls.equals(bestClass)) continue;
                 int tierF = audioTrackTier(f);
