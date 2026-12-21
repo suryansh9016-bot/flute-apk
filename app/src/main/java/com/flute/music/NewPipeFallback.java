@@ -65,8 +65,8 @@ final class NewPipeFallback {
                         + videoId + "\": " + out.error);
                 return out;
             }
-            DiagnosticsLog.log("ENGINE", "NewPipeExtractor v0.27.1 fallback running for \""
-                    + videoId + "\" (InnerTube clients failed)");
+            DiagnosticsLog.log("ENGINE", "NewPipeExtractor v0.27.1 running for \""
+                    + videoId + "\" (urgent race / fallback)");
             StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube,
                     "https://www.youtube.com/watch?v=" + videoId);
             try {

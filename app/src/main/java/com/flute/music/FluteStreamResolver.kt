@@ -3,7 +3,9 @@ package com.flute.music
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ThreadPoolExecutor
@@ -31,6 +33,12 @@ object FluteStreamResolver {
     const val FORMAT_M4A = "m4a"
 
     private const val DEADLINE_MS = 4_000L
+    // Dono InnerTube client haal me fail hue hon to agli baar unhe
+    // sirf chhota probe budget milta hai — NewPipe race me pehle
+    // shuru ho jata hai. Success milte hi poora budget wapas.
+    private const val DEGRADED_DEADLINE_MS = 1_200L
+    private const val DEGRADED_WINDOW_MS = 10 * 60 * 1000L
+    private const val RACE_WAIT_MS = 15_000L
     private const val FAILED_FORMAT_MS = 30 * 60 * 1000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = InnerTubeClient()
@@ -42,6 +50,13 @@ object FluteStreamResolver {
     // skipped songs do not extract behind the tapped one.
     private val urgentExecutor = Executors.newFixedThreadPool(2) as ThreadPoolExecutor
     private val backgroundExecutor = Executors.newFixedThreadPool(2) as ThreadPoolExecutor
+    // Urgent race lanes: InnerTube aur NewPipe saath daudte hain,
+    // pehla success jeet-ta hai. Haarnewala HTTP apne aap khatam
+    // hota hai, uska result phenk diya jata hai (stash/format
+    // sirf winner ka lagta hai).
+    private val raceExecutor = Executors.newCachedThreadPool()
+    @Volatile private var innerTubeBothFailedAtMs = 0L
+    @Volatile private var innerTubeOkAtMs = 0L
 
     private class InFlight(val videoId: String, val urgent: Boolean) {
         val waiters = ArrayList<AudioCallback>()
@@ -276,31 +291,26 @@ object FluteStreamResolver {
         mine.future = (if (urgent) urgentExecutor else backgroundExecutor).submit(task)
     }
 
-    private fun resolve(videoId: String, urgent: Boolean, started: Long): AudioResult {
-        val opusFailed = isFormatDeadForVideo(videoId, FORMAT_OPUS)
-        val m4aFailed = isFormatDeadForVideo(videoId, FORMAT_M4A)
-        val prefer = when {
-            opusFailed && !m4aFailed -> FORMAT_M4A
-            m4aFailed && !opusFailed -> FORMAT_OPUS
-            !urgent -> FORMAT_M4A
-            else -> ""
-        }
-        val fast = client.getStreamFastSync(videoId, prefer, DEADLINE_MS)
-        val out = AudioResult()
+    private fun innerTubeDeadlineMs(): Long {
+        val failedAt = innerTubeBothFailedAtMs
+        val okAt = innerTubeOkAtMs
+        val degraded = failedAt > 0 && failedAt > okAt &&
+            System.currentTimeMillis() - failedAt < DEGRADED_WINDOW_MS
+        return if (degraded) DEGRADED_DEADLINE_MS else DEADLINE_MS
+    }
+
+    /** InnerTube leg. Success par AudioResult, fail par null
+     *  (health stamp lag jata hai taaki agli baar probe budget
+     *  chhota ho). Stash/noteChosen yahan NAHI — sirf winner ka. */
+    private fun innerTubeAudio(videoId: String, prefer: String,
+                               urgent: Boolean, started: Long): AudioResult? {
+        val fast = client.getStreamFastSync(videoId, prefer, innerTubeDeadlineMs())
         if (fast == null || fast.url.isNullOrEmpty()) {
-            // Real NewPipeExtractor v0.27.1 fallback (2026-12-21):
-            // both InnerTube clients failed — extract for real
-            // BEFORE the caller drops to the YT iframe. Its own
-            // error (class+message) is what surfaces on failure.
-            val np = NewPipeFallback.extract(videoId, prefer)
-            if (np.url.isNotEmpty()) {
-                noteChosenFormat(videoId, np.formatClass)
-                stashAlternate(videoId, np)
-                return np
-            }
-            out.error = np.error.ifEmpty { "InnerTube + NewPipeExtractor failed" }
-            return out
+            innerTubeBothFailedAtMs = System.currentTimeMillis()
+            return null
         }
+        innerTubeOkAtMs = System.currentTimeMillis()
+        val out = AudioResult()
         out.url = fast.url
         out.bitrate = fast.bitrate
         out.mimeType = fast.mimeType ?: ""
@@ -321,14 +331,92 @@ object FluteStreamResolver {
         out.source = "InnerTube/" + (fast.clientUsed ?: "")
         out.mintedAtMs = started
         out.freshExtraction = true
-        noteChosenFormat(videoId, out.formatClass)
-        stashAlternate(videoId, out)
         DiagnosticsLog.log("ENGINE",
             "InnerTube OK \"$videoId\": ${out.formatClass} " +
             (if (urgent) "urgent" else "background") +
             " itag=${out.itag} via ${fast.clientUsed} in " +
             "${System.currentTimeMillis() - started}ms")
         return out
+    }
+
+    private fun resolve(videoId: String, urgent: Boolean, started: Long): AudioResult {
+        val opusFailed = isFormatDeadForVideo(videoId, FORMAT_OPUS)
+        val m4aFailed = isFormatDeadForVideo(videoId, FORMAT_M4A)
+        val prefer = when {
+            opusFailed && !m4aFailed -> FORMAT_M4A
+            m4aFailed && !opusFailed -> FORMAT_OPUS
+            !urgent -> FORMAT_M4A
+            else -> ""
+        }
+        if (!urgent) {
+            // Background/prefetch: sequential hi rakho — gaana baj
+            // raha hota hai, samay hai, double extraction ka data
+            // kharch mat karo. Degraded probe budget yahan bhi
+            // lagta hai, isliye prefetch bhi jaldi NewPipe par
+            // pahunchta hai jab InnerTube bimaar ho.
+            val fast = innerTubeAudio(videoId, prefer, false, started)
+            if (fast != null) {
+                noteChosenFormat(videoId, fast.formatClass)
+                stashAlternate(videoId, fast)
+                return fast
+            }
+            val np = NewPipeFallback.extract(videoId, prefer)
+            if (np.url.isNotEmpty()) {
+                noteChosenFormat(videoId, np.formatClass)
+                stashAlternate(videoId, np)
+                return np
+            }
+            return AudioResult().apply {
+                error = np.error.ifEmpty { "InnerTube + NewPipeExtractor failed" }
+            }
+        }
+        // Urgent (tap/Next/retry) RACE (2026-12-21): pehle
+        // InnerTube ke poore fail hone ka intezaar hota tha
+        // (deadline 4s tak), tab NewPipe shuru hota tha — yahi
+        // der thi. Ab dono saath daudte hain, pehla success
+        // jeet-ta hai. Lifecycle: winner milte hi wait khatam;
+        // loser ka HTTP apne aap khatam hota hai aur result
+        // phenk diya jata hai (stash/format sirf winner ka);
+        // dono fail to NewPipe ka asli error surface hota hai;
+        // RACE_WAIT_MS ke baad wait chhod kar error (iframe).
+        val service = ExecutorCompletionService<AudioResult?>(raceExecutor)
+        service.submit(Callable<AudioResult?> {
+            try { innerTubeAudio(videoId, prefer, true, started) }
+            catch (_: Throwable) { null }
+        })
+        service.submit(Callable<AudioResult?> {
+            try { NewPipeFallback.extract(videoId, prefer) }
+            catch (_: Throwable) { null }
+        })
+        var lastError = ""
+        var remainingLegs = 2
+        val waitDeadline = System.currentTimeMillis() + RACE_WAIT_MS
+        while (remainingLegs > 0) {
+            val waitMs = waitDeadline - System.currentTimeMillis()
+            if (waitMs <= 0) break
+            val done = try {
+                service.poll(waitMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            } ?: break
+            remainingLegs--
+            val result = try { done.get() } catch (_: Throwable) { null }
+            if (result != null && result.url.isNotEmpty()) {
+                noteChosenFormat(videoId, result.formatClass)
+                stashAlternate(videoId, result)
+                DiagnosticsLog.log("ENGINE",
+                    "race winner ${result.source} \"$videoId\" in " +
+                    "${System.currentTimeMillis() - started}ms")
+                return result
+            }
+            if (result != null && result.error.isNotEmpty()) {
+                lastError = result.error
+            }
+        }
+        return AudioResult().apply {
+            error = lastError.ifEmpty { "InnerTube + NewPipeExtractor failed" }
+        }
     }
 
     private fun finish(holder: InFlight, result: AudioResult) {
