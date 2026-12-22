@@ -1538,7 +1538,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private static volatile boolean sRepeatAll = false;
     /** v1.8.33 Repeat 2: like repeat-one (player holds
      *  REPEAT_MODE_ONE, natural end loops, single Next/Prev
-     *  restarts) EXCEPT a DOUBLE Next/Prev within 800ms changes
+     *  restarts) EXCEPT a second Next within 5s changes
      *  song, and the new song then repeats. Web sends the
      *  distinct name "two" (APK >= 1.8.33; older APKs got "one"
      *  from the web, so notification double-taps restarted). */
@@ -6784,7 +6784,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
 
     /** Repeat 2 double-tap gate: true on the second tap within
-     *  800ms on the same track (and resets, so a third tap is a
+     *  5s on the same track (and resets, so a third tap is a
      *  fresh single restart on the new song — web parity). The
      *  gate itself is FluteRepeatNative, shared with the in-app
      *  buttons via the bridge, so a notification tap followed by
@@ -6872,11 +6872,11 @@ public class FlutePlaybackService extends MediaSessionService {
             target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
         }
         if (target >= 0) {
-            DiagnosticsLog.log("NOTIF", surface + " — repeat-2 double Next, advancing to index " + target);
+            DiagnosticsLog.log("NOTIF", surface + " — repeat-2 second Next within 5s, advancing to index " + target);
             advanceToQueueIndex(target, +1);
             return;
         }
-        DiagnosticsLog.log("NOTIF", surface + " — repeat-2 double Next at queue end, radio refill");
+        DiagnosticsLog.log("NOTIF", surface + " — repeat-2 second Next within 5s at queue end, radio refill");
         if (tryNativeRadioRefill()) return;
         restartCurrentForRepeat(surface);
     }

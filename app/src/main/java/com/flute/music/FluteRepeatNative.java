@@ -8,8 +8,8 @@ package com.flute.music;
  * Settled behaviour (user correction 2026-12-16, v1.9.53 web /
  * v1.8.33 native): Repeat 2 is like repeat-one — natural end
  * repeats, a SINGLE Next/Prev restarts the current song — EXCEPT
- * a DOUBLE Next/Prev (two taps within {@link #DOUBLE_MS}) moves
- * one song forward/back, and that song then repeats. This class
+ * a second Next within {@link #DOUBLE_MS} (5s, user
+ * 2026-12-22: not a fast double-click) moves one song forward, and that song then repeats. This class
  * only decides single-vs-double; the caller performs the restart
  * or the one-step advance (FlutePlaybackService.repeat2AdvanceNext
  * / repeat2AdvancePrev natively, playAtIndex/goBack in the web).
@@ -19,7 +19,7 @@ package com.flute.music;
  * FlutePlaybackService for notification/session taps, and a web
  * timer in usePlaybackControls.ts for in-app taps. A first tap on
  * one surface did not arm the other, so notification-then-in-app
- * (or the reverse) inside 800ms restarted twice instead of
+ * (or the reverse) inside the window restarted twice instead of
  * advancing. Now every surface asks this gate; the web keeps its
  * old timer ONLY as a fallback for browsers / APKs without the
  * bridge method (feature-detected, never both).
@@ -38,15 +38,15 @@ package com.flute.music;
  * Pure Java, no Android dependencies, so the gate is unit-testable
  * off-device. All state is static + synchronized: taps arrive on
  * the main thread (notification/session) and on the bridge thread
- * (in-app), and the 800ms window must mean the same thing on both.
+ * (in-app), and the 5s window must mean the same thing on both.
  */
 public final class FluteRepeatNative {
 
     /** Double-tap window. Unchanged from both previous gates
      *  (web REPEAT2_DOUBLE_MS and native REPEAT2_DOUBLE_MS were
-     *  already both 800ms) — moving the logic native is not a
-     *  reason to retime a settled feel. */
-    public static final long DOUBLE_MS = 800L;
+     *  both 800ms; user 2026-12-22 retimed it to 5s —
+     *  Next, then Next again within 5s, plays the next song.) */
+    public static final long DOUBLE_MS = 5000L;
 
     private static long sLastNextAtMs = 0L;
     private static long sLastPrevAtMs = 0L;
@@ -79,7 +79,7 @@ public final class FluteRepeatNative {
         String lastKey = next ? sLastNextTrackKey : sLastPrevTrackKey;
         // lastAt == 0 means disarmed (never armed, reset, or a
         // double just consumed it). Without this check a tap in
-        // the first 800ms after boot/process start could read as
+        // the first 5s after boot/process start could read as
         // a double against the zero initial value.
         boolean isDouble = lastAt != 0L
                 && nowMs - lastAt <= DOUBLE_MS
