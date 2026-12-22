@@ -134,6 +134,206 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     private String cachedArtworkUri;
     @Nullable
     private Bitmap cachedArtwork;
+    // Photo-gayab/blink fix (2026-12-22): the cache above was
+    // keyed ONLY by exact artwork URI. The same song arrives
+    // with different URIs (optimistic 544 vs queue 180 vs web
+    // cover vs ytimg variant), so a re-post (pause hold, layout
+    // refresh) missed the cache, posted with NO photo, then the
+    // async load landed and photo popped back — blink, and if
+    // that callback was discarded by the next re-post, photo
+    // stayed gone. Key the bitmap by the song's videoId too:
+    // same song = same photo, whatever URI variant asked.
+    // A different videoId never reuses it (no stale art).
+    @Nullable
+    private String cachedArtworkVideoId;
+    private String lastArtLogKey = "";
+
+    // 3-bitmap LRU (20-audit native): prev/current/next artwork
+    // retained, keyed by videoId (uri fallback), access-ordered.
+    // ON: noteArtwork (card load or neighbour prefetch). Clear:
+    // dropArtworkCache (memory pressure / destroy). Expiry: LRU
+    // eviction past 3 — a different song never reuses another's
+    // bitmap, so no stale-art blink. Reader: cachedArtworkFor.
+    // Design/buttons/heart untouched; prefetch never re-posts.
+    private final java.util.LinkedHashMap<String, Bitmap>
+            artworkLru = new java.util.LinkedHashMap<String, Bitmap>(
+                    4, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(
+                java.util.Map.Entry<String, Bitmap> eldest) {
+            return size() > 3;
+        }
+    };
+    // Neighbour prefetch dedupe: ON add before load, clear on
+    // success AND failure, expiry none (bounded by queue moves;
+    // cleared with the cache), reader prefetchArtwork only.
+    private final java.util.Set<String> artworkPrefetchInFlight =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    @Nullable
+    private MediaSession lastMediaSession;
+
+    private static String artworkKey(String uri, String videoId) {
+        if (videoId != null && !videoId.isEmpty()) return "v:" + videoId;
+        if (uri != null && !uri.isEmpty()) return "u:" + uri;
+        return "";
+    }
+
+    private void noteArtwork(String uri, String videoId, Bitmap bmp) {
+        noteArtwork(uri, videoId, bmp, true);
+    }
+
+    private void noteArtwork(String uri, String videoId, Bitmap bmp,
+                             boolean updateCurrentSlot) {
+        if (bmp == null) return;
+        // 40-audit: neighbour prefetch used to overwrite the
+        // single-slot current-song art (uri/videoId/bitmap) with
+        // the NEXT song's — a pause re-post of the current song
+        // then missed the slot and could post photo-less (blink /
+        // photo gayab) whenever the LRU did not hold it. Prefetch
+        // fills the LRU only; the slot belongs to the shown card.
+        if (updateCurrentSlot) {
+            if (uri != null) cachedArtworkUri = uri;
+            if (videoId != null && !videoId.isEmpty()) {
+                cachedArtworkVideoId = videoId;
+            }
+            cachedArtwork = bmp;
+        }
+        String key = artworkKey(uri, videoId);
+        if (!key.isEmpty()) {
+            synchronized (artworkLru) {
+                artworkLru.put(key, bmp);
+            }
+        }
+    }
+
+    private Bitmap cachedArtworkFor(String uri, String videoId) {
+        String key = artworkKey(uri, videoId);
+        if (!key.isEmpty()) {
+            synchronized (artworkLru) {
+                Bitmap hit = artworkLru.get(key);
+                if (hit != null) return hit;
+            }
+        }
+        if (cachedArtwork == null) return null;
+        if (uri != null && uri.equals(cachedArtworkUri)) {
+            return cachedArtwork;
+        }
+        if (videoId != null && !videoId.isEmpty()
+                && videoId.equals(cachedArtworkVideoId)) {
+            return cachedArtwork;
+        }
+        return null;
+    }
+
+    /** Warm a neighbour's artwork into the LRU. No re-post, no
+     *  design change — the bitmap is simply already there when
+     *  Next builds that card, so it posts with photo at 0ms. */
+    void prefetchArtwork(String videoId, String artworkUri) {
+        try {
+            if (videoId == null || videoId.isEmpty()
+                    || artworkUri == null || artworkUri.isEmpty()) {
+                return;
+            }
+            if (cachedArtworkFor(artworkUri, videoId) != null) return;
+            MediaSession session = lastMediaSession;
+            if (session == null || session.getBitmapLoader() == null) {
+                return;
+            }
+            String key = artworkKey(artworkUri, videoId);
+            if (!artworkPrefetchInFlight.add(key)) return;
+            MediaMetadata meta = new MediaMetadata.Builder()
+                    .setArtworkUri(android.net.Uri.parse(artworkUri))
+                    .build();
+            ListenableFuture<Bitmap> future = session.getBitmapLoader()
+                    .loadBitmapFromMetadata(meta);
+            if (future == null) {
+                artworkPrefetchInFlight.remove(key);
+                return;
+            }
+            Futures.addCallback(future, new FutureCallback<Bitmap>() {
+                @Override
+                public void onSuccess(Bitmap result) {
+                    artworkPrefetchInFlight.remove(key);
+                    if (result != null) {
+                        noteArtwork(artworkUri, videoId, result, false);
+                        DiagnosticsLog.log("NOTIF",
+                                "neighbour artwork prefetched \""
+                                + videoId + "\" (LRU)");
+                    }
+                }
+
+                @Override
+                public void onFailure(Throwable t) {
+                    artworkPrefetchInFlight.remove(key);
+                }
+            }, command -> mainHandler.post(command));
+        } catch (Throwable ignored) {
+            artworkPrefetchInFlight.remove(
+                    artworkKey(artworkUri, videoId));
+        }
+    }
+
+    /** Service destroy: drop the session reference so a stale
+     *  prefetch can never load through a released session. */
+    void clearSession() {
+        lastMediaSession = null;
+        artworkPrefetchInFlight.clear();
+        // 40-audit: a pending artwork callback must not re-post
+        // after service destroy (web-engine mode fell through the
+        // IDLE guard and could resurrect the card).
+        if (pendingBitmapCallback != null) {
+            pendingBitmapCallback.discardIfPending();
+            pendingBitmapCallback = null;
+        }
+    }
+
+    // Artwork failure retry (40-audit): a transient load failure
+    // (offline artwork, CDN hiccup) used to leave the card
+    // photo-less until some unrelated re-post. One delayed retry
+    // per song + one on network return; design/buttons untouched.
+    private String lastFailedArtVideoId = "";
+    private String artRetryArmedVideoId = "";
+
+    void noteArtworkFailed(String videoId) {
+        if (videoId == null || videoId.isEmpty()) return;
+        lastFailedArtVideoId = videoId;
+        if (videoId.equals(artRetryArmedVideoId)) return;
+        artRetryArmedVideoId = videoId;
+        mainHandler.postDelayed(() -> {
+            if (videoId.equals(artRetryArmedVideoId)) {
+                artRetryArmedVideoId = "";
+            }
+            retryArtworkIfMissing(videoId);
+        }, 4000L);
+    }
+
+    void retryArtworkIfMissing() {
+        retryArtworkIfMissing(lastFailedArtVideoId);
+    }
+
+    private void retryArtworkIfMissing(String videoId) {
+        try {
+            if (videoId == null || videoId.isEmpty()) return;
+            if (!videoId.equals(service.currentCardVideoId())) return;
+            if (cachedArtworkFor(null, videoId) != null) {
+                lastFailedArtVideoId = "";
+                return;
+            }
+            // Clear before refresh: the rebuild's own failure
+            // re-arms via noteArtworkFailed, success clears there.
+            lastFailedArtVideoId = "";
+            DiagnosticsLog.log("NOTIF",
+                    "artwork retry re-post for \"" + videoId + "\"");
+            service.forceCardRefreshForArtwork();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void logArtOnce(String key, String msg) {
+        if (key.equals(lastArtLogKey)) return;
+        lastArtLogKey = key;
+        DiagnosticsLog.log("NOTIF", msg);
+    }
 
     /** #35: memory pressure — drop the cached artwork bitmap
      *  (re-loads async on the next card build; the posted card
@@ -141,6 +341,11 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     void dropArtworkCache() {
         cachedArtwork = null;
         cachedArtworkUri = null;
+        cachedArtworkVideoId = null;
+        synchronized (artworkLru) {
+            artworkLru.clear();
+        }
+        artworkPrefetchInFlight.clear();
     }
 
     public FluteNotificationProvider(FlutePlaybackService service) {
@@ -156,6 +361,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             com.google.common.collect.ImmutableList<CommandButton> customLayout,
             MediaNotification.ActionFactory actionFactory,
             MediaNotification.Provider.Callback onNotificationChangedCallback) {
+        lastMediaSession = mediaSession;
         ensureNotificationChannel();
         // Audit (2026-12-16): discard any pending artwork callback
         // from the previous build up front. It was only discarded
@@ -213,6 +419,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     .setContentText(metadata.artist);
             String artworkUri = metadata.artworkUri != null
                     ? metadata.artworkUri.toString() : null;
+            String cardVideoId = service.currentCardVideoId();
+            Bitmap cachedArt = cachedArtworkFor(artworkUri, cardVideoId);
             @Nullable
             ListenableFuture<Bitmap> bitmapFuture =
                     mediaSession.getBitmapLoader() != null
@@ -223,24 +431,44 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 if (bitmapFuture.isDone()) {
                     try {
                         Bitmap bitmap = Futures.getDone(bitmapFuture);
-                        builder.setLargeIcon(bitmap);
-                        if (bitmap != null && artworkUri != null) {
-                            cachedArtworkUri = artworkUri;
-                            cachedArtwork = bitmap;
+                        if (bitmap != null) {
+                            builder.setLargeIcon(bitmap);
+                            noteArtwork(artworkUri, cardVideoId, bitmap);
+                        } else if (cachedArt != null) {
+                            builder.setLargeIcon(cachedArt);
+                        } else {
+                            noteArtworkFailed(cardVideoId);
+                            logArtOnce("noart:" + cardVideoId,
+                                    "artwork missing for \"" + cardVideoId
+                                    + "\" (loader null, uri="
+                                    + (artworkUri == null ? "none" : "set")
+                                    + ") — card bina photo");
                         }
                     } catch (CancellationException | ExecutionException e) {
                         DiagnosticsLog.log("NOTIF", "artwork load failed: " + e.getMessage());
-                        if (artworkUri != null
-                                && artworkUri.equals(cachedArtworkUri)
-                                && cachedArtwork != null) {
-                            builder.setLargeIcon(cachedArtwork);
+                        if (cachedArt != null) {
+                            builder.setLargeIcon(cachedArt);
+                        } else {
+                            noteArtworkFailed(cardVideoId);
                         }
                     }
+                } else if (cachedArt != null && artworkUri != null
+                        && artworkUri.equals(cachedArtworkUri)) {
+                    // 40-audit blink: the exact same URI is already
+                    // on the card — the async reload can only
+                    // re-post the identical photo. Skip the callback
+                    // re-post entirely (loader still caches it).
+                    builder.setLargeIcon(cachedArt);
                 } else {
-                    if (artworkUri != null
-                            && artworkUri.equals(cachedArtworkUri)
-                            && cachedArtwork != null) {
-                        builder.setLargeIcon(cachedArtwork);
+                    // Same-song photo immediately, async load
+                    // only refreshes it — no no-photo blink.
+                    if (cachedArt != null) {
+                        builder.setLargeIcon(cachedArt);
+                    } else {
+                        logArtOnce("loading:" + cardVideoId,
+                                "artwork loading async for \""
+                                + cardVideoId + "\" — pehla card bina "
+                                + "photo, load par photo aayegi");
                     }
                     pendingBitmapCallback = new OnBitmapLoadedFutureCallback(
                             DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
@@ -256,6 +484,15 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     Futures.addCallback(bitmapFuture, pendingBitmapCallback,
                             command -> mainHandler.post(command));
                 }
+            } else if (cachedArt != null) {
+                // No loader / no artworkUri this build, but the
+                // same song's photo is already known — show it
+                // instead of a photo-less card.
+                builder.setLargeIcon(cachedArt);
+            } else {
+                logArtOnce("nouri:" + cardVideoId,
+                        "artwork missing for \"" + cardVideoId
+                        + "\" (no artworkUri/loader) — card bina photo");
             }
         }
 
@@ -320,12 +557,19 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     }
 
     private boolean channelStateLogged;
+    private long lastChannelCheckMs = 0L;
 
     private void ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT < 26) {
             return;
         }
         if (notificationManager == null) return;
+        // 40-audit: createNotification runs on every card build;
+        // the channel binder query does not need to. Re-check at
+        // most once a minute (a deleted channel is recreated then).
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastChannelCheckMs < 60_000L) return;
+        lastChannelCheckMs = nowMs;
         if (notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
@@ -448,17 +692,23 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             if (service != null) {
                 String currentVideoId = service.currentCardVideoId();
                 if (!expectedVideoId.isEmpty()) {
-                    if (!expectedVideoId.equals(currentVideoId)) return;
+                    if (!expectedVideoId.equals(currentVideoId)) {
+                        DiagnosticsLog.log("NOTIF",
+                                "artwork discarded (song badal gaya: "
+                                + expectedVideoId + " -> "
+                                + currentVideoId + ")");
+                        return;
+                    }
                 } else if (!expectedTitle.isEmpty()
                         && !expectedTitle.equals(service.currentCardTitle())) {
                     return;
                 }
             }
             if (!discarded) {
-                if (result != null && artworkUri != null
-                        && provider != null) {
-                    provider.cachedArtworkUri = artworkUri;
-                    provider.cachedArtwork = result;
+                if (result != null && provider != null) {
+                    provider.lastFailedArtVideoId = "";
+                    provider.noteArtwork(artworkUri,
+                            expectedVideoId, result);
                 }
                 builder.setLargeIcon(result);
                 Notification withArt = builder.build();
@@ -474,6 +724,9 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         public void onFailure(Throwable t) {
             if (!discarded) {
                 DiagnosticsLog.log("NOTIF", "artwork load failed: " + t.getMessage());
+                if (provider != null) {
+                    provider.noteArtworkFailed(expectedVideoId);
+                }
             }
         }
     }

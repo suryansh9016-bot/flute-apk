@@ -24,11 +24,15 @@ import java.util.Map;
  * why a track stopped — instead of guessing.
  *
  * Thread-safe (all methods synchronized); never throws; capped at
- * 200 entries so it can never grow unboundedly.
+ * 400 entries so it can never grow unboundedly.
  */
 public final class DiagnosticsLog {
 
-    private static final int MAX_ENTRIES = 200;
+    // 2026-12-22 detailed diagnostics: 200 -> 400, taaki native
+    // late/baja-nahi gaane panel window me rahein. Memory chhoti
+    // hai (msg cap 1000 chars, aam line ~150) aur panel ka
+    // 2-sec poll parse bhi halka rehta hai.
+    private static final int MAX_ENTRIES = 400;
     private static final ArrayDeque<String[]> ENTRIES = new ArrayDeque<>();
 
     private DiagnosticsLog() {
@@ -76,7 +80,7 @@ public final class DiagnosticsLog {
         try {
             String t = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
             // Cap each message: a caller logging a stack trace or a
-            // huge payload must not bloat the 200-entry ring (and
+            // huge payload must not bloat the ring (and
             // every toJson() poll the diagnostics panel makes).
             String m = msg == null ? "" : msg;
             if (m.length() > 1000) m = m.substring(0, 1000) + "…";

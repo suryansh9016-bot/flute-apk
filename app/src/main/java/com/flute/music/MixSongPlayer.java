@@ -514,9 +514,17 @@ public final class MixSongPlayer {
             if (artworkUrl != null && !artworkUrl.isEmpty()) {
                 meta.setArtworkUri(Uri.parse(artworkUrl));
             }
+            // Format-mix guard + range param (20-audit native):
+            // same bare-videoId key as the main player, so the
+            // same head guard applies; range= was missing here.
+            FlutePlaybackService.cancelPrecacheFor(videoId,
+                    "mix playback open");
+            FluteAudioCache.guardPlaybackFormat(appContext, videoId,
+                    url, formatClass);
             MediaItem item = new MediaItem.Builder()
                     .setMediaId("mix:" + videoId)
-                    .setUri(Uri.parse(url))
+                    .setUri(Uri.parse(
+                            FluteStreamResolver.withRangeParam(url)))
                     // Same bare-videoId cache key as the main player:
                     // downloaded bytes are found, streamed bytes are
                     // shared. (Mixing the SAME song as the main one
@@ -610,6 +618,8 @@ public final class MixSongPlayer {
                 () -> new DefaultHttpDataSource.Factory()
                         .setUserAgent(currentUserAgent)
                         .setAllowCrossProtocolRedirects(true)
+                        .setConnectTimeoutMs(8000)
+                        .setReadTimeoutMs(8000)
                         .createDataSource();
         DataSource.Factory cacheFactory =
                 FluteAudioCache.newCacheDataSourceFactory(appContext, httpFactory);

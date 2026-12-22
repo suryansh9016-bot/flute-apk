@@ -120,7 +120,11 @@ public class InnerTubeClient {
     private static final int READ_TIMEOUT_MS = 8000;
     private static final long SEARCH_DEADLINE_MS = 20000;
     private static final long PLAYER_DEADLINE_MS = 25000;
-    private static final long SIMILAR_DEADLINE_MS = 20000;
+    // Native-bacha batch: web similar timeout is 9s and native
+    // iTunes enrich races 2s after radio, so radio itself must
+    // finish inside ~6.5s or the result lands after web gave up.
+    // Queue-end native refill watchdog is 12s, still covered.
+    private static final long SIMILAR_DEADLINE_MS = 6500;
 
     /** Song filter params for /search (music_songs). From RiMusic/Kreate. */
     private static final String SEARCH_SONG_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
@@ -139,11 +143,64 @@ public class InnerTubeClient {
      *  banta tha, isliye expiry par re-scrape hota hai. */
     private volatile String visitorData = "";
     private volatile long visitorFetchedAtMs = 0L;
+    // Token-session jod (2026-12-22): visitorData jis page se
+    // scrape hua, usi page ka clientVersion + signatureTimestamp
+    // (STS) + cookie bhi rakho. Pehle WEB_REMIX leg hardcoded
+    // purana version (1.20250407) + STS 20110 bhejti thi jabki
+    // visitorData/token aaj ke session ke the — "page needs to
+    // be reloaded" UNPLAYABLE ki ek asal wajah ye mismatch hai.
+    private volatile String scrapedWebClientVersion = "";
+    private volatile long scrapedSts = 0L;
+    private volatile String visitorCookie = "";
     private static final long VISITOR_DATA_TTL_MS = 6L * 60L * 60L * 1000L;
 
+    // Session hygiene (20-audit native): VD + clientVersion + STS
+    // + cookie are ONE session, committed atomically under this
+    // lock only on scrape success (VD actually scraped), and
+    // cleared together on set/invalidate. Before, a failed scrape
+    // could leave a new cookie/version paired with the old VD —
+    // the exact mismatch behind "page needs to be reloaded".
+    // ON: commitVisitorSession. Clear: setVisitorData /
+    // invalidateVisitorData. Expiry: VISITOR_DATA_TTL_MS freshness
+    // on visitorFetchedAtMs. Reader: snapshotVisitorSession.
+    private final Object visitorSessionLock = new Object();
+
+    private static final class VisitorSession {
+        final String visitorData;
+        final String clientVersion;
+        final long sts;
+        final String cookie;
+        VisitorSession(String vd, String version, long sts, String cookie) {
+            this.visitorData = vd;
+            this.clientVersion = version;
+            this.sts = sts;
+            this.cookie = cookie;
+        }
+    }
+
+    private VisitorSession snapshotVisitorSession() {
+        synchronized (visitorSessionLock) {
+            return new VisitorSession(visitorData,
+                    scrapedWebClientVersion, scrapedSts, visitorCookie);
+        }
+    }
+
+    private void commitVisitorSession(String vd, String version,
+                                      long sts, String cookie) {
+        synchronized (visitorSessionLock) {
+            visitorData = vd == null ? "" : vd;
+            scrapedWebClientVersion = version == null ? "" : version;
+            scrapedSts = sts;
+            visitorCookie = cookie == null ? "" : cookie;
+            visitorFetchedAtMs = visitorData.isEmpty()
+                    ? 0L : System.currentTimeMillis();
+        }
+    }
+
     public void setVisitorData(String v) {
-        visitorData = v == null ? "" : v;
-        visitorFetchedAtMs = visitorData.isEmpty() ? 0L : System.currentTimeMillis();
+        // Externally-set VD has no scraped session partners — clear
+        // version/STS/cookie so they can never pair with it.
+        commitVisitorSession(v == null ? "" : v, "", 0L, "");
     }
 
     private boolean isVisitorDataFresh() {
@@ -1082,6 +1139,50 @@ public class InnerTubeClient {
             mainHandler.post(() -> cb.onResult(failed));
             return;
         }
+        // 20-audit native: legacy ladder is dead. The bridge
+        // entries (innerTubePlay/innerTubeStreamUrl) route via
+        // FluteBridge.resolveAudio; any other caller landing here
+        // gets the same fast parallel resolver, mapped back to
+        // StreamResult, instead of the sequential 25s ladder
+        // below (kept only as unreachable reference — see
+        // getStreamLegacyLadder).
+        DiagnosticsLog.log("ENGINE",
+                "legacy getStream routed via fast resolver \""
+                + videoId + "\"");
+        FluteStreamResolver.extractAudio(videoId, result -> {
+            StreamResult mapped = new StreamResult();
+            if (result != null) {
+                mapped.url = result.url == null ? "" : result.url;
+                mapped.itag = result.itag;
+                mapped.mimeType = result.mimeType == null
+                        ? "" : result.mimeType;
+                mapped.bitrate = result.bitrate;
+                mapped.clientUsed = result.source == null
+                        ? "" : result.source;
+                mapped.playabilityStatus = mapped.url.isEmpty()
+                        ? "ERROR" : "OK";
+                mapped.error = result.error == null ? "" : result.error;
+                mapped.userAgent = result.userAgent == null
+                        ? "" : result.userAgent;
+                mapped.alternateUrl = result.alternateUrl == null
+                        ? "" : result.alternateUrl;
+                mapped.alternateItag = result.alternateItag;
+                mapped.alternateMimeType = result.alternateMimeType == null
+                        ? "" : result.alternateMimeType;
+                mapped.alternateBitrate = result.alternateBitrate;
+                mapped.durationSec = result.durationSec;
+                mapped.audioTrackName = result.audioTrackName == null
+                        ? "" : result.audioTrackName;
+            }
+            mainHandler.post(() -> cb.onResult(mapped));
+        }, true);
+    }
+
+    /** Unreachable legacy sequential ladder, kept for reference
+     *  only — no caller may use it (see getStream above). */
+    @SuppressWarnings("unused")
+    private void getStreamLegacyLadder(final String videoId,
+                                       final StreamCallback cb) {
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             StreamResult best = null;
@@ -1298,7 +1399,8 @@ public class InnerTubeClient {
         }
         StringBuilder tokenErr = new StringBuilder();
         StreamResult withToken = runWebRemixTokenLeg(videoId, preferClass,
-                tokens, Math.min(2200L, remaining), tokenErr);
+                tokens, Math.min(2200L, remaining), tokenErr,
+                usedVisitorData);
         if (withToken != null) {
             DiagnosticsLog.log("POTOKEN", "token ACCEPTED via WEB_REMIX"
                     + " videoId=\"" + videoId + "\" itag=" + withToken.itag);
@@ -1363,9 +1465,17 @@ public class InnerTubeClient {
     /** Stale/rejected visitorData hatao: us session ke cached token
      *  bhi evict, aur refresh throttle reset taaki re-scrape turant ho. */
     private void invalidateVisitorData(String expected) {
-        if (expected != null && expected.equals(visitorData)) {
-            visitorData = "";
-            visitorFetchedAtMs = 0L;
+        synchronized (visitorSessionLock) {
+            if (expected != null && expected.equals(visitorData)) {
+                // Whole session goes, not just the VD: a leftover
+                // cookie/version/STS must not pair with the next
+                // scrape's VD.
+                visitorData = "";
+                scrapedWebClientVersion = "";
+                scrapedSts = 0L;
+                visitorCookie = "";
+                visitorFetchedAtMs = 0L;
+            }
         }
         visitorRefreshAttemptAtMs = 0L;
         if (expected != null) FlutePoTokenManager.invalidateSession(expected);
@@ -1394,23 +1504,44 @@ public class InnerTubeClient {
     private StreamResult runWebRemixTokenLeg(String videoId, String preferClass,
                                              FlutePoTokenResult tokens,
                                              long budgetMs,
-                                             StringBuilder lastErrOut) {
+                                             StringBuilder lastErrOut,
+                                             String usedVisitorData) {
         try {
-            JSONObject body = baseContext(WEB_REMIX);
+            // Session snapshot: version/STS/cookie only count when
+            // they belong to the VD the token was minted under. A
+            // refresh between mint and leg must not re-pair them.
+            VisitorSession session = snapshotVisitorSession();
+            boolean sessionMatches = usedVisitorData != null
+                    && usedVisitorData.equals(session.visitorData);
+            String webVersion = sessionMatches
+                    && !session.clientVersion.isEmpty()
+                    ? session.clientVersion : WEB_REMIX.version;
+            long sessionSts = sessionMatches ? session.sts : 0L;
+            String sessionCookie = sessionMatches ? session.cookie : "";
+            JSONObject body = baseContext(WEB_REMIX,
+                    usedVisitorData, webVersion);
             body.put("videoId", videoId);
             body.put("contentCheckOk", true);
             body.put("racyCheckOk", true);
             JSONObject playback = new JSONObject();
             playback.put("html5Preference", "HTML5_PREF_WANTS");
-            playback.put("signatureTimestamp", 20110);
+            playback.put("signatureTimestamp",
+                    sessionSts > 0 ? sessionSts : 20110);
             JSONObject contentCtx = new JSONObject();
             contentCtx.put("contentPlaybackContext", playback);
             body.put("playbackContext", contentCtx);
             JSONObject sid = new JSONObject();
             sid.put("poToken", tokens.getPlayerRequestPoToken());
             body.put("serviceIntegrityDimensions", sid);
+            DiagnosticsLog.log("POTOKEN", "token leg session: clientVersion="
+                    + webVersion + " sts="
+                    + (sessionSts > 0 ? sessionSts : 20110)
+                    + " cookie=" + (!sessionCookie.isEmpty())
+                    + " sessionMatch=" + sessionMatches
+                    + " vd=usedVisitorData (mint wala hi)");
             JSONObject res = postOnce(HOSTS[0], "player", body, WEB_REMIX,
-                    Math.max(250L, budgetMs), videoId);
+                    Math.max(250L, budgetMs), videoId,
+                    usedVisitorData, webVersion, sessionCookie);
             StreamResult r = parsePlayer(res, WEB_REMIX.name, videoId,
                     preferClass == null ? "" : preferClass);
             r.userAgent = WEB_REMIX.userAgent;
@@ -1451,67 +1582,131 @@ public class InnerTubeClient {
     private StreamResult runPlayerLadder(String videoId, String preferClass,
                                          long deadlineMs, long start,
                                          StringBuilder lastErrOut) {
-        ClientDef[] ladder = {ANDROID_VR, IOS};
+        // Link turant fast (2026-12-22, user voice): VR aur IOS
+        // pehle ek ke baad ek chalte the — VR dheema fail ho to
+        // IOS uske baad shuru hota tha (attempt cap 2.2s tak).
+        // Ab dono eligible client SAATH daudte hain, pehla direct
+        // link jeet-ta hai, haarnewala socket band. Ek hi eligible
+        // ho (dusra cooldown) to purana single raasta. Cooldown
+        // note sirf asal fail par — race haarne/cancel par nahi.
+        List<ClientDef> eligible = new ArrayList<>();
         String lastErr = "";
-        for (int i = 0; i < ladder.length; i++) {
-            if (Thread.currentThread().isInterrupted()) return null;
-            ClientDef c = ladder[i];
+        for (ClientDef c : new ClientDef[]{ANDROID_VR, IOS}) {
             if (isPlayerClientCoolingDown(c, System.currentTimeMillis())) {
                 lastErr = c.name + ": cooling down after recent hard rejection";
                 DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
                         + " skipped for \"" + videoId + "\" — client cooldown");
-                continue;
-            }
-            long remaining = deadlineMs - (System.currentTimeMillis() - start);
-            if (remaining < 250) break;
-            long attemptBudgetMs = i < ladder.length - 1
-                    ? Math.min(2200, remaining - 800)
-                    : remaining;
-            if (attemptBudgetMs < 250) break;
-            try {
-                JSONObject body = baseContext(c);
-                body.put("videoId", videoId);
-                body.put("contentCheckOk", true);
-                body.put("racyCheckOk", true);
-                JSONObject playback = new JSONObject();
-                playback.put("html5Preference", "HTML5_PREF_WANTS");
-                playback.put("signatureTimestamp", 20110);
-                JSONObject contentCtx = new JSONObject();
-                contentCtx.put("contentPlaybackContext", playback);
-                body.put("playbackContext", contentCtx);
-                JSONObject res = postOnce(HOSTS[2], "player", body, c,
-                        attemptBudgetMs, videoId);
-                StreamResult r = parsePlayer(res, c.name, videoId,
-                        preferClass == null ? "" : preferClass);
-                r.userAgent = c.userAgent;
-                boolean playable = r.playabilityStatus == null
-                        || r.playabilityStatus.isEmpty()
-                        || "OK".equals(r.playabilityStatus);
-                boolean directAudio = r.url != null && !r.url.isEmpty()
-                        && (r.itag == 251 || r.itag == 140)
-                        && !r.sabrOnly && !r.cipherOnly;
-                if (playable && directAudio) {
-                    noteClientSuccess(c);
-                    return r;
-                }
-                lastErr = c.name + ": " + r.playabilityStatus
-                        + (r.playabilityReason != null
-                                && !r.playabilityReason.isEmpty()
-                                ? " reason=\"" + r.playabilityReason + "\"" : "")
-                        + " visitorData=" + (visitorData.isEmpty() ? "missing" : "present")
-                        + (r.sabrOnly ? " SABR-only" : "")
-                        + (r.cipherOnly ? " cipher-only" : "")
-                        + (!directAudio && r.url != null && !r.url.isEmpty()
-                                ? " unsupported itag " + r.itag : "")
-                        + (r.error != null && !r.error.isEmpty()
-                                ? " " + r.error : "");
-                noteClientFailure(c, videoId, lastErr);
-            } catch (Exception e) {
-                lastErr = c.name + ": " + e.getMessage();
-                noteClientFailure(c, videoId, lastErr);
+            } else {
+                eligible.add(c);
             }
         }
-        lastErrOut.append(lastErr);
+        if (eligible.isEmpty()) { lastErrOut.append(lastErr); return null; }
+        long remaining = deadlineMs - (System.currentTimeMillis() - start);
+        if (remaining < 250) { lastErrOut.append(lastErr); return null; }
+        if (eligible.size() == 1) {
+            StringBuilder err = new StringBuilder();
+            StreamResult r = attemptPlayerClient(eligible.get(0), videoId,
+                    preferClass, remaining, err, null);
+            if (r != null) return r;
+            lastErrOut.append(err);
+            return null;
+        }
+        AtomicBoolean decided = new AtomicBoolean(false);
+        java.util.concurrent.ExecutorCompletionService<StreamResult> race =
+                new java.util.concurrent.ExecutorCompletionService<>(executor);
+        List<java.util.concurrent.Future<StreamResult>> legs = new ArrayList<>();
+        final StringBuilder[] errs = {new StringBuilder(), new StringBuilder()};
+        for (int i = 0; i < eligible.size(); i++) {
+            final ClientDef c = eligible.get(i);
+            final StringBuilder err = errs[i];
+            final long budget = remaining;
+            legs.add(race.submit(() -> attemptPlayerClient(
+                    c, videoId, preferClass, budget, err, decided)));
+        }
+        try {
+            for (int done = 0; done < legs.size(); done++) {
+                long waitMs = deadlineMs - (System.currentTimeMillis() - start);
+                if (waitMs <= 0) break;
+                java.util.concurrent.Future<StreamResult> f =
+                        race.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (f == null) break;
+                StreamResult r = null;
+                try { r = f.get(); } catch (Throwable ignored) {}
+                if (r != null) {
+                    decided.set(true);
+                    DiagnosticsLog.log("ENGINE", "InnerTube parallel ladder winner in "
+                            + (System.currentTimeMillis() - start) + "ms \"" + videoId + "\"");
+                    return r;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            decided.set(true);
+            for (java.util.concurrent.Future<StreamResult> f : legs) {
+                if (!f.isDone()) f.cancel(true);
+            }
+            cancelPlayerRequests(videoId);
+        }
+        String joined = (errs[0].length() > 0 ? errs[0].toString() : "")
+                + (errs[1].length() > 0 ? " | " + errs[1] : "");
+        lastErrOut.append(joined.isEmpty() ? lastErr : joined);
+        return null;
+    }
+
+    private StreamResult attemptPlayerClient(ClientDef c, String videoId,
+                                             String preferClass,
+                                             long attemptBudgetMs,
+                                             StringBuilder errOut,
+                                             AtomicBoolean decided) {
+        try {
+            JSONObject body = baseContext(c);
+            body.put("videoId", videoId);
+            body.put("contentCheckOk", true);
+            body.put("racyCheckOk", true);
+            JSONObject playback = new JSONObject();
+            playback.put("html5Preference", "HTML5_PREF_WANTS");
+            playback.put("signatureTimestamp", 20110);
+            JSONObject contentCtx = new JSONObject();
+            contentCtx.put("contentPlaybackContext", playback);
+            body.put("playbackContext", contentCtx);
+            JSONObject res = postOnce(HOSTS[2], "player", body, c,
+                    attemptBudgetMs, videoId);
+            StreamResult r = parsePlayer(res, c.name, videoId,
+                    preferClass == null ? "" : preferClass);
+            r.userAgent = c.userAgent;
+            boolean playable = r.playabilityStatus == null
+                    || r.playabilityStatus.isEmpty()
+                    || "OK".equals(r.playabilityStatus);
+            boolean directAudio = r.url != null && !r.url.isEmpty()
+                    && (r.itag == 251 || r.itag == 140)
+                    && !r.sabrOnly && !r.cipherOnly;
+            if (playable && directAudio) {
+                noteClientSuccess(c);
+                return r;
+            }
+            String lastErr = c.name + ": " + r.playabilityStatus
+                    + (r.playabilityReason != null
+                            && !r.playabilityReason.isEmpty()
+                            ? " reason=\"" + r.playabilityReason + "\"" : "")
+                    + " visitorData=" + (visitorData.isEmpty() ? "missing" : "present")
+                    + (r.sabrOnly ? " SABR-only" : "")
+                    + (r.cipherOnly ? " cipher-only" : "")
+                    + (!directAudio && r.url != null && !r.url.isEmpty()
+                            ? " unsupported itag " + r.itag : "")
+                    + (r.error != null && !r.error.isEmpty()
+                            ? " " + r.error : "");
+            errOut.append(lastErr);
+            if (decided == null || !decided.get()) {
+                noteClientFailure(c, videoId, lastErr);
+            }
+        } catch (Exception e) {
+            String lastErr = c.name + ": " + e.getMessage();
+            errOut.append(lastErr);
+            boolean cancelled = Thread.currentThread().isInterrupted()
+                    || (decided != null && decided.get());
+            if (!cancelled) noteClientFailure(c, videoId, lastErr);
+        }
         return null;
     }
 
@@ -1656,7 +1851,49 @@ public class InnerTubeClient {
                     conn.setReadTimeout(READ_TIMEOUT_MS);
                     conn.setRequestProperty("User-Agent", WEB_REMIX.userAgent);
                     if (conn.getResponseCode() == 200) {
+                        // Scrape into LOCALS first: nothing is
+                        // committed unless the VD itself scrapes,
+                        // then VD+version+STS+cookie commit as one
+                        // session (commitVisitorSession).
+                        String scrapedCookie = "";
+                        String scrapedVersion = "";
+                        long scrapedStsLocal = 0L;
+                        // Session cookie usi response se — token leg
+                        // par wahi cookie jayegi jis session ka
+                        // visitorData hai.
+                        try {
+                            java.util.List<String> setCookies =
+                                    conn.getHeaderFields().get("Set-Cookie");
+                            if (setCookies != null) {
+                                StringBuilder jar = new StringBuilder();
+                                for (String sc : setCookies) {
+                                    String pair = sc.split(";", 2)[0].trim();
+                                    if (pair.contains("=")) {
+                                        if (jar.length() > 0) jar.append("; ");
+                                        jar.append(pair);
+                                    }
+                                }
+                                if (jar.length() > 0) {
+                                    scrapedCookie = jar.toString();
+                                }
+                            }
+                        } catch (Throwable ignored) {}
                         String html = readAll(conn.getInputStream());
+                        try {
+                            Matcher vm = Pattern.compile(
+                                    "\"(?:INNERTUBE_CLIENT_VERSION|INNERTUBE_CONTEXT_CLIENT_VERSION)\"\\s*:\\s*\"(1\\.[0-9.]+)\"")
+                                    .matcher(html);
+                            if (vm.find()) {
+                                scrapedVersion = vm.group(1);
+                            }
+                            Matcher sm = Pattern.compile(
+                                    "\"(?:STS|signatureTimestamp)\"\\s*:\\s*(\\d{4,6})")
+                                    .matcher(html);
+                            if (sm.find()) {
+                                scrapedStsLocal =
+                                        Long.parseLong(sm.group(1));
+                            }
+                        } catch (Throwable ignored) {}
                         Matcher m = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
                                 .matcher(html);
                         if (m.find()) {
@@ -1665,9 +1902,26 @@ public class InnerTubeClient {
                             // mismatch karti thi, unescape karke rakho.
                             String scraped = unescapeJsonString(m.group(1));
                             if (!scraped.isEmpty()) {
-                                visitorData = scraped;
-                                visitorFetchedAtMs = System.currentTimeMillis();
+                                commitVisitorSession(scraped,
+                                        scrapedVersion, scrapedStsLocal,
+                                        scrapedCookie);
+                                DiagnosticsLog.log("POTOKEN",
+                                        "visitor session committed atomically"
+                                        + " version="
+                                        + (scrapedVersion.isEmpty()
+                                                ? "default" : scrapedVersion)
+                                        + " sts=" + scrapedStsLocal
+                                        + " cookie="
+                                        + (!scrapedCookie.isEmpty()));
+                            } else {
+                                DiagnosticsLog.log("POTOKEN",
+                                        "visitor scrape VD empty — "
+                                        + "session NOT committed");
                             }
+                        } else {
+                            DiagnosticsLog.log("POTOKEN",
+                                    "visitor scrape no VD in page — "
+                                    + "session NOT committed");
                         }
                     }
                 } catch (Exception e) {
@@ -1738,9 +1992,19 @@ public class InnerTubeClient {
     // ------------------------------------------------------------------
 
     private JSONObject baseContext(ClientDef c) throws Exception {
+        return baseContext(c, null, null);
+    }
+
+    /** vdOverride/versionOverride: token leg ke liye — body me
+     *  WAHI visitorData + clientVersion jaye jis session par
+     *  token mint hua tha, beech me refresh hua naya VD nahi. */
+    private JSONObject baseContext(ClientDef c, String vdOverride,
+                                   String versionOverride) throws Exception {
         JSONObject client = new JSONObject();
         client.put("clientName", c.name);
-        client.put("clientVersion", c.version);
+        client.put("clientVersion",
+                versionOverride != null && !versionOverride.isEmpty()
+                        ? versionOverride : c.version);
         client.put("hl", "en");
         client.put("gl", "US");
         client.put("platform", c.platform);
@@ -1752,8 +2016,9 @@ public class InnerTubeClient {
         // Web-scraped visitorData sirf web (DESKTOP) clients ko:
         // VR/IOS payload me web visitorData mismatch precondition
         // 400 / LOGIN_REQUIRED ki ek wajah ban sakta hai.
-        if (!visitorData.isEmpty() && "DESKTOP".equals(c.platform)) {
-            client.put("visitorData", visitorData);
+        String vd = vdOverride != null ? vdOverride : visitorData;
+        if (!vd.isEmpty() && "DESKTOP".equals(c.platform)) {
+            client.put("visitorData", vd);
         }
         JSONObject context = new JSONObject();
         context.put("client", client);
@@ -1789,6 +2054,23 @@ public class InnerTubeClient {
     private JSONObject postOnce(String host, String endpoint, JSONObject body,
                                 ClientDef c, long deadlineMs,
                                 String playerVideoId) throws Exception {
+        return postOnce(host, endpoint, body, c, deadlineMs,
+                playerVideoId, null, null);
+    }
+
+    private JSONObject postOnce(String host, String endpoint, JSONObject body,
+                                ClientDef c, long deadlineMs,
+                                String playerVideoId, String vdOverride,
+                                String versionOverride) throws Exception {
+        return postOnce(host, endpoint, body, c, deadlineMs,
+                playerVideoId, vdOverride, versionOverride, null);
+    }
+
+    private JSONObject postOnce(String host, String endpoint, JSONObject body,
+                                ClientDef c, long deadlineMs,
+                                String playerVideoId, String vdOverride,
+                                String versionOverride,
+                                String cookieOverride) throws Exception {
         long remaining = deadlineMs;
         if (remaining <= 0) throw new Exception("deadline " + deadlineMs + "ms exceeded");
         final long deadlineAbsMs = System.currentTimeMillis() + remaining;
@@ -1810,7 +2092,9 @@ public class InnerTubeClient {
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("User-Agent", c.userAgent);
             conn.setRequestProperty("X-YouTube-Client-Name", c.clientNameHeader);
-            conn.setRequestProperty("X-YouTube-Client-Version", c.version);
+            conn.setRequestProperty("X-YouTube-Client-Version",
+                    versionOverride != null && !versionOverride.isEmpty()
+                            ? versionOverride : c.version);
             if (!INNER_TUBE_API_KEY.isEmpty()) {
                 conn.setRequestProperty("X-Goog-Api-Key", INNER_TUBE_API_KEY);
             }
@@ -1819,8 +2103,16 @@ public class InnerTubeClient {
             // /player POST is HTTP 400, VR answers LOGIN_REQUIRED.
             // Only DESKTOP web clients send them, matched to the host.
             if ("DESKTOP".equals(c.platform)) {
-                if (!visitorData.isEmpty()) {
-                    conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
+                String vd = vdOverride != null ? vdOverride : visitorData;
+                if (!vd.isEmpty()) {
+                    conn.setRequestProperty("X-Goog-Visitor-Id", vd);
+                }
+                // Cookie only from the mint session snapshot
+                // (cookieOverride), never the live field — a
+                // refresh between mint and leg must not re-pair.
+                if (vdOverride != null && cookieOverride != null
+                        && !cookieOverride.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookieOverride);
                 }
                 conn.setRequestProperty("Origin",
                         host.contains("music.youtube.com")
@@ -1872,6 +2164,9 @@ public class InnerTubeClient {
         StringBuilder sb = new StringBuilder();
         String line;
         while ((line = r.readLine()) != null) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("request superseded");
+            }
             sb.append(line).append('\n');
             if (sb.length() > 8_000_000) throw new Exception("response too large");
             if (System.currentTimeMillis() > deadlineMs) {
@@ -1998,6 +2293,21 @@ public class InnerTubeClient {
             if (audio.isEmpty()) return r;
             Collections.sort(audio, new Comparator<JSONObject>() {
                 @Override public int compare(JSONObject a, JSONObject b) {
+                    // Dead-format hard avoid before track tier
+                    // (Gerua 2026-12-22, same as NewPipeFallback):
+                    // a per-video-dead format must not win on
+                    // original-track tier over the live alternate.
+                    String ca0 = FluteStreamResolver.formatClassOf(
+                            a.optInt("itag", 0),
+                            a.optString("mimeType", ""), "");
+                    String cb0 = FluteStreamResolver.formatClassOf(
+                            b.optInt("itag", 0),
+                            b.optString("mimeType", ""), "");
+                    boolean da0 = FluteStreamResolver
+                            .isFormatDeadForVideo(videoId, ca0);
+                    boolean db0 = FluteStreamResolver
+                            .isFormatDeadForVideo(videoId, cb0);
+                    if (da0 != db0) return da0 ? 1 : -1;
                     int ta = audioTrackTier(a);
                     int tb = audioTrackTier(b);
                     if (ta != tb) return Integer.compare(ta, tb);

@@ -37,6 +37,8 @@ import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.ResolvingDataSource;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.CacheWriter;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -652,8 +654,15 @@ public class FlutePlaybackService extends MediaSessionService {
         CharSequence t = n.extras.getCharSequence(Notification.EXTRA_TITLE);
         CharSequence x = n.extras.getCharSequence(Notification.EXTRA_TEXT);
         CharSequence sub = n.extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
+        // Photo in signature (2026-12-22 blink): art/no-art
+        // builds of the same song had identical signatures, so
+        // the hold could skip the with-photo re-post (or keep a
+        // photo-less card promoted) — photo gayab/blink.
+        boolean hasArt = n.extras.get(Notification.EXTRA_LARGE_ICON) != null
+                || n.extras.get("android.largeIcon.big") != null;
         return String.valueOf(t) + "|" + String.valueOf(x)
                 + "|" + String.valueOf(sub) + "|" + n.when
+                + "|" + (hasArt ? "art" : "noart")
                 + "|" + holdPlayState()
                 + "|" + foregroundHoldStateCounter;
     }
@@ -1208,7 +1217,7 @@ public class FlutePlaybackService extends MediaSessionService {
      *  new one), and an incident older than 5 min resets. */
     private static final java.util.Map<String, long[]> sErrorRetryIncident =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private static final int MAX_ERROR_RETRIES = 2;
+    private static final int MAX_ERROR_RETRIES = 3; // RiMusic-arch 2026-12-22: 403 par iframe se pehle teesra fresh try (alt-stash aged + fresh + fresh dusra format); READY incident reset karta hai, loop bounded hai
     /** mediaId whose 2004 in-place retry extraction is running,
      *  "" when none. The toggle needs it: during the retry the
      *  player is IDLE with playWhenReady still true, so a tap is
@@ -1534,9 +1543,11 @@ public class FlutePlaybackService extends MediaSessionService {
      *  distinct name "two" (APK >= 1.8.33; older APKs got "one"
      *  from the web, so notification double-taps restarted). */
     private static volatile boolean sRepeatTwo = false;
-    private static volatile long sLastRepeat2NextAtMs = 0;
-    private static volatile long sLastRepeat2PrevAtMs = 0;
-    private static final long REPEAT2_DOUBLE_MS = 800;
+    // Double-tap gate state lives in FluteRepeatNative (2026-12-22):
+    // one native source of truth shared by notification, session /
+    // headphone and (via the bridge) in-app Next/Prev, replacing the
+    // separate native fields + web timer that could not see each
+    // other's first tap.
     /** v1.9.46: notification heart colour — web syncs whether the
      *  current song is liked / in its source playlist; red heart
      *  when true, white otherwise. Read by buildCustomLayout and
@@ -1932,7 +1943,7 @@ public class FlutePlaybackService extends MediaSessionService {
             sRepeatModeName = m;
             sRepeatAll = "all".equals(m);
             sRepeatTwo = "two".equals(m);
-            if (!sRepeatTwo) { sLastRepeat2NextAtMs = 0; sLastRepeat2PrevAtMs = 0; }
+            if (!sRepeatTwo) { FluteRepeatNative.reset(); }
             FlutePlaybackService s = sInstance;
             // Timeline: repeat-all loops the full timeline inside
             // ExoPlayer. Stage 1 keeps ONE/OFF only (see
@@ -2076,24 +2087,207 @@ public class FlutePlaybackService extends MediaSessionService {
         persistNativeQueueLocked(ctx, true);
     }
 
+    // Native-queue list save (20-audit native): serialize + write
+    // OFF the main thread. Snapshot (primitive rows + scalars) is
+    // taken under sNativeQueueLock — that copy is the only main-
+    // thread work; JSONArray building + prefs write run on a
+    // single background thread. Revision still bumps immediately
+    // (owner protocol), writes coalesce 700ms so a rapid-Next
+    // burst writes only its latest state.
+    // Scheduled-write flag lifecycle: ON when the coalesced write
+    // is scheduled (sPersistScheduled=true, future stored);
+    // clear success AND failure when the write runnable starts
+    // (it takes the latest snapshot, so a mutation during the
+    // write schedules a fresh one); expiry 700ms coalesce window;
+    // readers persistNativeQueueLocked + flushNativeQueuePersist.
+    // Flush semantics preserved: flush cancels the pending
+    // coalesce, snapshots current state, writes it on the bg
+    // thread and waits (bounded 2s) — onDestroy/onTaskRemoved
+    // still leave the latest list on disk; timeout/rejection
+    // falls back to an inline write with a log, never silent loss.
+    private static final class QueueSnapshot {
+        final java.util.List<String[]> rows;
+        final java.util.List<Long> durations;
+        final int index;
+        final String repeat;
+        final float speed;
+        final boolean isPlaylist;
+        final boolean noRefill;
+        final long revision;
+        final String webSession;
+        final long webRevision;
+        final String signature;
+        QueueSnapshot(java.util.List<String[]> rows,
+                      java.util.List<Long> durations, int index,
+                      String repeat, float speed, boolean isPlaylist,
+                      boolean noRefill, long revision, String webSession,
+                      long webRevision, String signature) {
+            this.rows = rows;
+            this.durations = durations;
+            this.index = index;
+            this.repeat = repeat;
+            this.speed = speed;
+            this.isPlaylist = isPlaylist;
+            this.noRefill = noRefill;
+            this.revision = revision;
+            this.webSession = webSession;
+            this.webRevision = webRevision;
+            this.signature = signature;
+        }
+    }
+
+    /** Caller MUST hold sNativeQueueLock. Primitive snapshot only —
+     *  no JSON building under the lock or on the caller thread. */
+    private static QueueSnapshot snapshotNativeQueueLocked() {
+        java.util.List<String[]> rows =
+                new java.util.ArrayList<>(sNativeQueue.size());
+        java.util.List<Long> durations =
+                new java.util.ArrayList<>(sNativeQueue.size());
+        for (JSONObject e : sNativeQueue) {
+            if (e == null) {
+                rows.add(new String[]{"", "", "", "", ""});
+                durations.add(0L);
+            } else {
+                rows.add(new String[]{
+                        e.optString("videoId", ""),
+                        e.optString("instanceId", ""),
+                        e.optString("title", ""),
+                        e.optString("artist", ""),
+                        e.optString("artworkUrl", "")});
+                durations.add(e.optLong("durationMs", 0));
+            }
+        }
+        return new QueueSnapshot(rows, durations, sNativeQueueIndex,
+                sRepeatModeName, sPlaybackSpeed, sQueueIsPlaylist,
+                sQueueNoRefillAtEnd, sNativeQueueRevision,
+                sQueueWebSessionId, sQueueWebRevision, sQueueSignature);
+    }
+
+    private static final java.util.concurrent.ScheduledExecutorService
+            sPersistExecutor =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                    r -> {
+                        Thread t = new Thread(r, "Flute-QueuePersist");
+                        t.setDaemon(true);
+                        return t;
+                    });
+    private static final Object sPersistLock = new Object();
+    private static Context sPersistCtx;
+    private static QueueSnapshot sPersistLatest;
+    private static boolean sPersistScheduled;
+    private static java.util.concurrent.ScheduledFuture<?> sPersistFuture;
+    private static final ThreadLocal<Boolean> sInPersistThread =
+            new ThreadLocal<>();
+
+    private static final Runnable sPersistRunnable = () -> {
+        Context ctx;
+        QueueSnapshot snap;
+        synchronized (sPersistLock) {
+            sPersistScheduled = false;
+            sPersistFuture = null;
+            ctx = sPersistCtx;
+            snap = sPersistLatest;
+            sPersistLatest = null;
+        }
+        if (ctx == null || snap == null) return;
+        sInPersistThread.set(Boolean.TRUE);
+        try {
+            writeNativeQueueSnapshot(ctx, snap);
+        } finally {
+            sInPersistThread.remove();
+        }
+    };
+
+    static void flushNativeQueuePersist() {
+        Context ctx;
+        QueueSnapshot snap;
+        synchronized (sPersistLock) {
+            if (sPersistFuture != null) {
+                sPersistFuture.cancel(false);
+                sPersistFuture = null;
+            }
+            sPersistScheduled = false;
+            ctx = sPersistCtx;
+            sPersistLatest = null;
+        }
+        if (ctx == null) return;
+        synchronized (sNativeQueueLock) {
+            snap = snapshotNativeQueueLocked();
+        }
+        if (Boolean.TRUE.equals(sInPersistThread.get())) {
+            writeNativeQueueSnapshot(ctx, snap);
+            return;
+        }
+        try {
+            sPersistExecutor.submit(() -> {
+                sInPersistThread.set(Boolean.TRUE);
+                try {
+                    writeNativeQueueSnapshot(ctx, snap);
+                } finally {
+                    sInPersistThread.remove();
+                }
+            }).get(2, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE",
+                    "queue persist flush bg write failed (" + t
+                    + ") — inline write");
+            writeNativeQueueSnapshot(ctx, snap);
+        }
+    }
+
     private static void persistNativeQueueLocked(Context ctx,
                                                  boolean queueMutation) {
         if (queueMutation) sNativeQueueRevision++;
         if (ctx == null) return;
+        QueueSnapshot snap = snapshotNativeQueueLocked();
+        synchronized (sPersistLock) {
+            sPersistCtx = ctx.getApplicationContext();
+            sPersistLatest = snap;
+            if (sPersistScheduled) return;
+            sPersistScheduled = true;
+            try {
+                sPersistFuture = sPersistExecutor.schedule(
+                        sPersistRunnable, 700L,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable t) {
+                sPersistScheduled = false;
+                sPersistFuture = null;
+                DiagnosticsLog.log("STATE",
+                        "queue persist schedule failed: " + t);
+            }
+        }
+    }
+
+    /** Background thread only (flush fallback excepted): build the
+     *  JSON and write prefs from the snapshot. */
+    private static void writeNativeQueueSnapshot(Context ctx,
+                                                 QueueSnapshot snap) {
         try {
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < snap.rows.size(); i++) {
+                String[] r = snap.rows.get(i);
+                JSONObject o = new JSONObject();
+                o.put("videoId", r[0]);
+                o.put("instanceId", r[1]);
+                o.put("title", r[2]);
+                o.put("artist", r[3]);
+                o.put("artworkUrl", r[4]);
+                o.put("durationMs", snap.durations.get(i));
+                arr.put(o);
+            }
             SharedPreferences prefs = ctx.getSharedPreferences(
                     NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE);
             SharedPreferences.Editor ed = prefs.edit();
-            ed.putString(NATIVE_QUEUE_KEY_JSON, nativeQueueJsonLocked().toString());
-            ed.putInt(NATIVE_QUEUE_KEY_INDEX, sNativeQueueIndex);
-            ed.putString(NATIVE_QUEUE_KEY_REPEAT, sRepeatModeName);
-            ed.putFloat(NATIVE_QUEUE_KEY_SPEED, sPlaybackSpeed);
-            ed.putBoolean(NATIVE_QUEUE_KEY_IS_PLAYLIST, sQueueIsPlaylist);
-            ed.putBoolean(NATIVE_QUEUE_KEY_NO_REFILL, sQueueNoRefillAtEnd);
-            ed.putLong(NATIVE_QUEUE_KEY_REVISION, sNativeQueueRevision);
-            ed.putString(NATIVE_QUEUE_KEY_WEB_SESSION, sQueueWebSessionId);
-            ed.putLong(NATIVE_QUEUE_KEY_WEB_REVISION, sQueueWebRevision);
-            ed.putString(NATIVE_QUEUE_KEY_SIGNATURE, sQueueSignature);
+            ed.putString(NATIVE_QUEUE_KEY_JSON, arr.toString());
+            ed.putInt(NATIVE_QUEUE_KEY_INDEX, snap.index);
+            ed.putString(NATIVE_QUEUE_KEY_REPEAT, snap.repeat);
+            ed.putFloat(NATIVE_QUEUE_KEY_SPEED, snap.speed);
+            ed.putBoolean(NATIVE_QUEUE_KEY_IS_PLAYLIST, snap.isPlaylist);
+            ed.putBoolean(NATIVE_QUEUE_KEY_NO_REFILL, snap.noRefill);
+            ed.putLong(NATIVE_QUEUE_KEY_REVISION, snap.revision);
+            ed.putString(NATIVE_QUEUE_KEY_WEB_SESSION, snap.webSession);
+            ed.putLong(NATIVE_QUEUE_KEY_WEB_REVISION, snap.webRevision);
+            ed.putString(NATIVE_QUEUE_KEY_SIGNATURE, snap.signature);
             ed.apply();
         } catch (Throwable ignored) {
         }
@@ -2630,6 +2824,63 @@ public class FlutePlaybackService extends MediaSessionService {
         return null;
     }
 
+    /** Offline urgent fast-serve (20-audit native): provably
+     *  offline + an aged cached URL and/or a precached/downloaded
+     *  head on disk => serve that first, skip extraction entirely
+     *  (extraction can only fail offline and burn seconds before
+     *  the park). Null when nothing serveable exists — caller
+     *  then fails fast into the existing offline park. Downloaded
+     *  (complete) tracks are handled before this everywhere. */
+    private FluteStreamResolver.AudioResult offlineServeResult(
+            String videoId) {
+        try {
+            FluteStreamResolver.Cache.Entry aged =
+                    FluteStreamResolver.Cache.peek(videoId);
+            long head = FluteAudioCache.cachedHeadBytes(
+                    getApplicationContext(), videoId, 512L * 1024L);
+            if (aged != null && (head > 0
+                    || !aged.isExpired(System.currentTimeMillis()))) {
+                FluteStreamResolver.AudioResult hit =
+                        new FluteStreamResolver.AudioResult();
+                hit.url = aged.url;
+                hit.bitrate = aged.bitrate;
+                hit.mimeType = aged.mimeType;
+                hit.formatName = aged.formatName;
+                hit.formatClass = aged.formatClass;
+                hit.itag = aged.itag;
+                hit.durationSec = aged.durationSec;
+                hit.mintedAtMs = aged.fetchedAtMs;
+                hit.userAgent = aged.userAgent;
+                hit.source = (aged.source == null || aged.source.isEmpty()
+                        ? "cache" : aged.source) + "/offline-fast";
+                DiagnosticsLog.log("ENGINE",
+                        "offline fast-serve aged link \"" + videoId
+                        + "\" head=" + head + "B — extraction skipped");
+                return hit;
+            }
+            if (head > 0) {
+                FluteAudioCache.DownloadEntry dl =
+                        FluteAudioCache.getDownload(
+                                getApplicationContext(), videoId);
+                if (dl != null && dl.url != null && !dl.url.isEmpty()) {
+                    FluteStreamResolver.AudioResult hit =
+                            new FluteStreamResolver.AudioResult();
+                    hit.url = dl.url;
+                    hit.formatClass =
+                            FluteStreamResolver.formatClassOfUrl(dl.url);
+                    hit.source = "precached-head/offline-fast";
+                    DiagnosticsLog.log("ENGINE",
+                            "offline fast-serve precached head \""
+                            + videoId + "\" head=" + head
+                            + "B — extraction skipped");
+                    return hit;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private void resolveQueueStream(final String videoId,
                                     final FluteStreamResolver.AudioCallback cb) {
         resolveQueueStream(videoId, false, true, cb);
@@ -2646,8 +2897,26 @@ public class FlutePlaybackService extends MediaSessionService {
                     + videoId + "\" — no extraction");
             final FluteStreamResolver.AudioResult hit = new FluteStreamResolver.AudioResult();
             hit.url = offline;
-            new android.os.Handler(android.os.Looper.getMainLooper())
-                    .post(() -> cb.onResult(hit));
+            mainHandler.post(() -> cb.onResult(hit));
+            return;
+        }
+        // Offline urgent: aged/precached head serves first; with
+        // nothing serveable, fail fast into the existing offline
+        // park instead of a doomed extraction + fresh retry.
+        if (urgent && !forceFresh && isOfflineNow()) {
+            FluteStreamResolver.AudioResult offlineHit =
+                    offlineServeResult(videoId);
+            if (offlineHit != null) {
+                mainHandler.post(() -> cb.onResult(offlineHit));
+                return;
+            }
+            final FluteStreamResolver.AudioResult failed =
+                    new FluteStreamResolver.AudioResult();
+            failed.error = "offline-no-cache: provably offline and "
+                    + "no downloaded/aged/precached head for " + videoId;
+            DiagnosticsLog.log("ENGINE", failed.error
+                    + " — park, extraction skipped");
+            mainHandler.post(() -> cb.onResult(failed));
             return;
         }
         // Urgent advance never gambles on an aged cached link;
@@ -2675,8 +2944,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 hit.mintedAtMs = cached.fetchedAtMs;
                 hit.userAgent = cached.userAgent;
                 hit.source = cached.source;
-                new android.os.Handler(android.os.Looper.getMainLooper())
-                        .post(() -> cb.onResult(hit));
+                mainHandler.post(() -> cb.onResult(hit));
                 return;
             }
             if (urgent) {
@@ -3116,6 +3384,26 @@ public class FlutePlaybackService extends MediaSessionService {
     private void scheduleQueueNeighbourPrefetch(final int fromIndex, final int step) {
         try {
             final long generation = ++queuePrefetchGeneration;
+            // Skip/landing: precache writers for songs that are no
+            // longer depth-2 neighbours in the new direction are
+            // cancelled now, not left competing with the new song.
+            try {
+                java.util.Set<String> keep = new java.util.HashSet<>();
+                int direction = step < 0 ? -1 : 1;
+                synchronized (sNativeQueueLock) {
+                    int idx = fromIndex;
+                    for (int depth = 0; depth < 2; depth++) {
+                        idx = findPlayableIndexLocked(
+                                idx + direction, direction);
+                        if (idx < 0 || idx >= sNativeQueue.size()) break;
+                        String vid = sNativeQueue.get(idx)
+                                .optString("videoId", "");
+                        if (!vid.isEmpty()) keep.add(vid);
+                    }
+                }
+                cancelPrecacheExcept(keep, "skip/landing reschedule");
+            } catch (Throwable ignored) {
+            }
             if (pendingQueuePrefetch != null) {
                 mainHandler.removeCallbacks(pendingQueuePrefetch);
             }
@@ -3135,7 +3423,282 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
-    /** Native stream-URL prefetch. At most one neighbour URL; never audio bytes. */
+    // RiMusic-architecture bytes pre-cache (2026-12-22, user:
+    // "sab kuch ri music wala hi karo same to same"; apna code,
+    // koi copy nahi). Pehle neighbour prefetch sirf URL garam
+    // karta tha — Next par link milne ke baad bhi 0.8-2.7s
+    // buffering lagti thi. Ab agle gaane ke pehle bytes bhi
+    // shared SimpleCache me aa jate hain (key=videoId, wahi jo
+    // playback padhta hai), to Next disk se shuru hota hai.
+    // Auto-save rule UNCHANGED: ye spans registry/Downloads me
+    // nahi jate, 5-play/10-min rule waisa hi hai; LRU evictor
+    // inhe kabhi bhi hata sakta hai. +1 ko 512KB (~30s opus),
+    // +2 ko 256KB. Ek videoId par ek writer, offline/paused par
+    // nahi, head pehle se cached ho to skip.
+    private static final long PRECACHE_NEXT_BYTES = 512L * 1024L;
+    private static final long PRECACHE_NEXT2_BYTES = 256L * 1024L;
+    private static final java.util.concurrent.ExecutorService
+            sPrecacheExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2);
+
+    // Writer lifecycle (20-audit native). One job per videoId,
+    // stored with its CacheWriter + Future so skip/pause/offline/
+    // destroy can actually cancel the writer, not just forget it.
+    // ON: job putIfAbsent in precacheNeighbourBytes. Clear success:
+    // writer.cache() returns, finally removes only its own job.
+    // Clear failure: same finally on throw; submit() throwing
+    // removes the job in the catch around submit; a queued job
+    // cancelled before it runs is removed by the canceller.
+    // Expiry: generation + still-neighbour + online + playing
+    // rechecked at writer start; a stale job aborts itself.
+    // Readers: cancelPrecache* hooks + the writer start recheck.
+    private static final class PrecacheJob {
+        final String videoId;
+        volatile long generation;
+        volatile CacheWriter writer;
+        volatile java.util.concurrent.Future<?> future;
+        volatile boolean cancelled;
+        PrecacheJob(String videoId, long generation) {
+            this.videoId = videoId;
+            this.generation = generation;
+        }
+    }
+    private static final java.util.Map<String, PrecacheJob>
+            sPrecacheJobs = new java.util.concurrent.ConcurrentHashMap<>();
+    // Defer-chain dedupe: at most one pending buffering-defer per
+    // videoId. ON: add before postDelayed. Clear: defer runnable
+    // removes itself before re-entering; cancel hooks clear all.
+    // Expiry: bounded attempts (10 x 1.5s) + generation recheck.
+    private static final java.util.Set<String> sPrecacheDeferPending =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private static void cancelPrecacheJob(PrecacheJob job, String why) {
+        if (job == null) return;
+        job.cancelled = true;
+        CacheWriter w = job.writer;
+        if (w != null) {
+            try { w.cancel(); } catch (Throwable ignored) {}
+        }
+        java.util.concurrent.Future<?> f = job.future;
+        if (f != null && f.cancel(false)) {
+            // Queued job will never run its finally — remove here.
+            sPrecacheJobs.remove(job.videoId, job);
+        }
+        DiagnosticsLog.log("ENGINE", "neighbour precache cancelled \""
+                + job.videoId + "\" (" + why + ")");
+    }
+
+    static void cancelPrecacheFor(String videoId, String why) {
+        if (videoId == null || videoId.isEmpty()) return;
+        sPrecacheDeferPending.remove(videoId);
+        PrecacheJob job = sPrecacheJobs.get(videoId);
+        if (job != null) cancelPrecacheJob(job, why);
+    }
+
+    private static void cancelAllPrecache(String why) {
+        sPrecacheDeferPending.clear();
+        for (PrecacheJob job
+                : new java.util.ArrayList<>(sPrecacheJobs.values())) {
+            cancelPrecacheJob(job, why);
+        }
+    }
+
+    private static void cancelPrecacheExcept(
+            java.util.Set<String> keepVideoIds, String why) {
+        for (PrecacheJob job
+                : new java.util.ArrayList<>(sPrecacheJobs.values())) {
+            if (keepVideoIds == null
+                    || !keepVideoIds.contains(job.videoId)) {
+                sPrecacheDeferPending.remove(job.videoId);
+                cancelPrecacheJob(job, why);
+            }
+        }
+    }
+
+    /** Still a neighbour (within depth 2, not the current entry)
+     *  of the queue pointer / player index? */
+    private boolean isStillNeighbour(String videoId) {
+        try {
+            synchronized (sNativeQueueLock) {
+                int pointer = sNativeQueueIndex;
+                for (int i = Math.max(0, pointer - 2);
+                        i <= Math.min(sNativeQueue.size() - 1, pointer + 2);
+                        i++) {
+                    if (i == pointer) continue;
+                    JSONObject e = sNativeQueue.get(i);
+                    if (e != null && videoId.equals(
+                            e.optString("videoId", ""))) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private void precacheNeighbourBytes(final String videoId,
+                                        final String url,
+                                        final String userAgent,
+                                        final int remaining) {
+        precacheNeighbourBytes(videoId, url, userAgent, remaining,
+                0, queuePrefetchGeneration);
+    }
+
+    private void precacheNeighbourBytes(final String videoId,
+                                        final String url,
+                                        final String userAgent,
+                                        final int remaining,
+                                        final long generation) {
+        precacheNeighbourBytes(videoId, url, userAgent, remaining,
+                0, generation);
+    }
+
+    private void precacheNeighbourBytes(final String videoId,
+                                        final String url,
+                                        final String userAgent,
+                                        final int remaining,
+                                        final int deferAttempts,
+                                        final long generation) {
+        try {
+            if (videoId == null || videoId.isEmpty()
+                    || url == null || url.isEmpty()) return;
+            if (isOfflineNow()) return;
+            if (player == null || !player.getPlayWhenReady()) return;
+            // Current gaana buffer ho raha ho to bytes pre-cache
+            // usi pipe se na lade — READY ke baad (bounded defer,
+            // deduped: one chain per videoId, generation-checked).
+            if (isBufferingCurrent()) {
+                if (deferAttempts < 10
+                        && sPrecacheDeferPending.add(videoId)) {
+                    mainHandler.postDelayed(() -> {
+                        sPrecacheDeferPending.remove(videoId);
+                        if (generation != queuePrefetchGeneration
+                                && !isStillNeighbour(videoId)) {
+                            return;
+                        }
+                        precacheNeighbourBytes(videoId, url,
+                                userAgent, remaining,
+                                deferAttempts + 1, generation);
+                    }, 1500L);
+                }
+                return;
+            }
+            final long target = remaining >= 2
+                    ? PRECACHE_NEXT_BYTES : PRECACHE_NEXT2_BYTES;
+            // 40-audit: downloaded/head/format disk checks moved
+            // into the writer task below — they ran SimpleCache
+            // index queries on the main thread at every warm.
+            final PrecacheJob job = new PrecacheJob(videoId, generation);
+            if (sPrecacheJobs.putIfAbsent(videoId, job) != null) return;
+            final String ua = userAgent != null && !userAgent.isEmpty()
+                    ? userAgent : DEFAULT_UA;
+            try {
+                job.future = sPrecacheExecutor.submit(() -> {
+                    try {
+                        // Start recheck: generation moved AND no
+                        // longer a neighbour, or paused/offline/
+                        // cancelled while queued — abort before
+                        // touching the pipe or the cache.
+                        boolean staleGeneration =
+                                job.generation != queuePrefetchGeneration;
+                        // No player read here (40-audit): this is a
+                        // precache executor thread and ExoPlayer is
+                        // main-looper only. Pause/offline/skip all
+                        // cancel the job (cancelAllPrecache hooks),
+                        // so job.cancelled is the authoritative gate.
+                        if (job.cancelled || isOfflineNow()
+                                || (staleGeneration
+                                    && !isStillNeighbour(videoId))) {
+                            DiagnosticsLog.log("ENGINE",
+                                    "neighbour precache aborted at start \""
+                                    + videoId + "\" cancelled="
+                                    + job.cancelled + " staleGen="
+                                    + staleGeneration);
+                            return;
+                        }
+                        if (staleGeneration) {
+                            job.generation = queuePrefetchGeneration;
+                        }
+                        // Disk checks on this background thread
+                        // (moved off main, 40-audit): downloaded
+                        // tracks need no precache, a full head is
+                        // already warm, format-mix never writes.
+                        if (downloadedUrl(videoId) != null) return;
+                        if (FluteAudioCache.cachedHeadBytes(
+                                getApplicationContext(), videoId,
+                                target) >= target) {
+                            return;
+                        }
+                        if (!FluteAudioCache.precacheFormatOk(
+                                getApplicationContext(), videoId, url)) {
+                            return;
+                        }
+                        CacheDataSource cds =
+                                FluteAudioCache.buildCacheDataSourceForDownload(
+                                        getApplicationContext(), ua);
+                        DataSpec base = FluteAudioCache
+                                .buildDownloadDataSpec(url, videoId);
+                        if (base == null) return;
+                        DataSpec spec = base.buildUpon()
+                                .setLength(target).build();
+                        CacheWriter writer =
+                                new CacheWriter(cds, spec, null, null);
+                        job.writer = writer;
+                        if (job.cancelled) {
+                            try { writer.cancel(); }
+                            catch (Throwable ignored) {}
+                            return;
+                        }
+                        // Writer deadline (40-audit): a trickling
+                        // CDN connection could hold this job (and
+                        // 1 of 2 precache threads, and this
+                        // videoId's slot) indefinitely — read
+                        // timeouts reset per chunk. 30s is ample
+                        // for 512KB; expiry cancels the writer,
+                        // head bytes already cached stay.
+                        Runnable precacheDeadline = () ->
+                                cancelPrecacheJob(job,
+                                        "precache 30s deadline");
+                        mainHandler.postDelayed(precacheDeadline,
+                                30_000L);
+                        try {
+                            writer.cache();
+                        } finally {
+                            mainHandler.removeCallbacks(
+                                    precacheDeadline);
+                        }
+                        DiagnosticsLog.log("ENGINE",
+                                "neighbour bytes pre-cached \"" + videoId
+                                + "\" head=" + FluteAudioCache.cachedHeadBytes(
+                                        getApplicationContext(), videoId, target)
+                                + "/" + target + "B");
+                    } catch (Throwable t) {
+                        // Pre-cache fail = purana raasta (URL garam hai,
+                        // Next network se buffer karega). Kabhi crash nahi.
+                        DiagnosticsLog.log("ENGINE",
+                                "neighbour bytes pre-cache miss \"" + videoId
+                                + "\": " + t.getClass().getSimpleName());
+                    } finally {
+                        job.writer = null;
+                        sPrecacheJobs.remove(videoId, job);
+                    }
+                });
+            } catch (Throwable submitFailed) {
+                // execute()/submit() itself threw (executor shut
+                // down / rejected): the in-flight entry must not
+                // leak and block this videoId forever.
+                sPrecacheJobs.remove(videoId, job);
+                DiagnosticsLog.log("ENGINE",
+                        "neighbour precache submit failed \"" + videoId
+                        + "\": " + submitFailed.getClass().getSimpleName());
+                return;
+            }
+            if (job.cancelled) cancelPrecacheJob(job, "cancelled at submit");
+        } catch (Throwable ignored) {}
+    }
+
+    /** Neighbour prefetch depth-2: URL garam + pehle bytes pre-cache. */
     private void prefetchQueueNeighbourAt(final int fromIndex, final int step,
                                           final int remaining,
                                           final long generation) {
@@ -3146,14 +3709,27 @@ public class FlutePlaybackService extends MediaSessionService {
             if (sInstance != this || isFinishingPlaybackService()
                     || generation != queuePrefetchGeneration || remaining <= 0) return;
             final String nextVideoId;
+            final String nextArtworkUrl;
             final int nextIndex;
             final int direction = step < 0 ? -1 : 1;
             synchronized (sNativeQueueLock) {
                 nextIndex = findPlayableIndexLocked(fromIndex + direction, direction);
                 if (nextIndex < 0 || nextIndex >= sNativeQueue.size()) return;
                 nextVideoId = sNativeQueue.get(nextIndex).optString("videoId", "");
+                nextArtworkUrl = sNativeQueue.get(nextIndex)
+                        .optString("artworkUrl", "");
             }
             if (nextVideoId.isEmpty()) return;
+            // Neighbour artwork warm (20-audit native): load the
+            // next card's bitmap into the provider's 3-bitmap LRU
+            // now, so Next posts with photo at 0ms. Display-only,
+            // no re-post, design/buttons/heart untouched.
+            if (notificationProvider != null) {
+                notificationProvider.prefetchArtwork(nextVideoId,
+                        nextArtworkUrl.isEmpty()
+                                ? ytThumbnailUrl(nextVideoId)
+                                : nextArtworkUrl);
+            }
             // Audit batch B: a cached-but-STALE neighbour URL
             // (past the prefetch stale window) must refresh in
             // the background, not count as warmed — the Next tap
@@ -3162,10 +3738,20 @@ public class FlutePlaybackService extends MediaSessionService {
             // skips straight to the next neighbour.
             FluteStreamResolver.Cache.Entry neighbourCached =
                     FluteStreamResolver.Cache.get(nextVideoId);
-            if (downloadedUrl(nextVideoId) != null
+            // One registry+span query, not two (40-audit: this ran
+            // on the main thread at every neighbour warm).
+            boolean neighbourDownloaded =
+                    downloadedUrl(nextVideoId) != null;
+            if (neighbourDownloaded
                     || (neighbourCached != null
                         && !neighbourCached.isStaleForPrefetch(
                                 System.currentTimeMillis()))) {
+                if (neighbourCached != null && !neighbourDownloaded) {
+                    precacheNeighbourBytes(nextVideoId,
+                            neighbourCached.url,
+                            neighbourCached.userAgent, remaining,
+                            generation);
+                }
                 prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
                 return;
             }
@@ -3192,6 +3778,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     FluteStreamResolver.Cache.putResult(nextVideoId, result);
                     DiagnosticsLog.log("ENGINE", "native queue prefetch cached \""
                             + nextVideoId + "\" via " + result.source);
+                    precacheNeighbourBytes(nextVideoId, result.url,
+                            result.userAgent, remaining, generation);
                 } else {
                     // A superseded/promoted/destroyed result is a
                     // cancellation, not an extraction failure —
@@ -3279,7 +3867,10 @@ public class FlutePlaybackService extends MediaSessionService {
                         + "\" (" + (result == null || result.error == null
                         ? "extraction failed" : result.error) + ")"
                         + (retriedFresh ? "" : " — retrying fresh once"));
-                if (!retriedFresh) {
+                boolean offlineNoCache = result != null
+                        && result.error != null
+                        && result.error.startsWith("offline-no-cache");
+                if (!retriedFresh && !offlineNoCache) {
                     // Keep pending (refresh its expiry) across the
                     // retry so the stale-sync guard still holds.
                     if (sPendingAdvanceIndex == playableIndex) {
@@ -3865,6 +4456,16 @@ public class FlutePlaybackService extends MediaSessionService {
                                 + videoId + "\"");
             }
         }
+        if ((result == null || result.url == null
+                || result.url.isEmpty()) && isOfflineNow()) {
+            // Timeline Next/auto-advance open, provably offline:
+            // aged/precached head first, else fail fast (the
+            // advance park owns the no-cache case).
+            result = offlineServeResult(videoId);
+            if (result == null) {
+                throw new IOException("offline-no-cache for " + videoId);
+            }
+        }
         if (result == null || result.url == null
                 || result.url.isEmpty()) {
             result = resolveQueueStreamOnce(videoId, false);
@@ -3881,6 +4482,10 @@ public class FlutePlaybackService extends MediaSessionService {
             // abandons the stale period on its own.
             String err = result != null && result.error != null
                     ? result.error : "";
+            if (err.contains("offline-no-cache")) {
+                throw new IOException(
+                        "offline-no-cache for " + videoId);
+            }
             if (err.contains("superseded")
                     || err.contains("promoted to urgent")
                     || err.contains("service destroyed")) {
@@ -4004,6 +4609,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 DiagnosticsLog.log("ENGINE", diag);
             }
         } catch (Throwable ignored) {}
+        // Format-mix guard at actual open: cancel any precache
+        // writer for this song (no longer a neighbour), then
+        // evict a mismatched/unknown partial head before
+        // CacheDataSource can serve mixed spans.
+        cancelPrecacheFor(videoId, "playback open");
+        FluteAudioCache.guardPlaybackFormat(getApplicationContext(),
+                videoId, result.url, result.formatClass);
         String mediaId = instanceId.isEmpty()
                 ? videoId : videoId + "#" + instanceId;
         putUa(mediaId, uaOf(result));
@@ -4011,7 +4623,8 @@ public class FlutePlaybackService extends MediaSessionService {
             putResolvedFormat(mediaId, result.formatClass);
         }
         return spec.buildUpon()
-                .setUri(Uri.parse(result.url))
+                .setUri(Uri.parse(
+                        FluteStreamResolver.withRangeParam(result.url)))
                 .setKey(videoId)
                 .setHttpRequestHeaders(
                         headersWithUa(spec, uaOf(result)))
@@ -4992,6 +5605,9 @@ public class FlutePlaybackService extends MediaSessionService {
             // for a play tapped into a paused buffer.
             updateCustomLayout(showPauseIcon());
             if (!playWhenReady) {
+                // Pause: neighbour byte writers stop (head bytes
+                // already cached stay; resume reschedules).
+                cancelAllPrecache("pause");
                 schedulePausedForegroundHold(false);
                 disarmStallWatchdog(false);
             } else {
@@ -5294,8 +5910,23 @@ public class FlutePlaybackService extends MediaSessionService {
                         mainHandler.post(() ->
                                 resumeParkedForNetwork());
                     }
+                    // Photo load that failed offline gets its
+                    // retry now that a network exists (40-audit).
+                    mainHandler.post(() -> {
+                        if (notificationProvider != null) {
+                            notificationProvider.retryArtworkIfMissing();
+                        }
+                    });
                 }
                 @Override public void onLost(Network network) {
+                    // Offline: precache writers only burn radio
+                    // retrying — cancel (provably-offline recheck
+                    // on main before cancelling).
+                    mainHandler.post(() -> {
+                        if (isOfflineNow()) {
+                            cancelAllPrecache("offline");
+                        }
+                    });
                     lastNetworkDesc = "no network";
                     DiagnosticsLog.log("NETWORK", "LOST — no default network (change #"
                             + DiagnosticsLog.count("network-change")
@@ -5821,17 +6452,11 @@ public class FlutePlaybackService extends MediaSessionService {
 
     private boolean tryNativeRadioRefill() {
         if (sWebEngineActive) return false;
-        // Audit batch B: offline fast-fail. The RDAMVM fetch
-        // cannot succeed with no network; starting it paused
-        // the old song (manual Next) and stranded playback
-        // until the 12s watchdog recovery. Refusing here keeps
-        // the old song playing on a manual Next and lets the
-        // ENDED/terminal callers wrap/stop immediately.
-        if (isOfflineNow()) {
-            DiagnosticsLog.log("REFILL",
-                    "native radio refill refused — offline (fast-fail)");
-            return false;
-        }
+        // Offline fast-fail moved below the seed read
+        // (2026-12-22 cache-share): offline + a fresh shared
+        // FluteSimilarNative cache entry for this seed refills
+        // with zero network; offline + nothing cached refuses
+        // exactly as the audit-batch-B gate did.
         // REFILL gate (2026-12-21 blink log): radio fetch during
         // 403 recovery competed for 4G with the retry extraction.
         // Recovery owns the network until READY/terminal.
@@ -5863,6 +6488,27 @@ public class FlutePlaybackService extends MediaSessionService {
             if (seedVideoId.isEmpty()) return false;
             gen = sNativeAdvanceGen.get();
         }
+        // Audit batch B offline fast-fail, cache-share aware:
+        // a fresh RDAMVM fetch cannot succeed with no network;
+        // starting it paused the old song (manual Next) and
+        // stranded playback until the 12s watchdog recovery.
+        // Refusing keeps the old song playing on a manual Next
+        // and lets ENDED/terminal callers wrap/stop immediately.
+        // BUT a fresh shared cache entry (web similar already
+        // fetched this seed) or an in-flight shared fetch is
+        // answered with zero new network, so refill proceeds.
+        final boolean refillOffline = isOfflineNow();
+        if (refillOffline
+                && !FluteSimilarNative.hasFreshOrInFlight(seedVideoId)) {
+            DiagnosticsLog.log("REFILL",
+                    "native radio refill refused — offline, no shared cache (fast-fail)");
+            return false;
+        }
+        if (refillOffline) {
+            DiagnosticsLog.log("REFILL",
+                    "native radio refill offline but shared similar cache/in-flight for \""
+                            + seedVideoId + "\" — serving without network");
+        }
         long refillNowMs = System.currentTimeMillis();
         if (seedVideoId.equals(sRadioRefillSeed)
                 && sRadioRefillGen == gen
@@ -5889,7 +6535,7 @@ public class FlutePlaybackService extends MediaSessionService {
         int radioRefills = DiagnosticsLog.count("native-radio-refill");
         int seedRefills = DiagnosticsLog.count("native-radio-seed:" + seedVideoId);
         DiagnosticsLog.log("REFILL", "native radio refill #" + radioRefills
-                + ": fetching RDAMVM for \"" + seedVideoId + "\" (seed refill #"
+                + ": RDAMVM via shared FluteSimilarNative cache for \"" + seedVideoId + "\" (seed refill #"
                 + seedRefills + ")"
                 + (seedRefills >= 3 ? " — LOOP? same seed refilled " + seedRefills + "x" : ""));
         // Watchdog: radio fetch 12s me jawab na de to refill state
@@ -5917,15 +6563,34 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         }, 12_000L);
         try {
-        sRadioClient.getRadio(seedVideoId, result -> {
+        // Cache-share (2026-12-22): refill goes through
+        // FluteSimilarNative — the SAME per-seed 10min cache +
+        // in-flight dedupe the bridge similar path uses. Same
+        // seed from web similar + queue-end refill = one RDAMVM
+        // fetch total; cache hit = zero network (works offline);
+        // no enrich race, so append is never delayed by iTunes.
+        // Payload callback may arrive synchronously (cache hit)
+        // on this thread, so hop to mainHandler: the append /
+        // playQueueEntryAt body below assumes the main thread,
+        // exactly as the old getRadio main-thread callback did.
+        // The 12s watchdog above still bounds a hung fetch and
+        // refillFailedRecovery behaviour is unchanged.
+        FluteSimilarNative.requestForRefill(sRadioClient, seedVideoId,
+                refillOffline, payloadJson -> mainHandler.post(() -> {
             try {
                 if (gen != sNativeAdvanceGen.get()) {
                     DiagnosticsLog.log("ENGINE", "stale radio batch discarded for \"" + seedVideoId + "\" (generation moved)");
                     return;
                 }
-                if (result == null || result.tracks == null || result.tracks.isEmpty()) {
+                JSONObject payload = new JSONObject(
+                        payloadJson == null ? "{}" : payloadJson);
+                String refillError = payload.optString("error", "");
+                org.json.JSONArray refillTracks =
+                        payload.optJSONArray("tracks");
+                if (!refillError.isEmpty() || refillTracks == null
+                        || refillTracks.length() == 0) {
                     DiagnosticsLog.log("STATE", "native radio refill: empty/failed for \"" + seedVideoId + "\""
-                            + (result != null && result.error != null && !result.error.isEmpty() ? " (" + result.error + ")" : "")
+                            + (!refillError.isEmpty() ? " (" + refillError + ")" : "")
                             + " — recovery");
                     refillFailedRecovery("empty/failed batch");
                     return;
@@ -5973,18 +6638,27 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (e != null) queued.add(e.optString("videoId", ""));
                     }
                     out[0] = sNativeQueue.size();
-                    for (InnerTubeClient.Track t : result.tracks) {
-                        if (t == null || t.videoId == null || t.videoId.isEmpty()) continue;
-                        if (queued.contains(t.videoId)) continue;
+                    for (int ti = 0; ti < refillTracks.length(); ti++) {
+                        JSONObject t = refillTracks.optJSONObject(ti);
+                        if (t == null) continue;
+                        String tVideoId = t.optString("videoId", "");
+                        if (tVideoId.isEmpty()) continue;
+                        if (queued.contains(tVideoId)) continue;
                         JSONObject e = new JSONObject();
-                        e.put("videoId", t.videoId);
+                        e.put("videoId", tVideoId);
                         e.put("instanceId", UUID.randomUUID().toString());
-                        e.put("title", t.title != null ? t.title : "");
-                        e.put("artist", t.artist != null ? t.artist : "");
-                        e.put("artworkUrl", t.thumbnail != null ? t.thumbnail : "");
-                        e.put("durationMs", t.durationSec > 0 ? t.durationSec * 1000 : 0);
+                        // Raw title/artist identity kept; enriched
+                        // iTunes cover (when the shared cache has
+                        // one) wins over the raw YT thumbnail.
+                        e.put("title", t.optString("title", ""));
+                        e.put("artist", t.optString("artist", ""));
+                        String tArt = t.optString("artworkUrl", "");
+                        e.put("artworkUrl", !tArt.isEmpty() ? tArt
+                                : t.optString("thumbnail", ""));
+                        long tDurSec = t.optLong("duration", 0);
+                        e.put("durationMs", tDurSec > 0 ? tDurSec * 1000 : 0);
                         sNativeQueue.add(e);
-                        queued.add(t.videoId);
+                        queued.add(tVideoId);
                         out[1]++;
                     }
                     if (out[1] == 0) {
@@ -6024,7 +6698,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     sRadioRefillGen = -1;
                 }
             }
-        });
+        }));
         } catch (Throwable t) {
             if (sRadioRefillGen == gen) {
                 sRadioRefillSeed = "";
@@ -6105,19 +6779,40 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** Artwork retry (40-audit): the provider's photo load failed
+     *  transiently and no player event will re-post the card, so
+     *  force exactly one rebuild (same design/buttons/heart) to
+     *  re-run the artwork load. Main thread. */
+    void forceCardRefreshForArtwork() {
+        lastLayoutSignature = null;
+        updateCustomLayout(showPauseIcon());
+    }
 
-    /** v1.8.33 Repeat 2 double-tap gate: true on the second tap
-     *  within 800ms (and resets, so a third tap is a fresh single
-     *  restart on the new song — web parity). */
+
+    /** Repeat 2 double-tap gate: true on the second tap within
+     *  800ms on the same track (and resets, so a third tap is a
+     *  fresh single restart on the new song — web parity). The
+     *  gate itself is FluteRepeatNative, shared with the in-app
+     *  buttons via the bridge, so a notification tap followed by
+     *  an in-app tap (or reverse) inside the window is one double,
+     *  not two singles. Track key is the current mediaId
+     *  ("videoId#instanceId", the web's canonical key); with no
+     *  live item the bare current videoId is the best key left —
+     *  a mismatch against an in-app-armed key reads as a safe
+     *  single restart, never a wrong advance. */
     private boolean repeat2DoubleTap(boolean next) {
-        long now = System.currentTimeMillis();
-        long last = next ? sLastRepeat2NextAtMs : sLastRepeat2PrevAtMs;
-        if (now - last > REPEAT2_DOUBLE_MS) {
-            if (next) sLastRepeat2NextAtMs = now; else sLastRepeat2PrevAtMs = now;
-            return false;
+        String trackKey = "";
+        try {
+            if (player != null && player.getCurrentMediaItem() != null) {
+                trackKey = player.getCurrentMediaItem().mediaId;
+            }
+        } catch (Throwable ignored) {
         }
-        if (next) sLastRepeat2NextAtMs = 0; else sLastRepeat2PrevAtMs = 0;
-        return true;
+        if (trackKey == null || trackKey.isEmpty()
+                || "flute-web-engine".equals(trackKey)) {
+            trackKey = sCurrentVideoId == null ? "" : sCurrentVideoId;
+        }
+        return FluteRepeatNative.onTap(next, trackKey);
     }
 
     /** Restart the current song (repeat-one / Repeat-2 single
@@ -6592,6 +7287,11 @@ public class FlutePlaybackService extends MediaSessionService {
         DataSource.Factory httpFactory =
                 () -> new DefaultHttpDataSource.Factory()
                         .setAllowCrossProtocolRedirects(true)
+                        // Pinned (40-audit): Media3 defaults, explicit
+                        // so a library bump cannot silently stretch
+                        // a hung stream socket past the stall budget.
+                        .setConnectTimeoutMs(8000)
+                        .setReadTimeoutMs(8000)
                         .createDataSource();
         DataSource.Factory upstreamFactory;
         {
@@ -6923,9 +7623,27 @@ public class FlutePlaybackService extends MediaSessionService {
         String tombstoneVid = "";
         try {
             if (player == null || failedItem == null
-                    || failedItem.mediaId == null) return false;
+                    || failedItem.mediaId == null) {
+                // Gerua 2026-12-22: this silent return sent the
+                // song straight to the iframe with NO native log
+                // line naming why — never silent again.
+                DiagnosticsLog.log("RECONNECT",
+                        "2004 native retry impossible (player="
+                        + (player != null) + " item="
+                        + (failedItem != null) + " mediaId="
+                        + (failedItem != null
+                            ? failedItem.mediaId : null)
+                        + ") — YT fallback now");
+                return false;
+            }
             final String vid = videoIdOf(failedItem.mediaId);
-            if (vid.isEmpty()) return false;
+            if (vid.isEmpty()) {
+                DiagnosticsLog.log("RECONNECT",
+                        "2004 native retry impossible (empty videoId, "
+                        + "mediaId=" + failedItem.mediaId
+                        + ") — YT fallback now");
+                return false;
+            }
             tombstoneVid = vid;
             // Already recovering this exact item: a second entry
             // (stall stage, double-fired error) must not re-mark,
@@ -8402,6 +9120,12 @@ public class FlutePlaybackService extends MediaSessionService {
         if (artwork != null && !artwork.isEmpty()) {
             meta.setArtworkUri(Uri.parse(artwork));
         }
+        // Format-mix guard + range param (20-audit native): this
+        // intent path bypassed withRangeParam and the head guard.
+        cancelPrecacheFor(intent.getStringExtra(EXTRA_VIDEO_ID),
+                "intent playback open");
+        FluteAudioCache.guardPlaybackFormat(getApplicationContext(),
+                intent.getStringExtra(EXTRA_VIDEO_ID), url, "");
         return new MediaItem.Builder()
                 // v1.8.13: mediaId carries the queue-entry instance id
                 // ("videoId#instanceId") so TrackChanged can tell
@@ -8409,7 +9133,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 // below stays the BARE videoId (signed-URL-proof,
                 // shared across copies — the audio bytes are identical).
                 .setMediaId(expectedMediaId(intent))
-                .setUri(Uri.parse(url))
+                .setUri(Uri.parse(
+                        FluteStreamResolver.withRangeParam(url)))
                 // v1.8.12: OFFLINE CACHE KEY. setCustomCacheKey exists
                 // in 1.4.1 (MediaItem.java:412-415, @UnstableApi,
                 // "only used for progressive streams") and flows
@@ -8502,6 +9227,9 @@ public class FlutePlaybackService extends MediaSessionService {
         String videoId = entry.optString("videoId", "");
         if (videoId.isEmpty()) return null;
         String instanceId = entry.optString("instanceId", "");
+        cancelPrecacheFor(videoId, "queue playback open");
+        FluteAudioCache.guardPlaybackFormat(getApplicationContext(),
+                videoId, url, "");
         putUa(instanceId.isEmpty() ? videoId : videoId + "#" + instanceId,
                 userAgent);
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
@@ -8516,7 +9244,8 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         return new MediaItem.Builder()
                 .setMediaId(instanceId.isEmpty() ? videoId : videoId + "#" + instanceId)
-                .setUri(Uri.parse(url))
+                .setUri(Uri.parse(
+                        FluteStreamResolver.withRangeParam(url)))
                 .setCustomCacheKey(videoId)
                 .setMediaMetadata(meta.build())
                 .build();
@@ -8530,6 +9259,11 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        cancelAllPrecache("onDestroy");
+        if (notificationProvider != null) {
+            notificationProvider.clearSession();
+        }
+        flushNativeQueuePersist();
         queuePrefetchGeneration++;
         if (pendingQueuePrefetch != null) {
             mainHandler.removeCallbacks(pendingQueuePrefetch);
@@ -8619,6 +9353,8 @@ public class FlutePlaybackService extends MediaSessionService {
     @Override
     public void onTaskRemoved(@Nullable Intent rootIntent) {
         try {
+            cancelAllPrecache("task removed");
+            flushNativeQueuePersist();
             DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
             MixSongPlayer.stopIfActive("task removed");
             clearWebEngineMode("task removed");

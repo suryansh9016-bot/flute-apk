@@ -100,6 +100,18 @@ public final class FluteAudioCache {
      *  the custom cache key is what the cache looks up). */
     private static final String PREFS_NAME = "flute_downloads";
 
+    /** Format-class registry (20-audit native): videoId -> "opus"/
+     *  "m4a" of the spans actually on disk under that key. Spans are
+     *  keyed by bare videoId, so an m4a neighbour head + an opus
+     *  urgent URL would otherwise serve m4a head bytes then fetch
+     *  an opus tail into the same key — mixed-format corruption.
+     *  ON: noteHeadFormat at precache/download/playback-open.
+     *  Clear: removeDownload, guard eviction. Expiry: none (spans
+     *  outlive process death, so the record must too); capped at
+     *  256 entries, arbitrary others pruned. Reader:
+     *  guardPlaybackFormat / precacheFormatOk only. */
+    private static final String PREFS_FORMAT_NAME = "flute_cache_format";
+
     private static final Object LOCK = new Object();
     private static SimpleCache sCache;
 
@@ -271,9 +283,24 @@ public final class FluteAudioCache {
             return null;
         }
         return new DataSpec.Builder()
-                .setUri(Uri.parse(url))
+                .setUri(Uri.parse(
+                        FluteStreamResolver.withRangeParam(url)))
                 .setKey(videoId)
                 .build();
+    }
+
+    /** Cached bytes inside [0, length) — head-of-song check for
+     *  neighbour bytes pre-cache (2026-12-22). 0 on any failure. */
+    public static long cachedHeadBytes(Context ctx, String videoId,
+                                       long length) {
+        if (videoId == null || videoId.isEmpty() || length <= 0) return 0;
+        try {
+            Cache cache = getCache(ctx);
+            if (cache == null) return 0;
+            return cache.getCachedBytes(videoId, 0, length);
+        } catch (Exception ignored) {
+            return 0;
+        }
     }
 
     /** Bytes actually on disk for this key (0 when nothing cached). */
@@ -281,6 +308,7 @@ public final class FluteAudioCache {
         if (videoId == null || videoId.isEmpty()) return 0;
         try {
             Cache cache = getCache(ctx);
+            if (cache == null) return 0;
             return cache.getCachedBytes(videoId, 0, C.LENGTH_UNSET);
         } catch (Exception ignored) {
             return 0;
@@ -301,6 +329,7 @@ public final class FluteAudioCache {
         if (videoId == null || videoId.isEmpty()) return false;
         try {
             Cache cache = getCache(ctx);
+            if (cache == null) return false;
             if (expectedBytes > 0) {
                 return cache.getCachedBytes(videoId, 0, expectedBytes) >= expectedBytes;
             }
@@ -324,6 +353,7 @@ public final class FluteAudioCache {
         if (videoId == null || videoId.isEmpty()) return false;
         try {
             Cache cache = getCache(ctx);
+            if (cache == null) return false;
             long len = ContentMetadata.getContentLength(cache.getContentMetadata(videoId));
             if (len != C.LENGTH_UNSET && len > 0) {
                 return cache.getCachedBytes(videoId, 0, len) >= len;
@@ -331,6 +361,139 @@ public final class FluteAudioCache {
             return cache.getCachedBytes(videoId, 0, C.LENGTH_UNSET) > 0;
         } catch (Exception ignored) {
             return false;
+        }
+    }
+
+    private static String classOf(String url, String formatClass) {
+        if (formatClass != null && !formatClass.isEmpty()) {
+            return formatClass;
+        }
+        return FluteStreamResolver.formatClassOfUrl(url);
+    }
+
+    public static String recordedHeadFormat(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return "";
+        try {
+            String v = ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_FORMAT_NAME,
+                            Context.MODE_PRIVATE)
+                    .getString(videoId, "");
+            return v == null ? "" : v;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void noteHeadFormat(Context ctx, String videoId,
+                                      String url, String formatClass) {
+        String cls = classOf(url, formatClass);
+        if (videoId == null || videoId.isEmpty() || cls.isEmpty()) return;
+        try {
+            android.content.SharedPreferences prefs =
+                    ctx.getApplicationContext().getSharedPreferences(
+                            PREFS_FORMAT_NAME, Context.MODE_PRIVATE);
+            if (cls.equals(prefs.getString(videoId, ""))) return;
+            android.content.SharedPreferences.Editor ed = prefs.edit();
+            java.util.Map<String, ?> allFormats = prefs.getAll();
+            if (allFormats.size() > 256
+                    && !prefs.contains(videoId)) {
+                int prune = 64;
+                for (String k : allFormats.keySet()) {
+                    if (prune-- <= 0) break;
+                    if (!k.equals(videoId)) ed.remove(k);
+                }
+            }
+            ed.putString(videoId, cls).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void clearHeadFormat(Context ctx, String videoId) {
+        try {
+            ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_FORMAT_NAME,
+                            Context.MODE_PRIVATE)
+                    .edit().remove(videoId).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** May a precache writer add spans for this URL? No when a
+     *  partial head of a different (or unknown legacy) format is
+     *  already on disk — writing would mix formats under one key.
+     *  Skipping is safest here: the existing spans stay playable
+     *  and the playback guard decides at open time. */
+    public static boolean precacheFormatOk(Context ctx, String videoId,
+                                           String url) {
+        try {
+            String cls = classOf(url, "");
+            if (cls.isEmpty()) return false;
+            // Fast path (40-audit): recorded format already matches
+            // — no SimpleCache index query needed. If spans were
+            // evicted the writer simply rewrites the same format.
+            if (cls.equals(recordedHeadFormat(ctx, videoId))) return true;
+            long head = cachedHeadBytes(ctx, videoId, 512L * 1024L);
+            if (head <= 0) {
+                noteHeadFormat(ctx, videoId, url, cls);
+                return true;
+            }
+            String recorded = recordedHeadFormat(ctx, videoId);
+            if (cls.equals(recorded)) return true;
+            DiagnosticsLog.log("CACHE", "precache skipped format-mix \""
+                    + videoId + "\" head=" + head + "B recorded="
+                    + (recorded.isEmpty() ? "unknown" : recorded)
+                    + " precache=" + cls);
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** Playback-open guard: never serve a partial head whose
+     *  format class differs from (or is unknown vs) the playback
+     *  URL — evict those spans first, then playback streams the
+     *  one format cleanly. A fully-downloaded track is exempt:
+     *  its spans are one coherent format and are served whole,
+     *  the tail is never fetched, and a user download must never
+     *  be evicted by a format guess. Returns true when cached
+     *  spans may be served as-is. */
+    public static boolean guardPlaybackFormat(Context ctx, String videoId,
+                                              String url,
+                                              String formatClass) {
+        if (videoId == null || videoId.isEmpty()) return true;
+        try {
+            String cls = classOf(url, formatClass);
+            if (cls.isEmpty()) return true;
+            // Fast path (40-audit): recorded head format matches the
+            // playback format — spans (if any) are coherent, skip the
+            // disk index queries on the playback-open path. Evicted
+            // spans just stream the same format and re-note it.
+            if (cls.equals(recordedHeadFormat(ctx, videoId))) return true;
+            synchronized (LOCK) {
+                long cached = getCachedBytes(ctx, videoId);
+                if (cached <= 0) {
+                    noteHeadFormat(ctx, videoId, url, cls);
+                    return true;
+                }
+                DownloadEntry dl = getDownload(ctx, videoId);
+                if (dl != null && isFullyCached(ctx, videoId, dl.bytes)) {
+                    return true;
+                }
+                String recorded = recordedHeadFormat(ctx, videoId);
+                if (cls.equals(recorded)) return true;
+                Cache cache = getCache(ctx);
+                if (cache != null) cache.removeResource(videoId);
+                clearHeadFormat(ctx, videoId);
+                noteHeadFormat(ctx, videoId, url, cls);
+                DiagnosticsLog.log("CACHE", "format-mix head evicted \""
+                        + videoId + "\" cached=" + cached + "B recorded="
+                        + (recorded.isEmpty() ? "unknown" : recorded)
+                        + " playback=" + cls
+                        + " — mixed spans never served");
+                return false;
+            }
+        } catch (Exception ignored) {
+            return true;
         }
     }
 
@@ -342,6 +505,7 @@ public final class FluteAudioCache {
         try {
             DownloadEntry e = new DownloadEntry(videoId, url, title, artist, artworkUrl,
                     durationMs, System.currentTimeMillis(), bytes);
+            noteHeadFormat(ctx, videoId, url, "");
             JSONObject o = e.toJson();
             o.put("url", e.url);
             ctx.getApplicationContext()
@@ -397,7 +561,8 @@ public final class FluteAudioCache {
         if (videoId == null || videoId.isEmpty()) return;
         synchronized (LOCK) {
             try {
-                getCache(ctx).removeResource(videoId);
+                SimpleCache cache = getCache(ctx);
+                if (cache != null) cache.removeResource(videoId);
             } catch (Exception ignored) {
             }
             try {
@@ -406,6 +571,7 @@ public final class FluteAudioCache {
                         .edit().remove(videoId).commit();
             } catch (Exception ignored) {
             }
+            clearHeadFormat(ctx, videoId);
         }
     }
 }

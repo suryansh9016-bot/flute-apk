@@ -45,7 +45,10 @@ final class BroadcastNotifications {
                     NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("Updates and announcements from Flute");
             nm.createNotificationChannel(ch);
-        } catch (Throwable ignored) {
+        } catch (Throwable e) {
+            // Audit 2026-12-22: channel fail chup tha — notification
+            // gayab hota aur log me wajah nahi dikhti thi.
+            try { DiagnosticsLog.log("BROADCAST", "channel create failed: " + e); } catch (Throwable ignored) {}
         }
     }
 

@@ -217,8 +217,20 @@ object FlutePoTokenManager {
                     if (inFlight.remove(key, submitted) && !submitted.isDone) {
                         DiagnosticsLog.log("POTOKEN",
                             "mint overall timeout ${MINT_OVERALL_TIMEOUT_MS}ms " +
-                                "videoId=\"$videoId\" — cancel")
+                                "videoId=\"$videoId\" — cancel + " +
+                                "generator close/recreate")
                         submitted.cancel(true)
+                        // Wedged generator: drop it entirely so the
+                        // next mint builds a fresh one; closing its
+                        // WebView fails the wedged call instead of
+                        // leaving the single mint thread stuck.
+                        val wedged = synchronized(this) {
+                            val g = generator
+                            generator = null
+                            g
+                        }
+                        try { wedged?.resetWedged("mint overall timeout") }
+                        catch (_: Throwable) {}
                     }
                 }, MINT_OVERALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 submitted

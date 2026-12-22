@@ -40,6 +40,16 @@ object FluteStreamResolver {
     private const val DEGRADED_DEADLINE_MS = 1_200L
     private const val DEGRADED_WINDOW_MS = 10 * 60 * 1000L
     private const val RACE_WAIT_MS = 15_000L
+    // 20-audit native: NewPipe leg overall caps + shortened race
+    // wait once InnerTube has failed (NewPipe is then the only leg
+    // left; waiting the full 15s only delays the caller's park /
+    // retry). ON at race/sequential start, expiry = leg deadline /
+    // waitDeadline below, cleared by resolve() returning (winner,
+    // both-failed, or deadline), reader = resolve() poll loop.
+    private const val NEWPIPE_URGENT_DEADLINE_MS = 10_000L
+    private const val NEWPIPE_BACKGROUND_DEADLINE_MS = 8_000L
+    private const val NEWPIPE_JOINED_URGENT_DEADLINE_MS = 6_000L
+    private const val RACE_WAIT_AFTER_INNERTUBE_FAIL_MS = 9_000L
     private const val FAILED_FORMAT_MS = 30 * 60 * 1000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = InnerTubeClient()
@@ -59,7 +69,7 @@ object FluteStreamResolver {
     @Volatile private var innerTubeBothFailedAtMs = 0L
     @Volatile private var innerTubeOkAtMs = 0L
 
-    private class InFlight(val videoId: String, @Volatile var urgent: Boolean, val protectedJob: Boolean = false) {
+    private class InFlight(val videoId: String, @Volatile var urgent: Boolean, @Volatile var protectedJob: Boolean = false) {
         val waiters = ArrayList<AudioCallback>()
         @Volatile var future: Future<*>? = null
         @Volatile var startedAtMs = 0L
@@ -148,6 +158,28 @@ object FluteStreamResolver {
             }
         }
         return null
+    }
+
+    /** RiMusic-architecture (2026-12-22, apna code): googlevideo
+     *  stream URL par range=0-<clen> jodo — bina iske CDN
+     *  throttling karta hai aur buffering dheemi padti hai.
+     *  clen URL ke andar hi exact content length hai, isliye
+     *  estimate ka truncation risk nahi. Idempotent: range pehle
+     *  se ho ya clen na mile to URL jaisa hai waisa. */
+    @JvmStatic
+    fun withRangeParam(url: String?): String {
+        if (url.isNullOrEmpty()) return url ?: ""
+        if (queryParam(url, "range") != null) return url
+        val clen = queryParam(url, "clen")?.toLongOrNull() ?: return url
+        if (clen <= 0) return url
+        return url + (if (url.contains("?")) "&" else "?") + "range=0-" + clen
+    }
+
+    private fun normalizeResultUrls(result: AudioResult?): AudioResult? {
+        if (result == null) return null
+        result.url = withRangeParam(result.url)
+        result.alternateUrl = withRangeParam(result.alternateUrl)
+        return result
     }
 
     private fun failedKey(videoId: String, cls: String) = "$videoId|$cls"
@@ -274,7 +306,7 @@ object FluteStreamResolver {
             if (System.currentTimeMillis() - s.mintedAtMs > maxAgeMs) return null
             if (!failedClass.isNullOrEmpty() && failedClass == s.formatClass) return null
             if (isFormatDeadForVideo(videoId, s.formatClass)) return null
-            return s
+            return normalizeResultUrls(s)
         } catch (_: Throwable) {
             return null
         }
@@ -311,6 +343,11 @@ object FluteStreamResolver {
             var doneResult: AudioResult? = null
             var promoted: InFlight? = null
             synchronized(existing) {
+                // 40-audit playback: a protected (Mix) waiter joining a
+                // holder a main tap created first must upgrade the
+                // holder — otherwise the next tap's cancelStale killed
+                // the Mix extraction it was supposed to protect.
+                if (protectedJob) existing.protectedJob = true
                 if (existing.done) {
                     doneResult = existing.result
                 } else if (urgent && !existing.urgent &&
@@ -380,8 +417,17 @@ object FluteStreamResolver {
             }
             finish(holder, out)
         }
-        val future = (if (holder.urgent) urgentExecutor else backgroundExecutor)
-            .submit(task)
+        val future = try {
+            (if (holder.urgent) urgentExecutor else backgroundExecutor)
+                .submit(task)
+        } catch (t: Throwable) {
+            // Submit rejection must still answer every waiter and
+            // clear inFlight — a leaked holder hangs this song forever.
+            finish(holder, AudioResult().apply {
+                error = "extraction submit failed: " + (t.message ?: t.javaClass.simpleName)
+            })
+            return
+        }
         holder.future = future
         // Promotion can race the first submit before `future` is stored.
         if (holder.done) future.cancel(true)
@@ -502,7 +548,7 @@ object FluteStreamResolver {
             // InnerTube ka intezaar, fir NewPipe — neighbour
             // Next se pehle ready hi nahi hota tha. Degraded me
             // background bhi urgent jaisi race chalata hai.
-            val fast = innerTubeAudio(videoId, prefer, false, started, holder)
+            val fast = normalizeResultUrls(innerTubeAudio(videoId, prefer, false, started, holder))
             if (isPlayableResult(fast)) {
                 if (jobStillLive(holder)) {
                     noteChosenFormat(videoId, fast!!.formatClass)
@@ -510,7 +556,14 @@ object FluteStreamResolver {
                 }
                 return fast!!
             }
-            val np = NewPipeFallback.extract(videoId, prefer)
+            // Bounded sequential leg: a background job joined by an
+            // urgent tap mid-flight must not inherit an unbounded
+            // NewPipe extraction. Joined-urgent gets the shorter cap.
+            val npDeadlineMs = if (holder?.urgent == true)
+                NEWPIPE_JOINED_URGENT_DEADLINE_MS
+            else NEWPIPE_BACKGROUND_DEADLINE_MS
+            val np = normalizeResultUrls(
+                NewPipeFallback.extract(videoId, prefer, npDeadlineMs))!!
             if (isPlayableResult(np)) {
                 if (jobStillLive(holder)) {
                     noteChosenFormat(videoId, np.formatClass)
@@ -529,16 +582,18 @@ object FluteStreamResolver {
         val service = ExecutorCompletionService<AudioResult?>(raceExecutor)
         val legs = ArrayList<Future<AudioResult?>>(2)
         legs.add(service.submit(Callable<AudioResult?> {
-            try { innerTubeAudio(videoId, prefer, true, started, holder) }
+            try { normalizeResultUrls(innerTubeAudio(videoId, prefer, true, started, holder)) }
             catch (_: Throwable) { null }
         }))
         legs.add(service.submit(Callable<AudioResult?> {
-            try { NewPipeFallback.extract(videoId, prefer) }
-            catch (_: Throwable) { null }
+            try {
+                normalizeResultUrls(NewPipeFallback.extract(
+                    videoId, prefer, NEWPIPE_URGENT_DEADLINE_MS))
+            } catch (_: Throwable) { null }
         }))
         var lastError = ""
         var remainingLegs = legs.size
-        val waitDeadline = System.currentTimeMillis() + RACE_WAIT_MS
+        var waitDeadline = System.currentTimeMillis() + RACE_WAIT_MS
         try {
             while (remainingLegs > 0) {
                 val waitMs = waitDeadline - System.currentTimeMillis()
@@ -551,6 +606,22 @@ object FluteStreamResolver {
                 } ?: break
                 remainingLegs--
                 val result = try { done.get() } catch (_: Throwable) { null }
+                // InnerTube leg (legs[0]) failed first: only the
+                // bounded NewPipe leg remains, so shorten the total
+                // race wait instead of holding the tap for 15s.
+                // Race semantics unchanged — first playable still
+                // wins, loser still cancelled in finally.
+                if (done === legs[0] && !isPlayableResult(result)) {
+                    val shortened = started +
+                        RACE_WAIT_AFTER_INNERTUBE_FAIL_MS
+                    if (shortened < waitDeadline) {
+                        waitDeadline = shortened
+                        DiagnosticsLog.log("ENGINE",
+                            "race wait shortened after InnerTube fail \"" +
+                            videoId + "\" — NewPipe-only budget to " +
+                            RACE_WAIT_AFTER_INNERTUBE_FAIL_MS + "ms total")
+                    }
+                }
                 if (isPlayableResult(result)) {
                     // Winner-only side effects, and only while
                     // the job is still live: the losing leg is
@@ -691,13 +762,17 @@ object FluteStreamResolver {
         }
     }
 
-    /** The one URL cache. 20-minute freshness, expire= guard,
+    /** The one URL cache. 10-minute freshness (RiMusic-arch 2026-12-22: stale garam URL hi 403 ki jad tha; loader-time fresh mint sasta hai bytes pre-cache ke saath), expire= guard,
      *  mint UA and source carried with every entry. */
     object Cache {
-        @JvmField val TTL_MS = 20 * 60 * 1000L
+        @JvmField val TTL_MS = 10 * 60 * 1000L
         @JvmField val OPUS_TTL_MS = TTL_MS
-        @JvmField val PREFETCH_OPUS_STALE_MS = 10 * 60 * 1000L
-        @JvmField val PREFETCH_M4A_STALE_MS = 10 * 60 * 1000L
+        // Aligned to the urgent caps below (20-audit native):
+        // a neighbour counted "warmed" past the urgent age was
+        // re-extracted on the Next tap anyway, so prefetch now
+        // refreshes at exactly opus 2m / m4a 5m.
+        @JvmField val PREFETCH_OPUS_STALE_MS = 2 * 60 * 1000L
+        @JvmField val PREFETCH_M4A_STALE_MS = 5 * 60 * 1000L
         // Audit batch B: urgent (tap/Next) must not gamble on an
         // aged link — these were TTL_MS (20m), so a 19-minute-old
         // opus URL was served urgent and 403'd into the retry
@@ -706,8 +781,8 @@ object FluteStreamResolver {
         // those. The aged entry stays in the cache as the
         // last-resort fallback (peek) when fresh extraction
         // fails — getForUrgent only refuses it as FIRST choice.
-        @JvmField val URGENT_OPUS_MAX_AGE_MS = 5 * 60 * 1000L
-        @JvmField val URGENT_M4A_MAX_AGE_MS = 10 * 60 * 1000L
+        @JvmField val URGENT_OPUS_MAX_AGE_MS = 2 * 60 * 1000L
+        @JvmField val URGENT_M4A_MAX_AGE_MS = 5 * 60 * 1000L
         private const val MAX_ENTRIES = 50
 
         class Entry(
@@ -735,13 +810,16 @@ object FluteStreamResolver {
             fun ageMs(nowMs: Long): Long = maxOf(0L, nowMs - fetchedAtMs)
             fun isTooOldForUrgent(nowMs: Long): Boolean {
                 if (isExpired(nowMs)) return true
-                val maxAge = if (formatClass == FORMAT_OPUS)
-                    URGENT_OPUS_MAX_AGE_MS else URGENT_M4A_MAX_AGE_MS
+                // Unknown class gets the SHORT (opus) cap: it may be
+                // opus, and gambling an aged unknown link on a tap
+                // is exactly the 403-into-retry path.
+                val maxAge = if (formatClass == FORMAT_M4A)
+                    URGENT_M4A_MAX_AGE_MS else URGENT_OPUS_MAX_AGE_MS
                 return ageMs(nowMs) > maxAge
             }
             fun isStaleForPrefetch(nowMs: Long): Boolean {
-                val staleMs = if (formatClass == FORMAT_OPUS)
-                    PREFETCH_OPUS_STALE_MS else PREFETCH_M4A_STALE_MS
+                val staleMs = if (formatClass == FORMAT_M4A)
+                    PREFETCH_M4A_STALE_MS else PREFETCH_OPUS_STALE_MS
                 return ageMs(nowMs) > staleMs
             }
         }
@@ -813,6 +891,7 @@ object FluteStreamResolver {
                   itag: Int, durationSec: Long, userAgent: String?,
                   source: String?) {
             if (videoId.isNullOrEmpty() || url.isNullOrEmpty()) return
+            val url = withRangeParam(url)
             val existing = entries[videoId]
             if (existing != null && existing.fetchedAtMs > fetchedAtMs) return
             // Audit batch B: re-putting the SAME signed URL (the

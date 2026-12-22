@@ -23,6 +23,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -171,7 +173,15 @@ class FlutePoTokenWebView private constructor(
     //region Obtaining poTokens
     suspend fun generatePoToken(identifier: String): String {
         if (closed.get()) throw FlutePoTokenException("PoToken WebView closed")
-        return withContext(Dispatchers.Main) {
+        // JS timeout (20-audit native): obtainPoToken JS that never
+        // calls back used to hang the mint until the manager
+        // watchdog. ON: withTimeout around the continuation;
+        // clear success/failure: JS callback resumes it; expiry:
+        // JS_TIMEOUT_MS, continuation removed by the cancellation
+        // handler, caller recreates. Reader: this call only.
+        return try {
+            withTimeout(JS_TIMEOUT_MS) {
+        withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { cont ->
                 Log.d(TAG, "generatePoToken() called")
                 // Cancellation cleanup: mint cancel/timeout ho to
@@ -194,6 +204,15 @@ class FlutePoTokenWebView private constructor(
                     null
                 )
             }
+        }
+            }
+        } catch (e: TimeoutCancellationException) {
+            poTokenContinuations.remove(identifier)
+            DiagnosticsLog.log("POTOKEN",
+                "BotGuard JS timeout ${JS_TIMEOUT_MS}ms identifier=" +
+                    identifier.take(12) + " — generator recreate hoga")
+            throw FlutePoTokenException(
+                "BotGuard JS timeout ${JS_TIMEOUT_MS}ms")
         }
     }
 
@@ -393,14 +412,32 @@ class FlutePoTokenWebView private constructor(
             .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
             .build()
 
+        // BotGuard timeouts (20-audit native): init (page load +
+        // Create + runBotGuard + GenerateIT) and each JS mint are
+        // bounded; expiry closes the half-built/wedged WebView via
+        // the cancellation handler and the next mint recreates.
+        private const val INIT_TIMEOUT_MS = 6_000L
+        private const val JS_TIMEOUT_MS = 4_000L
+
         suspend fun getNewPoTokenGenerator(context: Context): FlutePoTokenWebView {
-            return withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine { cont ->
-                    val potWv = FlutePoTokenWebView(context, cont)
-                    // Init cancel/timeout: aadha bana WebView band karo.
-                    cont.invokeOnCancellation { potWv.close() }
-                    potWv.loadHtmlAndObtainBotguard()
+            return try {
+                withTimeout(INIT_TIMEOUT_MS) {
+                    withContext(Dispatchers.Main) {
+                        suspendCancellableCoroutine { cont ->
+                            val potWv = FlutePoTokenWebView(context, cont)
+                            // Init cancel/timeout: aadha bana
+                            // WebView band karo.
+                            cont.invokeOnCancellation { potWv.close() }
+                            potWv.loadHtmlAndObtainBotguard()
+                        }
+                    }
                 }
+            } catch (e: TimeoutCancellationException) {
+                DiagnosticsLog.log("POTOKEN",
+                    "BotGuard init timeout ${INIT_TIMEOUT_MS}ms" +
+                        " — WebView closed, next mint recreates")
+                throw FlutePoTokenException(
+                    "BotGuard init timeout ${INIT_TIMEOUT_MS}ms")
             }
         }
     }

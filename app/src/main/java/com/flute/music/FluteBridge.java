@@ -105,6 +105,37 @@ public class FluteBridge {
                 .replace("\u2028", " ").replace("\u2029", " ") + "'";
     }
 
+    /** 40-audit bridge: JS numbers are doubles; a fractional
+     *  durationMs into a Java long parameter makes the WebView
+     *  bridge throw before native code runs (the cacheTrack
+     *  lesson, 2026-12-16). Duration/position bridge params are
+     *  therefore double and converted here: finite, >= 0. */
+    private static long msFromDouble(double raw) {
+        if (!Double.isFinite(raw) || raw <= 0) return 0;
+        return Math.round(raw);
+    }
+
+    /** 40-audit bridge: last-resort callback answer built by hand
+     *  (no JSONObject), so an answer path whose JSON building
+     *  threw still answers exactly once instead of leaving the
+     *  web promise to its full timeout (browse 15s, cache-list
+     *  10s, advance 1.2s, state 2s). requestId is a web-generated
+     *  id, JSON-escaped by hand below; jsString then escapes the
+     *  whole JSON for the JS string literal. */
+    private void answerMinimal(String callbackName, String requestId,
+                               String extraJsonFields) {
+        try {
+            String id = requestId == null ? "" : requestId
+                    .replace("\\", "\\\\").replace("\"", "\\\"")
+                    .replace("\n", " ").replace("\r", " ");
+            String json = "{\"requestId\":\"" + id + "\""
+                    + (extraJsonFields == null ? "" : extraJsonFields)
+                    + "}";
+            callJs("window." + callbackName + " && window."
+                    + callbackName + "(" + jsString(json) + ")");
+        } catch (Exception ignored) {}
+    }
+
     private void callJs(String script) {
         try {
             MainActivity a = activityRef.get();
@@ -384,45 +415,461 @@ public class FluteBridge {
                 Uri.parse("package:" + appContext.getPackageName())));
     }
 
-    /** Search YouTube Music directly. Callback: __fluteInnerTubeSearchResult(id, json). */
-    @JavascriptInterface
-    public void innerTubeSearch(final String query, final String requestId) {
-        innerTube.search(query, (tracks, clientUsed, error) -> {
+    /** Native search legs (FluteSearchNative: cache, in-flight
+     *  dedupe, answer timeout). Payload arrives WITHOUT requestId;
+     *  it is added here and the named web callback is invoked
+     *  exactly once — including offline, bad payload and a throw
+     *  from the search layer itself, so no web promise hangs to
+     *  its timeout because the bridge failed. */
+    private void searchNative(final String kind, final String query,
+                              final String requestId,
+                              final String callbackName) {
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        final FluteSearchNative.Callback cb = payloadJson -> {
+            if (!answered.compareAndSet(false, true)) return;
             try {
-                JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
-                out.put("error", error == null ? "" : error);
-                JSONArray arr = new JSONArray();
-                for (InnerTubeClient.Track t : tracks) arr.put(t.toJson());
-                out.put("tracks", arr);
-                callJs("window.__fluteInnerTubeSearchResult && window.__fluteInnerTubeSearchResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
-        });
+                JSONObject out = new JSONObject(payloadJson);
+                out.put("requestId", requestId == null ? "" : requestId);
+                callJs("window." + callbackName + " && window."
+                        + callbackName + "(" + jsString(out.toString()) + ")");
+            } catch (Exception parseFailed) {
+                // `answered` is already claimed by this callback.
+                answerSearchError(requestId, callbackName,
+                        "native search: bad payload");
+            }
+        };
+        try {
+            boolean offline = isOfflineNow();
+            switch (kind) {
+                case FluteSearchNative.VIDEOS:
+                    FluteSearchNative.searchVideos(query, offline, cb);
+                    break;
+                case FluteSearchNative.ARTISTS:
+                    FluteSearchNative.searchArtists(query, offline, cb);
+                    break;
+                case FluteSearchNative.ARTISTS_FILTERED:
+                    FluteSearchNative.searchArtistsFiltered(query, offline, cb);
+                    break;
+                case FluteSearchNative.ALBUMS_FILTERED:
+                    FluteSearchNative.searchAlbumsFiltered(query, offline, cb);
+                    break;
+                case FluteSearchNative.SONGS:
+                default:
+                    FluteSearchNative.searchSongs(query, offline, cb);
+                    break;
+            }
+        } catch (Throwable t) {
+            // Claim first: a synchronous delivery followed by a
+            // throw must not answer twice.
+            if (answered.compareAndSet(false, true)) {
+                answerSearchError(requestId, callbackName,
+                        "native search: " + t.getMessage());
+            }
+        }
     }
 
-    /** v1.5: regular-YouTube search (no songs filter). Callback:
-     *  __fluteInnerTubeSearchVideosResult(json) with the SAME shape as
-     *  innerTubeSearch ({requestId, clientUsed, error, tracks}) — the
-     *  web side's videos leg and embed-fallback use this first on the
-     *  phone, where web InnerTube / Invidious fail on mobile data.
-     *  innerTubeSearch is untouched (still songs-filtered). */
+    private void answerSearchError(String requestId,
+                                   String callbackName, String error) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("requestId", requestId == null ? "" : requestId);
+            out.put("clientUsed", "");
+            out.put("error", error == null ? "native search: error" : error);
+            out.put("tracks", new JSONArray());
+            out.put("artists", new JSONArray());
+            out.put("albums", new JSONArray());
+            callJs("window." + callbackName + " && window."
+                    + callbackName + "(" + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
+    }
+
+    /** Search YouTube Music directly (songs-filtered). Callback:
+     *  __fluteInnerTubeSearchResult(json {requestId, clientUsed,
+     *  error, tracks}). */
+    @JavascriptInterface
+    public void innerTubeSearch(final String query, final String requestId) {
+        searchNative(FluteSearchNative.SONGS, query, requestId,
+                "__fluteInnerTubeSearchResult");
+    }
+
+    /** Regular-YouTube search (no songs filter), same payload
+     *  shape as innerTubeSearch. Callback:
+     *  __fluteInnerTubeSearchVideosResult. */
     @JavascriptInterface
     public void innerTubeSearchVideos(final String query, final String requestId) {
-        innerTube.searchVideos(query, (tracks, clientUsed, error) -> {
+        searchNative(FluteSearchNative.VIDEOS, query, requestId,
+                "__fluteInnerTubeSearchVideosResult");
+    }
+
+    /** Artists shelf search (avatars + browseIds). Callback:
+     *  __fluteInnerTubeSearchArtistsResult(json {requestId,
+     *  clientUsed, error, artists}). The web side typeof-checks
+     *  this method and falls back to its web leg on old APKs. */
+    @JavascriptInterface
+    public void innerTubeSearchArtists(final String query,
+                                      final String requestId) {
+        searchNative(FluteSearchNative.ARTISTS, query, requestId,
+                "__fluteInnerTubeSearchArtistsResult");
+    }
+
+    /** Artists-FILTERED search (exact singer first, real avatar).
+     *  Callback: __fluteInnerTubeSearchArtistsFilteredResult,
+     *  same artists payload shape. */
+    @JavascriptInterface
+    public void innerTubeSearchArtistsFiltered(final String query,
+                                              final String requestId) {
+        searchNative(FluteSearchNative.ARTISTS_FILTERED, query, requestId,
+                "__fluteInnerTubeSearchArtistsFilteredResult");
+    }
+
+    /** Albums-FILTERED search. Callback:
+     *  __fluteInnerTubeSearchAlbumsFilteredResult(json {requestId,
+     *  clientUsed, error, albums}). */
+    @JavascriptInterface
+    public void innerTubeSearchAlbumsFiltered(final String query,
+                                             final String requestId) {
+        searchNative(FluteSearchNative.ALBUMS_FILTERED, query, requestId,
+                "__fluteInnerTubeSearchAlbumsFilteredResult");
+    }
+
+    /** Generic InnerTube /browse (charts etc.): raw browse JSON,
+     *  parsed web-side with the same helpers as the web leg.
+     *  Callback: __fluteInnerTubeBrowseResult(json {requestId,
+     *  clientUsed, error, json}). Answered exactly once. */
+    @JavascriptInterface
+    public void innerTubeBrowse(final String browseId,
+                                final String params,
+                                final String requestId) {
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        // 40-audit bridge: provably offline -> answer now. The
+        // web browse leg is sequential (native, then web POST),
+        // so a hanging native browse offline cost the full 15s
+        // web timeout before the fallback even started (charts).
+        if (isOfflineNow()) {
+            if (answered.compareAndSet(false, true)) {
+                answerMinimal("__fluteInnerTubeBrowseResult", requestId,
+                        ",\"clientUsed\":\"\",\"error\":\"offline\"");
+            }
+            return;
+        }
+        try {
+            innerTube.browse(browseId, params, (json, clientUsed, error) -> {
+                if (!answered.compareAndSet(false, true)) return;
+                try {
+                    JSONObject out = new JSONObject();
+                    out.put("requestId", requestId == null ? "" : requestId);
+                    out.put("clientUsed", clientUsed == null ? "" : clientUsed);
+                    String err = error == null ? "" : error;
+                    if (json != null) {
+                        out.put("json", json);
+                    } else if (err.isEmpty()) {
+                        err = "native browse: empty response";
+                    }
+                    out.put("error", err);
+                    callJs("window.__fluteInnerTubeBrowseResult"
+                            + " && window.__fluteInnerTubeBrowseResult("
+                            + jsString(out.toString()) + ")");
+                } catch (Exception jsonFailed) {
+                    answerMinimal("__fluteInnerTubeBrowseResult",
+                            requestId,
+                            ",\"clientUsed\":\"\",\"error\":\"native browse: bad payload\"");
+                }
+            });
+        } catch (Throwable t) {
+            if (answered.compareAndSet(false, true)) {
+                try {
+                    JSONObject out = new JSONObject();
+                    out.put("requestId", requestId == null ? "" : requestId);
+                    out.put("clientUsed", "");
+                    out.put("error", "native browse: " + t.getMessage());
+                    callJs("window.__fluteInnerTubeBrowseResult"
+                            + " && window.__fluteInnerTubeBrowseResult("
+                            + jsString(out.toString()) + ")");
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** Artist photo via native Deezer fetch (the web Deezer fetch
+     *  is CORS-blocked in the WebView). Callback:
+     *  __fluteNativeArtistImageResult(json {requestId, imageUrl,
+     *  error}). Identity guard mirrors lib/deezer.ts +
+     *  lib/artistSearch.ts exactly: channel suffixes stripped,
+     *  exact normalized name first, then the narrow strong
+     *  (near-spelling) match, placeholder pictures rejected —
+     *  no strong match means imageUrl "" and the monogram stays,
+     *  never a wrong singer's photo. */
+    private static final ExecutorService sArtistImageExecutor =
+            Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "flute-artist-image");
+                t.setDaemon(true);
+                return t;
+            });
+
+    @JavascriptInterface
+    public void searchArtistImage(final String name,
+                                  final String requestId) {
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        final java.util.function.BiConsumer<String, String> answer =
+                (imageUrl, error) -> {
+            if (!answered.compareAndSet(false, true)) return;
             try {
                 JSONObject out = new JSONObject();
-                out.put("requestId", requestId);
-                out.put("clientUsed", clientUsed);
+                out.put("requestId", requestId == null ? "" : requestId);
+                out.put("imageUrl", imageUrl == null ? "" : imageUrl);
                 out.put("error", error == null ? "" : error);
-                JSONArray arr = new JSONArray();
-                for (InnerTubeClient.Track t : tracks) arr.put(t.toJson());
-                out.put("tracks", arr);
-                callJs("window.__fluteInnerTubeSearchVideosResult && window.__fluteInnerTubeSearchVideosResult("
+                callJs("window.__fluteNativeArtistImageResult"
+                        + " && window.__fluteNativeArtistImageResult("
                         + jsString(out.toString()) + ")");
             } catch (Exception ignored) {}
-        });
+        };
+        // 40-audit bridge: offline fast-fail (Deezer fetch would
+        // burn its 4s+4s timeouts; the web leg is capped at 2s).
+        if (isOfflineNow()) {
+            answer.accept("", "offline");
+            return;
+        }
+        try {
+            sArtistImageExecutor.execute(() -> {
+                try {
+                    answer.accept(fetchDeezerArtistImage(name), "");
+                } catch (Exception e) {
+                    answer.accept("", "native artist image: "
+                            + e.getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            answer.accept("", "native artist image: " + t.getMessage());
+        }
+    }
+
+    /** lib/deezer.ts fetchDeezerArtistImage, native. Returns ""
+     *  for no-photo; throws only on network/parse failure so the
+     *  web side can fall back to its own Deezer leg. */
+    private static String fetchDeezerArtistImage(String name)
+            throws Exception {
+        if (name == null || name.trim().isEmpty()) return "";
+        String cleanName = name
+                .replaceAll("(?i)\\s*-\\s*topic\\s*$", "")
+                .replaceAll("(?i)vevo\\s*$", "")
+                .trim();
+        if (cleanName.isEmpty()) cleanName = name;
+        String url = "https://api.deezer.com/search/artist?q="
+                + URLEncoder.encode(name, "UTF-8") + "&limit=10";
+        HttpURLConnection conn =
+                (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(4000);
+        conn.setReadTimeout(4000);
+        conn.setRequestProperty("Accept", "application/json");
+        try {
+            if (conn.getResponseCode() != 200) {
+                throw new java.io.IOException(
+                        "deezer http " + conn.getResponseCode());
+            }
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(),
+                            java.nio.charset.StandardCharsets.UTF_8))) {
+                char[] buf = new char[4096];
+                int n;
+                while ((n = reader.read(buf)) > 0) body.append(buf, 0, n);
+            }
+            JSONArray data = new JSONObject(body.toString())
+                    .optJSONArray("data");
+            if (data == null) return "";
+            String cleanNorm = FluteDhunNative.normArtistName(cleanName);
+            // Exact tier first, then strong tier; first real
+            // picture wins (placeholder "/artist//" is no photo).
+            for (int tier = 0; tier < 2; tier++) {
+                for (int i = 0; i < data.length(); i++) {
+                    JSONObject hit = data.optJSONObject(i);
+                    if (hit == null) continue;
+                    String hitName = hit.optString("name", "");
+                    boolean match = tier == 0
+                            ? !cleanNorm.isEmpty() && cleanNorm.equals(
+                                    FluteDhunNative.normArtistName(hitName))
+                            : strongArtistMatch(cleanName, hitName);
+                    if (!match) continue;
+                    String pic = hit.optString("picture_big", "");
+                    if (pic.isEmpty()) pic = hit.optString("picture_medium", "");
+                    if (!pic.isEmpty() && !pic.contains("/artist//")) {
+                        return pic;
+                    }
+                }
+            }
+            return "";
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    // lib/artistSearch.ts strongArtistMatch + helpers, verbatim
+    // rules (edit distance with transposition, tokenNear,
+    // tokenListNear). Narrow on purpose: a wrong photo is worse
+    // than no photo.
+    private static boolean strongArtistMatch(String query, String name) {
+        String[] q = artistTokens(query);
+        String[] n = artistTokens(name);
+        if (q.length == 0 || n.length == 0) return false;
+        if (tokenListNear(q, n)) return true;
+        if (n.length >= 2 && q.length > n.length) {
+            for (int start = 0; start + n.length <= q.length; start++) {
+                String[] window = java.util.Arrays.copyOfRange(
+                        q, start, start + n.length);
+                if (tokenListNear(window, n)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static String[] artistTokens(String s) {
+        String norm = FluteDhunNative.normArtistName(s == null ? "" : s);
+        if (norm.isEmpty()) return new String[0];
+        return norm.split(" ");
+    }
+
+    private static boolean tokenListNear(String[] q, String[] n) {
+        if (q.length == 0 || q.length != n.length) return false;
+        int exactTokens = 0;
+        for (int i = 0; i < q.length; i++) {
+            if (q[i].equals(n[i])) { exactTokens++; continue; }
+            if (!tokenNear(q[i], n[i])) return false;
+        }
+        if (exactTokens > 0) return true;
+        boolean allLong = true;
+        for (String t : n) if (t.length() < 5) allLong = false;
+        return allLong || (n.length == 1
+                && Math.max(q[0].length(), n[0].length()) >= 5);
+    }
+
+    private static boolean tokenNear(String a, String b) {
+        if (a.equals(b)) return true;
+        int longest = Math.max(a.length(), b.length());
+        if (longest <= 3) return false;
+        int shortest = Math.min(a.length(), b.length());
+        if (shortest >= 4 && longest - shortest <= 2
+                && (a.startsWith(b) || b.startsWith(a))) return true;
+        int allowed = longest >= 7 ? 2 : 1;
+        if (editDistance(a, b, allowed) > allowed) return false;
+        if (a.length() == b.length() && longest <= 5) {
+            java.util.List<Integer> diff = new ArrayList<>();
+            for (int i = 0; i < a.length(); i++) {
+                if (a.charAt(i) != b.charAt(i)) diff.add(i);
+            }
+            boolean transposition = diff.size() == 2
+                    && diff.get(1) == diff.get(0) + 1
+                    && a.charAt(diff.get(0)) == b.charAt(diff.get(1))
+                    && a.charAt(diff.get(1)) == b.charAt(diff.get(0));
+            if (!transposition) return false;
+        }
+        return true;
+    }
+
+    private static int editDistance(String a, String b, int max) {
+        if (a.equals(b)) return 0;
+        if (Math.abs(a.length() - b.length()) > max) return max + 1;
+        int[] prevPrev = null;
+        int[] prev = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) prev[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int[] cur = new int[b.length() + 1];
+            cur[0] = i;
+            int rowMin = i;
+            for (int j = 1; j <= b.length(); j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                int best = Math.min(prev[j] + 1,
+                        Math.min(cur[j - 1] + 1, prev[j - 1] + cost));
+                if (prevPrev != null && i > 1 && j > 1
+                        && a.charAt(i - 1) == b.charAt(j - 2)
+                        && a.charAt(i - 2) == b.charAt(j - 1)) {
+                    best = Math.min(best, prevPrev[j - 2] + 1);
+                }
+                cur[j] = best;
+                if (cur[j] < rowMin) rowMin = cur[j];
+            }
+            if (rowMin > max) return max + 1;
+            prevPrev = prev;
+            prev = cur;
+        }
+        return prev[b.length()];
+    }
+
+    /** Dhun ranking/tuning (FluteDhunNative): one synchronous
+     *  JSON-in/JSON-out call — op rank/tunePool/queueCooldown/
+     *  limitWeavePool/tuneMix/rotateOpeners/fatigueRefill/
+     *  fatigueOutcome, returns track indices. Runs on the JS
+     *  bridge thread; the web side typeof-checks this method and
+     *  falls back to its original JS ranking on old APKs, in a
+     *  browser, or on any {"ok":false} answer — playback never
+     *  waits on a failure here. */
+    @JavascriptInterface
+    public String dhunRank(final String json) {
+        try {
+            return FluteDhunNative.handle(json);
+        } catch (Throwable t) {
+            return "{\"ok\":false}";
+        }
+    }
+
+    /** Similar tracks (RDAMVM radio) for a seed videoId — the
+     *  method useSimilarTracks.ts already expected but the bridge
+     *  never had, so native radio silently never ran. Callback:
+     *  __fluteInnerTubeSimilarResult(json) with {requestId,
+     *  continuation, clientUsed, error, tracks:[{videoId, title,
+     *  artist, duration, thumbnail, ...}]}; the first 12 tracks
+     *  may carry enriched extras (enrichedTitle, enrichedArtist,
+     *  album, artworkUrl, genre) from a strict-match iTunes lookup.
+     *  Cache/dedupe/enrichment live in FluteSimilarNative; every
+     *  call is answered exactly once, including offline/bad-id. */
+    @JavascriptInterface
+    public void innerTubeSimilar(final String videoId,
+                                 final String requestId) {
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        try {
+            FluteSimilarNative.request(innerTube, videoId,
+                    isOfflineNow(), payloadJson -> {
+                        if (!answered.compareAndSet(false, true)) return;
+                        try {
+                            JSONObject out = new JSONObject(payloadJson);
+                            out.put("requestId",
+                                    requestId == null ? "" : requestId);
+                            callJs("window.__fluteInnerTubeSimilarResult"
+                                    + " && window.__fluteInnerTubeSimilarResult("
+                                    + jsString(out.toString()) + ")");
+                        } catch (Exception parseFailed) {
+                            try {
+                                JSONObject out = new JSONObject();
+                                out.put("requestId",
+                                        requestId == null ? "" : requestId);
+                                out.put("continuation", "");
+                                out.put("clientUsed", "");
+                                out.put("error",
+                                        "native radio: bad payload");
+                                out.put("tracks", new JSONArray());
+                                callJs("window.__fluteInnerTubeSimilarResult"
+                                        + " && window.__fluteInnerTubeSimilarResult("
+                                        + jsString(out.toString()) + ")");
+                            } catch (Exception ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            // Never leave the web promise hanging to its 15s
+            // timeout because the bridge itself threw.
+            if (answered.compareAndSet(false, true)) {
+                try {
+                    JSONObject out = new JSONObject();
+                    out.put("requestId",
+                            requestId == null ? "" : requestId);
+                    out.put("continuation", "");
+                    out.put("clientUsed", "");
+                    out.put("error", "native radio: " + t.getMessage());
+                    out.put("tracks", new JSONArray());
+                    callJs("window.__fluteInnerTubeSimilarResult"
+                            + " && window.__fluteInnerTubeSimilarResult("
+                            + jsString(out.toString()) + ")");
+                } catch (Exception ignored) {}
+            }
+        }
     }
 
     /**
@@ -433,7 +880,8 @@ public class FluteBridge {
      */
     @JavascriptInterface
     public void innerTubePlay(final String videoId, final String title, final String artist,
-                              final String artworkUrl, final long durationMs, final String requestId) {
+                              final String artworkUrl, final double durationMsRaw, final String requestId) {
+        final long durationMs = msFromDouble(durationMsRaw);
         // Audit: same stale-play discipline as playNativeTrack.
         // This path had NO guard — a slow InnerTube resolve started
         // playing over a newer tap, and never cancelled a pending
@@ -442,40 +890,51 @@ public class FluteBridge {
         FlutePlaybackService.noteExplicitPlayRequest();
         FlutePlaybackService.pauseForExplicitPlay(videoId);
         final long playStartedAtMs = System.currentTimeMillis();
-        innerTube.getStream(videoId, result -> {
+        // 20-audit native: legacy entry, fast path. Web may still
+        // call this, so it routes through resolveAudio (download/
+        // cache/offline-fast, then the urgent InnerTube+NewPipe
+        // parallel race) instead of the old sequential getStream
+        // ladder with its 25s deadline.
+        DiagnosticsLog.log("ENGINE",
+                "legacy innerTubePlay routed via fast resolver \""
+                + videoId + "\"");
+        resolveAudio(videoId, result -> {
             if (requestId == null || !requestId.equals(currentNativeRequestId)) {
                 DiagnosticsLog.log("ENGINE", "stale InnerTube extraction discarded for \"" + title + "\"");
                 return;
             }
             if (FlutePlaybackService.explicitPlaySupersededSince(playStartedAtMs)) {
-                // Notification/headphone pause or Next landed while
-                // extracting — that newer action wins; do not start
-                // playback over it (and do not report failure: the
-                // web would YT-fallback and play anyway).
                 DiagnosticsLog.log("ENGINE", "InnerTube play superseded by pause/next for \"" + title + "\"");
                 return;
             }
             MainActivity a = activityRef.get();
-            if (a == null) return;
+            if (a == null) {
+                // 40-audit bridge: was a silent return — a legacy
+                // web caller waited out its whole timeout.
+                callJs("window.__fluteInnerTubeFailed && window.__fluteInnerTubeFailed("
+                        + jsString(requestId) + "," + jsString("activity gone") + ")");
+                return;
+            }
             if (result.url != null && !result.url.isEmpty()) {
                 try {
                     JSONObject served = new JSONObject();
                     served.put("requestId", requestId);
-                    served.put("backend", "InnerTube/" + result.clientUsed);
+                    served.put("backend", result.source != null
+                            && !result.source.isEmpty()
+                            ? result.source : "InnerTube");
                     served.put("itag", result.itag);
                     served.put("mimeType", result.mimeType);
                     served.put("bitrate", result.bitrate);
-                    served.put("playabilityStatus", result.playabilityStatus);
+                    served.put("playabilityStatus", "OK");
                     callJs("window.__fluteInnerTubeServed && window.__fluteInnerTubeServed("
                             + jsString(served.toString()) + ")");
                 } catch (Exception ignored) {}
                 a.playNative(result.url, title, artist, artworkUrl, durationMs, videoId,
                         result.userAgent);
             } else {
-                String reason = "InnerTube: no stream (" + result.playabilityStatus
-                        + (result.sabrOnly ? " SABR-only" : "")
-                        + (result.cipherOnly ? " cipher-only" : "")
-                        + (result.error != null && !result.error.isEmpty() ? " " + result.error : "") + ")";
+                String reason = "InnerTube: no stream ("
+                        + (result.error != null && !result.error.isEmpty()
+                                ? result.error : "extraction failed") + ")";
                 callJs("window.__fluteInnerTubeFailed && window.__fluteInnerTubeFailed("
                         + jsString(requestId) + "," + jsString(reason) + ")");
             }
@@ -485,7 +944,12 @@ public class FluteBridge {
     /** Resolve one stream URL and hand it to JS (for prefetch / download). */
     @JavascriptInterface
     public void innerTubeStreamUrl(final String videoId, final String requestId) {
-        innerTube.getStream(videoId, result -> {
+        // 20-audit native: legacy entry routed via the fast
+        // parallel resolver (see innerTubePlay), same JSON shape.
+        DiagnosticsLog.log("ENGINE",
+                "legacy innerTubeStreamUrl routed via fast resolver \""
+                + videoId + "\"");
+        resolveAudio(videoId, result -> {
             try {
                 JSONObject out = new JSONObject();
                 out.put("requestId", requestId);
@@ -494,10 +958,13 @@ public class FluteBridge {
                 out.put("itag", result.itag);
                 out.put("mimeType", result.mimeType);
                 out.put("bitrate", result.bitrate);
-                out.put("clientUsed", result.clientUsed);
-                out.put("playabilityStatus", result.playabilityStatus);
-                out.put("sabrOnly", result.sabrOnly);
-                out.put("cipherOnly", result.cipherOnly);
+                out.put("clientUsed", result.source == null
+                        ? "" : result.source);
+                out.put("playabilityStatus",
+                        result.url != null && !result.url.isEmpty()
+                                ? "OK" : "ERROR");
+                out.put("sabrOnly", false);
+                out.put("cipherOnly", false);
                 out.put("error", result.error == null ? "" : result.error);
                 // U4: URL without its fetch UA 403s if played
                 // natively under the default UA.
@@ -622,6 +1089,74 @@ public class FluteBridge {
             mainHandler.post(() -> cb.onResult(hit));
             return;
         }
+        // Offline fast-serve (20-audit native): provably offline,
+        // extraction can only fail — serve the aged link when a
+        // precached/downloaded head exists (or the link is still
+        // unexpired), else fail fast instead of burning the race.
+        // Download-complete and fresh-cache hits already returned
+        // above; the caller's existing park/fallback owns no-cache.
+        if (isOfflineNow()) {
+            FluteStreamResolver.Cache.Entry aged =
+                    FluteStreamResolver.Cache.peek(videoId);
+            long head = 0;
+            try {
+                head = FluteAudioCache.cachedHeadBytes(
+                        appContext, videoId, 512L * 1024L);
+            } catch (Throwable ignored) {
+            }
+            if (aged != null && (head > 0
+                    || !aged.isExpired(System.currentTimeMillis()))) {
+                DiagnosticsLog.log("ENGINE",
+                        "offline fast-serve aged link \"" + videoId
+                        + "\" head=" + head
+                        + "B — extraction skipped");
+                final FluteStreamResolver.AudioResult hit =
+                        new FluteStreamResolver.AudioResult();
+                hit.url = aged.url;
+                hit.bitrate = aged.bitrate;
+                hit.mimeType = aged.mimeType;
+                hit.formatName = aged.formatName;
+                hit.formatClass = aged.formatClass;
+                hit.itag = aged.itag;
+                hit.durationSec = aged.durationSec;
+                hit.mintedAtMs = aged.fetchedAtMs;
+                hit.userAgent = aged.userAgent;
+                hit.source = (aged.source == null
+                        || aged.source.isEmpty()
+                        ? "cache" : aged.source) + "/offline-fast";
+                mainHandler.post(() -> cb.onResult(hit));
+                return;
+            }
+            if (head > 0) {
+                try {
+                    FluteAudioCache.DownloadEntry dl =
+                            FluteAudioCache.getDownload(appContext, videoId);
+                    if (dl != null && dl.url != null
+                            && !dl.url.isEmpty()) {
+                        final FluteStreamResolver.AudioResult hit =
+                                new FluteStreamResolver.AudioResult();
+                        hit.url = dl.url;
+                        hit.formatClass = FluteStreamResolver
+                                .formatClassOfUrl(dl.url);
+                        hit.source = "precached-head/offline-fast";
+                        DiagnosticsLog.log("ENGINE",
+                                "offline fast-serve precached head \""
+                                + videoId + "\" head=" + head + "B");
+                        mainHandler.post(() -> cb.onResult(hit));
+                        return;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            final FluteStreamResolver.AudioResult failed =
+                    new FluteStreamResolver.AudioResult();
+            failed.error = "offline-no-cache: provably offline and "
+                    + "no downloaded/aged/precached head for " + videoId;
+            DiagnosticsLog.log("ENGINE", failed.error
+                    + " — extraction skipped");
+            mainHandler.post(() -> cb.onResult(failed));
+            return;
+        }
         // Surviving entry after the urgent age guard = aged but
         // still inside TTL with a live format: only a fallback.
         // Same for a prefetch refresh: if the refresh extraction
@@ -692,8 +1227,9 @@ public class FluteBridge {
 
     @JavascriptInterface
     public void playNativeTrack(final String videoId, final String title, final String artist,
-                                final String artworkUrl, final long durationMs,
+                                final String artworkUrl, final double durationMsRaw,
                                 final String requestId) {
+        final long durationMs = msFromDouble(durationMsRaw);
         currentNativeRequestId = requestId;
         // Audit fix (item 2): cancel a pending native advance
         // NOW, before extraction — not only when ACTION_PLAY
@@ -753,13 +1289,25 @@ public class FluteBridge {
                             + " track=" + (result.audioTrackName == null ? "" : result.audioTrackName)
                             + " (" + (result.audioTrackType == null ? "" : result.audioTrackType) + ")"
                             + " — handing to ExoPlayer");
+                    MainActivity a = activityRef.get();
+                    if (a == null) {
+                        // 40-audit bridge: ok:true was sent with
+                        // nothing playing (activity GC'd during
+                        // extraction) — web showed native playing,
+                        // silence. Answer ok:false so the web
+                        // YT-fallback plays the song instead.
+                        JSONObject fail = new JSONObject();
+                        fail.put("requestId", requestId);
+                        fail.put("ok", false);
+                        fail.put("error", "activity gone");
+                        callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
+                                + jsString(fail.toString()) + ")");
+                        return;
+                    }
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
-                    MainActivity a = activityRef.get();
-                    if (a != null) {
-                        a.playNative(result.url, title, artist, artworkUrl,
-                                knownDurationMs, videoId, result.userAgent);
-                    }
+                    a.playNative(result.url, title, artist, artworkUrl,
+                            knownDurationMs, videoId, result.userAgent);
                 } else {
                     out.put("ok", false);
                     out.put("error", result.error == null ? "extraction failed" : result.error);
@@ -767,7 +1315,17 @@ public class FluteBridge {
                     callJs("window.__fluteNativePlayResult && window.__fluteNativePlayResult("
                             + jsString(out.toString()) + ")");
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // 40-audit bridge: a throw here (JSON build etc.)
+                // left the web pending until its loading watchdog;
+                // answer ok:false for the still-current request so
+                // the YT fallback starts at once.
+                if (requestId != null
+                        && requestId.equals(currentNativeRequestId)) {
+                    answerMinimal("__fluteNativePlayResult", requestId,
+                            ",\"ok\":false,\"error\":\"native play: bridge error\"");
+                }
+            }
         });
     }
 
@@ -1098,6 +1656,14 @@ public class FluteBridge {
         }
         CacheDataSource cds = null;
         try {
+            // Format-mix guard: a download writer must not add its
+            // format's spans over a partial head of another format.
+            // Evict mismatched/unknown partial spans first (a
+            // complete download is exempt inside the guard), and
+            // stop any neighbour precache writer on this key.
+            FlutePlaybackService.cancelPrecacheFor(videoId,
+                    "download writer");
+            FluteAudioCache.guardPlaybackFormat(appCtx, videoId, url, "");
             cds = FluteAudioCache.buildCacheDataSourceForDownload(
                     appCtx, userAgent != null && !userAgent.isEmpty()
                             ? userAgent
@@ -1278,7 +1844,13 @@ public class FluteBridge {
             out.put("tracks", arr);
             callJs("window.__fluteNativeCacheListResult && window.__fluteNativeCacheListResult("
                     + jsString(out.toString()) + ")");
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            // 40-audit bridge: was silent -> web waited the full
+            // 10s timeout. Error answer resolves null web-side
+            // (unknown, keep the existing list — never wipe it).
+            answerMinimal("__fluteNativeCacheListResult", requestId,
+                    ",\"error\":\"native cache list failed\",\"tracks\":null");
+        }
     }
 
     /** Delete a download: its spans AND its registry entry (see
@@ -1322,11 +1894,19 @@ public class FluteBridge {
             }
         }
         sCacheQueryExecutor.execute(() -> {
-            if (videoId != null && !videoId.isEmpty()) {
-                FluteAudioCache.removeDownload(appContext, videoId);
-                DiagnosticsLog.log("CACHE", "removed download " + videoId);
+            boolean ok = true;
+            try {
+                if (videoId != null && !videoId.isEmpty()) {
+                    FluteAudioCache.removeDownload(appContext, videoId);
+                    DiagnosticsLog.log("CACHE", "removed download " + videoId);
+                }
+            } catch (Exception e) {
+                // 40-audit bridge: a throw left no "removed"
+                // answer at all; answer ok:false instead.
+                ok = false;
             }
-            sendCacheResult(requestId, videoId, "removed", true, 0, null);
+            sendCacheResult(requestId, videoId, "removed", ok, 0,
+                    ok ? null : "remove failed");
         });
     }
 
@@ -1345,11 +1925,19 @@ public class FluteBridge {
     private void isTrackCachedImpl(final String videoId, final String requestId) {
         boolean cached = false;
         long bytes = 0;
-        if (videoId != null && !videoId.isEmpty()) {
-            Context appCtx = appContext;
-            FluteAudioCache.DownloadEntry e = FluteAudioCache.getDownload(appCtx, videoId);
-            bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
-            cached = e != null && FluteAudioCache.isFullyCached(appCtx, videoId, e.bytes);
+        try {
+            if (videoId != null && !videoId.isEmpty()) {
+                Context appCtx = appContext;
+                FluteAudioCache.DownloadEntry e = FluteAudioCache.getDownload(appCtx, videoId);
+                bytes = FluteAudioCache.getCachedBytes(appCtx, videoId);
+                cached = e != null && FluteAudioCache.isFullyCached(appCtx, videoId, e.bytes);
+            }
+        } catch (Exception ignored) {
+            // 40-audit bridge: registry/span reads sat OUTSIDE the
+            // try — a throw meant no answer ever. cached=false
+            // is the safe answer (web streams instead).
+            cached = false;
+            bytes = 0;
         }
         try {
             JSONObject out = new JSONObject();
@@ -1383,8 +1971,9 @@ public class FluteBridge {
      *  the main thread). */
     @JavascriptInterface
     public void playCachedTrack(final String videoId, final String title, final String artist,
-                                final String artworkUrl, final long durationMs,
+                                final String artworkUrl, final double durationMsRaw,
                                 final String requestId) {
+        final long durationMs = msFromDouble(durationMsRaw);
         MainActivity a = activityRef.get();
         if (a == null) {
             sendCachedPlayResult(requestId, false, "not-cached");
@@ -1556,7 +2145,12 @@ public class FluteBridge {
                 }
                 callJs("window.__fluteNativeStateResult && window.__fluteNativeStateResult("
                         + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // 40-audit bridge: was silent -> boot adopt waited
+                // the full 2s web timeout. Answer empty at once.
+                answerMinimal("__fluteNativeStateResult", requestId,
+                        ",\"playing\":false,\"loaded\":false,\"videoId\":\"\",\"instanceId\":\"\",\"title\":\"\",\"artist\":\"\",\"artworkUrl\":\"\",\"durationMs\":0,\"positionMs\":0,\"queue\":[],\"index\":0");
+            }
         });
     }
 
@@ -1605,7 +2199,12 @@ public class FluteBridge {
                 out.put("ok", ok);
                 callJs("window.__fluteNativeAdvanceResult && window.__fluteNativeAdvanceResult("
                         + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // 40-audit bridge: answer ok:false at once; the
+                // web Next/Prev fallback must not wait 1.2s.
+                answerMinimal("__fluteNativeAdvanceResult", requestId,
+                        ",\"ok\":false");
+            }
         });
     }
 
@@ -1653,7 +2252,12 @@ public class FluteBridge {
                 out.put("ok", ok);
                 callJs("window.__fluteNativeAdvanceResult && window.__fluteNativeAdvanceResult("
                         + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // 40-audit bridge: answer ok:false at once; the
+                // web Next/Prev fallback must not wait 1.2s.
+                answerMinimal("__fluteNativeAdvanceResult", requestId,
+                        ",\"ok\":false");
+            }
         });
     }
 
@@ -1682,6 +2286,15 @@ public class FluteBridge {
     /** Resolve one public playlist via the native embed fetch. */
     @JavascriptInterface
     public void fetchSpotifyPlaylist(final String playlistIdOrUrl, final String requestId) {
+        // 40-audit bridge: provably offline -> answer now. The
+        // embed fetch timeouts are 15s and the web promise 20s;
+        // offline import sat spinning for both.
+        if (isOfflineNow()) {
+            answerMinimal("__fluteSpotifyPlaylistResult", requestId,
+                    ",\"ok\":false,\"error\":\"offline\"");
+            return;
+        }
+        final AtomicBoolean answered = new AtomicBoolean(false);
         new Thread(() -> {
             try {
                 String id = SpotifyImport.extractPlaylistId(playlistIdOrUrl);
@@ -1712,9 +2325,19 @@ public class FluteBridge {
                         DiagnosticsLog.log("SPOTIFY", "link import OK: \"" + data.optString("name", "") + "\"");
                     }
                 }
-                callJs("window.__fluteSpotifyPlaylistResult && window.__fluteSpotifyPlaylistResult("
-                        + jsString(out.toString()) + ")");
-            } catch (Exception ignored) {}
+                if (answered.compareAndSet(false, true)) {
+                    callJs("window.__fluteSpotifyPlaylistResult && window.__fluteSpotifyPlaylistResult("
+                            + jsString(out.toString()) + ")");
+                }
+            } catch (Exception e) {
+                // 40-audit bridge: was silent -> web waited the
+                // full 20s timeout on any throw here.
+                if (answered.compareAndSet(false, true)) {
+                    answerMinimal("__fluteSpotifyPlaylistResult",
+                            requestId,
+                            ",\"ok\":false,\"error\":\"spotify import failed\"");
+                }
+            }
         }).start();
     }
 
@@ -1914,6 +2537,26 @@ public class FluteBridge {
         mainHandler.post(() -> FlutePlaybackService.setRepeatMode(mode));
     }
 
+    /** Repeat 2 in-app double-tap gate (2026-12-22): the web's
+     *  in-app Next/Prev asks the SAME native gate the notification
+     *  and session/headphone taps use (FluteRepeatNative), so the
+     *  800ms window is one source of truth across surfaces instead
+     *  of a web timer that could not see a notification first tap.
+     *  Synchronous return like getSystemVolumePercent — the web
+     *  must know single (restart) vs double (advance) before it
+     *  acts. trackKey is the web's canonical "videoId#instanceId"
+     *  (youtubeId + '#' + queueInstanceId), matching the native
+     *  MediaItem.mediaId. Older APKs lack this method; the web
+     *  feature-detects it and keeps its own timer there. */
+    @JavascriptInterface
+    public boolean repeat2Tap(final boolean next, final String trackKey) {
+        try {
+            return FluteRepeatNative.onTap(next, trackKey);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Playback speed for native playback (0.5x–3x, player
      *  three-dots menu). The web persists the choice and re-sends
      *  it on mount / track change / play start; the service also
@@ -2063,7 +2706,7 @@ public class FluteBridge {
             // (2026-12-14: update kept "installing" the old APK).
             // Read the archive's real versionCode; anything not
             // newer than the running build is deleted on sight.
-            int actual = apkArchiveVersionCode(appContext, f);
+            int actual = apkArchiveVersionCodeCached(appContext, f);
             if (actual <= BuildConfig.VERSION_CODE) {
                 deleteDownloadedApk(appContext);
                 return 0;
@@ -2132,6 +2775,34 @@ public class FluteBridge {
     /** Real versionCode inside an APK file, or 0 when the file is
      *  unreadable / not an APK / a different package. */
     @SuppressWarnings("deprecation")
+    // 40-audit bridge: the web polls download progress every
+    // 500ms and each poll called getDownloadedApkVersionCode
+    // twice (directly + inside getUpdateDownloadProgress) —
+    // two full APK archive parses per poll on the bridge
+    // thread, queueing every other bridge call behind them.
+    // Cache by file fingerprint (path+length+mtime); a changed
+    // file re-parses. Only the version-code read is cached —
+    // full validation still runs on its own path.
+    private static volatile String sArchiveVersionKey;
+    private static volatile int sArchiveVersionValue;
+
+    private int apkArchiveVersionCodeCached(Context ctx, File apk) {
+        try {
+            if (apk == null || !apk.exists()) return 0;
+            String key = apk.getAbsolutePath() + ":" + apk.length()
+                    + ":" + apk.lastModified();
+            if (key.equals(sArchiveVersionKey)) {
+                return sArchiveVersionValue;
+            }
+            int value = apkArchiveVersionCode(ctx, apk);
+            sArchiveVersionValue = value;
+            sArchiveVersionKey = key;
+            return value;
+        } catch (Exception ignored) {
+            return apkArchiveVersionCode(ctx, apk);
+        }
+    }
+
     private int apkArchiveVersionCode(Context ctx, File apk) {
         try {
             if (apk == null || !apk.exists()) return 0;
@@ -2865,7 +3536,8 @@ public class FluteBridge {
     /** Play a resolved stream URL natively (ExoPlayer + foreground service). */
     @JavascriptInterface
     public void play(String url, String title, String artist, String artworkUrl,
-                     long durationMs, String videoId) {
+                     double durationMsRaw, String videoId) {
+        final long durationMs = msFromDouble(durationMsRaw);
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.playNative(url, title, artist, artworkUrl, durationMs, videoId));
@@ -2925,7 +3597,8 @@ public class FluteBridge {
     }
 
     @JavascriptInterface
-    public void seekTo(long positionMs) {
+    public void seekTo(double positionMsRaw) {
+        final long positionMs = msFromDouble(positionMsRaw);
         MainActivity a = activityRef.get();
         if (a != null) a.runOnUiThread(() -> a.seekNative(positionMs));
         else FlutePlaybackService.startSeek(appContext, positionMs);
@@ -2956,7 +3629,8 @@ public class FluteBridge {
 
     /** v1.4: artwork + duration so the media card shows the cover. */
     @JavascriptInterface
-    public void keepAliveStart(String title, String artist, String artworkUrl, long durationMs) {
+    public void keepAliveStart(String title, String artist, String artworkUrl, double durationMsRaw) {
+        final long durationMs = msFromDouble(durationMsRaw);
         DiagnosticsLog.log("NOTIFY", "keepAliveStart \"" + title
                 + "\" (YT engine, unified card)");
         MainActivity a = activityRef.get();

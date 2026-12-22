@@ -77,7 +77,10 @@ final class EngagementNotifications {
                     NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("New songs from singers you follow and favourites from your taste");
             nm.createNotificationChannel(ch);
-        } catch (Throwable ignored) {
+        } catch (Throwable e) {
+            // Audit 2026-12-22: channel fail chup tha — notification
+            // gayab hota aur log me wajah nahi dikhti thi.
+            try { DiagnosticsLog.log("ENGAGE", "channel create failed: " + e); } catch (Throwable ignored) {}
         }
     }
 

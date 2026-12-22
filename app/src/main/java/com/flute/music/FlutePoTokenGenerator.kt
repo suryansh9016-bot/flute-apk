@@ -35,6 +35,28 @@ class FlutePoTokenGenerator(private val appContext: android.content.Context) {
     fun integrityExpiresAtMs(): Long =
         webPoTokenGenerator?.expirationEpochMs() ?: 0L
 
+    /** Watchdog reset (20-audit native): a wedged generator is
+     *  closed and its session fields cleared so the next mint
+     *  recreates from scratch. Never blocks the watchdog thread:
+     *  if the mint lock is held by the wedged call, the WebView
+     *  is force-closed (thread-safe, posts to main) which fails
+     *  that call, and fields are nulled volatile-ly. ON: manager
+     *  mint-overall-timeout. Clear: fields null here; success of
+     *  the next mint reassigns all three atomically in the lock.
+     *  Expiry: immediate. Reader: getWebClientPoToken recreate
+     *  check (existing==null / session mismatch). */
+    fun resetWedged(why: String) {
+        val existing = webPoTokenGenerator
+        webPoTokenGenerator = null
+        webPoTokenStreamingPot = null
+        webPoTokenSessionId = null
+        DiagnosticsLog.log("POTOKEN",
+            "BotGuard generator reset ($why) — next mint recreates")
+        if (existing != null) {
+            try { existing.close() } catch (_: Throwable) {}
+        }
+    }
+
     private fun logBadWebViewNull(reason: String) {
         val now = System.currentTimeMillis()
         if (now - lastBadLogMs < BAD_LOG_THROTTLE_MS) return

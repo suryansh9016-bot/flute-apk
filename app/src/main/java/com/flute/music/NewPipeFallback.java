@@ -43,6 +43,13 @@ final class NewPipeFallback {
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
     private static volatile boolean initialized = false;
     private static final ThreadLocal<String> ACTIVE_VIDEO_ID = new ThreadLocal<>();
+    // Overall extract deadline (20-audit native): ON at extract()
+    // entry (absolute epoch ms), reader is FluteDownloader before
+    // every request + between read chunks, expiry aborts the leg
+    // with a logged reason, cleared in extract()'s finally on
+    // success AND failure so a pooled thread never inherits it.
+    private static final ThreadLocal<Long> DEADLINE_AT_MS = new ThreadLocal<>();
+    static final long DEFAULT_DEADLINE_MS = 10_000L;
     private static final Object ACTIVE_LOCK = new Object();
     private static final Map<String, Set<HttpURLConnection>> ACTIVE_CALLS = new HashMap<>();
 
@@ -100,9 +107,21 @@ final class NewPipeFallback {
 
     /** Blocking; call on a background thread. Never throws. */
     static FluteStreamResolver.AudioResult extract(String videoId, String preferClass) {
+        return extract(videoId, preferClass, DEFAULT_DEADLINE_MS);
+    }
+
+    /** Bounded variant: the whole extraction (every downloader
+     *  request StreamInfo makes, not just one socket) must finish
+     *  inside deadlineMs. Per-request connect/read timeouts alone
+     *  let a multi-request extraction run unbounded — a joined
+     *  sequential background job then held the urgent waiter. */
+    static FluteStreamResolver.AudioResult extract(String videoId, String preferClass,
+                                                   long deadlineMs) {
         FluteStreamResolver.AudioResult out = new FluteStreamResolver.AudioResult();
         long started = System.currentTimeMillis();
+        long boundedMs = Math.max(1_000L, deadlineMs);
         ACTIVE_VIDEO_ID.set(videoId);
+        DEADLINE_AT_MS.set(started + boundedMs);
         try {
             if (!init()) {
                 out.error = "NewPipeExtractor not initialized";
@@ -114,6 +133,13 @@ final class NewPipeFallback {
                     + videoId + "\" (urgent race / fallback)");
             StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube,
                     "https://www.youtube.com/watch?v=" + videoId);
+            if (System.currentTimeMillis() > started + boundedMs) {
+                out.error = "NewPipeExtractor overall deadline "
+                        + boundedMs + "ms exceeded";
+                DiagnosticsLog.log("ENGINE", "NewPipeExtractor FAILED for \""
+                        + videoId + "\": " + out.error + " (late result discarded)");
+                return out;
+            }
             try {
                 Object name = info.getClass().getMethod("getName").invoke(info);
                 Object dur = info.getClass().getMethod("getDuration").invoke(info);
@@ -133,6 +159,22 @@ final class NewPipeFallback {
             List<AudioStream> sorted = new ArrayList<>(streams);
             Collections.sort(sorted, new Comparator<AudioStream>() {
                 @Override public int compare(AudioStream a, AudioStream b) {
+                    // Dead-format hard avoid (Gerua 2026-12-22):
+                    // preferClass=m4a (opus just 403'd) still
+                    // returned opus because audioTrackTier ran
+                    // first (opus original=0, m4a untagged=1).
+                    // A format proven dead FOR THIS VIDEO sorts
+                    // last, whatever its track tier; soft prefer
+                    // below still ranks after track tier.
+                    String ca0 = FluteStreamResolver.formatClassOf(
+                            a.getItag(), mimeOf(a), "");
+                    String cb0 = FluteStreamResolver.formatClassOf(
+                            b.getItag(), mimeOf(b), "");
+                    boolean da = FluteStreamResolver
+                            .isFormatDeadForVideo(videoId, ca0);
+                    boolean db = FluteStreamResolver
+                            .isFormatDeadForVideo(videoId, cb0);
+                    if (da != db) return da ? 1 : -1;
                     int ta = audioTrackTier(a), tb = audioTrackTier(b);
                     if (ta != tb) return Integer.compare(ta, tb);
                     if (preferClass != null && !preferClass.isEmpty()) {
@@ -198,6 +240,7 @@ final class NewPipeFallback {
             return out;
         } finally {
             ACTIVE_VIDEO_ID.remove();
+            DEADLINE_AT_MS.remove();
         }
     }
 
@@ -235,6 +278,20 @@ final class NewPipeFallback {
             if (Thread.currentThread().isInterrupted()) {
                 throw new InterruptedIOException("NewPipe request superseded");
             }
+            // Between-requests deadline check: StreamInfo may make
+            // many sequential requests; each one re-checks the
+            // overall budget instead of restarting its own clock.
+            Long deadlineAt = DEADLINE_AT_MS.get();
+            long remainingMs = deadlineAt == null
+                    ? DEFAULT_DEADLINE_MS
+                    : deadlineAt - System.currentTimeMillis();
+            if (remainingMs <= 0) {
+                DiagnosticsLog.log("ENGINE",
+                        "NewPipe overall deadline exceeded before request"
+                                + " videoId=\"" + ACTIVE_VIDEO_ID.get() + "\"");
+                throw new InterruptedIOException(
+                        "NewPipe overall deadline exceeded");
+            }
             final String videoId = ACTIVE_VIDEO_ID.get();
             String method = "GET";
             try { if (request.httpMethod() != null) method = request.httpMethod(); }
@@ -246,8 +303,10 @@ final class NewPipeFallback {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new InterruptedIOException("NewPipe request superseded");
                 }
-                conn.setConnectTimeout(6000);
-                conn.setReadTimeout(8000);
+                conn.setConnectTimeout(
+                        (int) Math.max(250L, Math.min(6000L, remainingMs)));
+                conn.setReadTimeout(
+                        (int) Math.max(250L, Math.min(8000L, remainingMs)));
                 conn.setRequestMethod(method);
                 conn.setRequestProperty("User-Agent", USER_AGENT);
                 conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
@@ -270,7 +329,14 @@ final class NewPipeFallback {
                         conn.getHeaderFields() == null ? new HashMap<>() : conn.getHeaderFields();
                 InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
                 String body = "";
-                if (in != null) body = readAll(in, System.currentTimeMillis() + 15000);
+                if (in != null) {
+                    long readDeadline = System.currentTimeMillis() + 15000;
+                    Long overall = DEADLINE_AT_MS.get();
+                    if (overall != null) {
+                        readDeadline = Math.min(readDeadline, overall);
+                    }
+                    body = readAll(in, readDeadline);
+                }
                 return new Response(code, message == null ? "" : message, respHeaders, body,
                         conn.getURL().toString());
             } finally {
@@ -288,6 +354,10 @@ final class NewPipeFallback {
                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
                 int n;
                 while ((n = r.read(buf)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedIOException(
+                                "NewPipe request superseded");
+                    }
                     sb.append(buf, 0, n);
                     if (sb.length() > 32_000_000) throw new IOException("response too large");
                     if (System.currentTimeMillis() > deadlineMs) {
