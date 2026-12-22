@@ -474,15 +474,26 @@ object FluteStreamResolver {
 
     private fun resolve(videoId: String, urgent: Boolean, started: Long,
                         holder: InFlight? = null): AudioResult {
+        // Urgent-join upgrade (2026-12-22 recheck): when an urgent
+        // tap joins a >=700ms background job, extractAudioInternal
+        // flips holder.urgent (@Volatile) instead of restarting.
+        // Re-read it here rather than trusting only the captured
+        // parameter, so an upgrade that lands before this branch
+        // decision takes the urgent race path and the urgent
+        // format preference below. An upgrade landing after the
+        // sequential leg has already started cannot retroactively
+        // parallelise that leg — it finishes/fails first, then
+        // NewPipe runs exactly as before.
+        val urgentNow = urgent || holder?.urgent == true
         val opusFailed = isFormatDeadForVideo(videoId, FORMAT_OPUS)
         val m4aFailed = isFormatDeadForVideo(videoId, FORMAT_M4A)
         val prefer = when {
             opusFailed && !m4aFailed -> FORMAT_M4A
             m4aFailed && !opusFailed -> FORMAT_OPUS
-            !urgent -> FORMAT_M4A
+            !urgentNow -> FORMAT_M4A
             else -> ""
         }
-        if (!urgent && !innerTubeDegraded()) {
+        if (!urgentNow && !innerTubeDegraded()) {
             // Background/prefetch healthy InnerTube par sequential:
             // gaana baj raha hota hai, double extraction ka data
             // kharch mat karo. Lekin degraded haal me (log

@@ -2503,6 +2503,24 @@ public class FlutePlaybackService extends MediaSessionService {
                 });
             }
             if (svc != null) svc.reconcileTimeline("queue sync");
+            // Gemini tweak 2026-12-22 (log 10:46:57): neighbour
+            // prefetch only armed on track landing, so when a
+            // lazy match gave index+1 its videoId AFTER landing
+            // (krankenwagen), the sync updated the queue but
+            // nothing re-armed prefetch — prefetch warmed +2 and
+            // the Next tap paid live resolve+buffer (2.7s).
+            // Re-arm on every accepted sync while playing: the
+            // coalescer + fresh-cache skip make repeat syncs
+            // (refill append, fatigue prune) cheap, and only an
+            // uncached neighbour actually extracts. Paused/boot
+            // syncs stay quiet (resume already re-arms).
+            if (svc != null && svc.player != null
+                    && svc.player.getPlayWhenReady()
+                    && svc.player.getPlaybackState() != Player.STATE_IDLE
+                    && svc.player.getPlaybackState() != Player.STATE_ENDED) {
+                svc.scheduleQueueNeighbourPrefetch(
+                        sNativeQueueIndex, +1);
+            }
         } catch (Throwable t) {
             DiagnosticsLog.log("STATE", "syncNativeQueue failed: " + t);
         }
@@ -3046,6 +3064,55 @@ public class FlutePlaybackService extends MediaSessionService {
     private Runnable pendingQueuePrefetch;
     private long queuePrefetchGeneration;
 
+    // Prefetch failure backoff (2026-12-22 recheck): a neighbour
+    // whose extraction keeps failing was re-extracted on EVERY
+    // accepted queue sync (the sync re-arm above), burning radio/
+    // battery on a song that is not even playing. Remember the
+    // failure per videoId for 90s; prefetch skips it (silently)
+    // until then, success clears it, and the map is pruned/capped
+    // so it cannot grow for the whole process. Static so a service
+    // recreate inside the same process does not reset the backoff.
+    // Urgent tap/Next extraction never consults this map — only
+    // background neighbour warming is backed off.
+    private static final long PREFETCH_FAILURE_BACKOFF_MS = 90_000L;
+    private static final int PREFETCH_FAILURE_MAX_ENTRIES = 64;
+    private static final java.util.Map<String, Long>
+            sPrefetchFailureUntilMs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static boolean isPrefetchBackedOff(String videoId) {
+        Long untilMs = sPrefetchFailureUntilMs.get(videoId);
+        if (untilMs == null) return false;
+        if (System.currentTimeMillis() < untilMs) return true;
+        sPrefetchFailureUntilMs.remove(videoId, untilMs);
+        return false;
+    }
+
+    private static void notePrefetchFailure(String videoId) {
+        long nowMs = System.currentTimeMillis();
+        // Prune expired entries first, then evict the
+        // earliest-expiring ones so the map stays capped.
+        sPrefetchFailureUntilMs.entrySet()
+                .removeIf(e -> e.getValue() <= nowMs);
+        while (sPrefetchFailureUntilMs.size()
+                        >= PREFETCH_FAILURE_MAX_ENTRIES
+                && !sPrefetchFailureUntilMs.containsKey(videoId)) {
+            String oldestKey = null;
+            long oldestUntilMs = Long.MAX_VALUE;
+            for (java.util.Map.Entry<String, Long> e
+                    : sPrefetchFailureUntilMs.entrySet()) {
+                if (e.getValue() < oldestUntilMs) {
+                    oldestUntilMs = e.getValue();
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey == null) break;
+            sPrefetchFailureUntilMs.remove(oldestKey);
+        }
+        sPrefetchFailureUntilMs.put(videoId,
+                nowMs + PREFETCH_FAILURE_BACKOFF_MS);
+    }
+
     private void scheduleQueueNeighbourPrefetch(final int fromIndex, final int step) {
         try {
             final long generation = ++queuePrefetchGeneration;
@@ -3102,6 +3169,15 @@ public class FlutePlaybackService extends MediaSessionService {
                 prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
                 return;
             }
+            if (isPrefetchBackedOff(nextVideoId)) {
+                // Silent skip (the miss was already logged when
+                // the backoff was set) — but still warm the
+                // farther neighbour, exactly like the fresh-cache
+                // path above, so one dead song does not block
+                // depth-2 warming.
+                prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
+                return;
+            }
             if (neighbourCached != null) {
                 DiagnosticsLog.log("ENGINE",
                         "native queue prefetch refreshing stale URL for \""
@@ -3112,12 +3188,27 @@ public class FlutePlaybackService extends MediaSessionService {
             FluteStreamResolver.extractAudio(nextVideoId, result -> {
                 if (sInstance != this) return;
                 if (result != null && result.url != null && !result.url.isEmpty()) {
+                    sPrefetchFailureUntilMs.remove(nextVideoId);
                     FluteStreamResolver.Cache.putResult(nextVideoId, result);
                     DiagnosticsLog.log("ENGINE", "native queue prefetch cached \""
                             + nextVideoId + "\" via " + result.source);
                 } else {
+                    // A superseded/promoted/destroyed result is a
+                    // cancellation, not an extraction failure —
+                    // same distinction as the timeline resolver's
+                    // no-force-fresh-retry guard. Backing off here
+                    // would punish a song that was merely skipped
+                    // past, so only real misses arm the backoff.
+                    String err = result != null && result.error != null
+                            ? result.error : "";
+                    boolean cancelled = err.contains("superseded")
+                            || err.contains("promoted to urgent")
+                            || err.contains("service destroyed");
+                    if (!cancelled) notePrefetchFailure(nextVideoId);
                     DiagnosticsLog.log("ENGINE", "native queue prefetch miss for \""
-                            + nextVideoId + "\"; continuing to next neighbour");
+                            + nextVideoId + "\""
+                            + (cancelled ? "" : "; backoff 90s")
+                            + "; continuing to next neighbour");
                 }
             }, false);
             // Delay fix 2026-12-22: depth-2 pehle sequential tha —
@@ -5476,7 +5567,14 @@ public class FlutePlaybackService extends MediaSessionService {
             // Every native track landing (first play, auto-advance, and seek)
             // arms the same native prefetch path. The coalescer collapses
             // duplicate callbacks from the explicit Next and player transition.
-            if (timelineIndex >= 0 && sNativeQueueSynced) {
+            // PlayWhenReady gate (2026-12-22 recheck): a paused seek/repeat
+            // transition must not re-arm neighbour extraction — nothing is
+            // about to play, and every resume path (ACTION_RESUME,
+            // notification toggle, parked auto-resume) already re-arms
+            // prefetch when playback actually resumes. A normal playing
+            // transition (including BUFFERING with play intent) still arms.
+            if (timelineIndex >= 0 && sNativeQueueSynced
+                    && player != null && player.getPlayWhenReady()) {
                 int prefetchFromIndex = timelineIndex;
                 String landedVideoId = mediaItem != null
                         ? videoIdOf(mediaItem.mediaId) : "";
@@ -7682,9 +7780,14 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     /** #35: memory pressure — drop rebuildable caches only:
-     *  notification artwork bitmap, resolver alternate stash,
-     *  WebView RAM cache. Playback, queue, session and card
-     *  are untouched; artwork/stash re-load on next use. */
+     *  resolver alternate stash, WebView RAM cache. Playback,
+     *  queue, session and card are untouched.
+     *  Gemini tweak 2026-12-22 (log 10:47:03, trim 10/15 right
+     *  after pause): the notification artwork bitmap is NOT
+     *  dropped any more. It is one notification-size bitmap —
+     *  negligible RAM — and dropping it made the next card
+     *  re-post reload art async (no-art/blink) exactly while
+     *  paused under pressure. The active card's art stays. */
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
@@ -7693,11 +7796,8 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         try {
             DiagnosticsLog.log("STATE", "onTrimMemory level="
-                    + level + " — dropping artwork/alternate/"
-                    + "WebView caches, playback untouched");
-            if (notificationProvider != null) {
-                notificationProvider.dropArtworkCache();
-            }
+                    + level + " — dropping alternate/"
+                    + "WebView caches, playback+card art untouched");
             FluteStreamResolver.dropAlternateStash();
             MainActivity a = MainActivity.getCurrent();
             if (a != null) a.dropWebViewCacheForTrim();
