@@ -5244,13 +5244,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
                 DiagnosticsLog.log("NOTIF", "session prev click (headphone/system) "
                         + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
-                // v1.8.33 Repeat 2: single Prev restarts, double
-                // Prev goes back (overrides the 3s rule, web parity).
-                if (sRepeatTwo) {
-                    if (repeat2DoubleTap(false)) repeat2AdvancePrev("session prev");
-                    else restartCurrentForRepeat("session prev");
-                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
-                }
+                // Repeat 2 is Next-only (user 2026-12-22): session Prev normal.
                 // v1.8.14: mirror of Next above — the 3s restart rule,
                 // then the native queue, denied so the window never
                 // moves as well. Unsynced: allow through (window).
@@ -6887,23 +6881,6 @@ public class FlutePlaybackService extends MediaSessionService {
         restartCurrentForRepeat(surface);
     }
 
-    /** v1.8.33 Repeat 2 double Prev: previous playable entry (it
-     *  then repeats). At the queue start the web restarts current
-     *  (goBack seekToStart) — same here, no wrap (wrap is
-     *  repeat-all only). */
-    private void repeat2AdvancePrev(String surface) {
-        int target;
-        synchronized (sNativeQueueLock) {
-            target = findPlayableIndexLocked(sNativeQueueIndex - 1, -1);
-        }
-        if (target >= 0) {
-            DiagnosticsLog.log("NOTIF", surface + " — repeat-2 double Prev, going back to index " + target);
-            advanceToQueueIndex(target, -1);
-            return;
-        }
-        restartCurrentForRepeat(surface);
-    }
-
     private void onNotificationToggle() {
         clearParkedForNetwork("manual toggle");
         try {
@@ -7067,13 +7044,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // does nothing. The old forwardToWeb("prev-back") is gone by
         // design: on 1.8.13 EVERY previous-song tap went to the WebView
         // and died there when it was frozen.
-        // v1.8.33 Repeat 2 overrides the 3s rule (web parity):
-        // single Prev restarts, double Prev goes back.
-        if (sRepeatTwo) {
-            if (repeat2DoubleTap(false)) repeat2AdvancePrev("notification prev");
-            else restartCurrentForRepeat("notification prev");
-            return;
-        }
+        // Repeat 2 is Next-only (user 2026-12-22): notification Prev normal.
         try {
             // #10: during a resolve-pending advance the player
             // still shows the OLD song's position (>3s), so the
