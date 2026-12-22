@@ -48,11 +48,16 @@ import java.util.regex.Pattern;
  *  - shouldInterceptRequest serves that bundle under the REAL
  *    site origin (https://suryansh9016-bot.github.io/flute/), so
  *    localStorage, library, downloads list and queue are the same
- *    ones the online app uses. Online, index.html still comes
- *    from the network (fresh deploy shows at once); only hashed
- *    assets — immutable by name — may be served locally. Offline,
- *    or when the user/site-failure path forces local, the whole
- *    shell is served from the phone.
+ *    ones the online app uses. ONLY offline, or when the
+ *    user/site-failure path forces local — online the intercept
+ *    answers NOTHING and the proven network/service-worker path
+ *    runs exactly as before this feature existed. (1.8.74 also
+ *    served hashed JS/CSS locally while online; first phone
+ *    report on that build was a blank homepage, and that online
+ *    intercept was the one brand-new surface in the load path —
+ *    an intercepted module-script/stylesheet response carries no
+ *    server headers, so it is the prime suspect. Offline serving
+ *    stays, now with explicit CORS headers, see intercept().)
  *  - Before the first download ever completes (fresh install,
  *    first launch offline), the seed copy bundled in assets/www
  *    (current web build at APK build time, no longer ancient) is
@@ -67,6 +72,14 @@ import java.util.regex.Pattern;
  * cleared in its finally on success AND failure. Refresh throttle
  * timestamp lives in SharedPreferences, written only after a
  * completed check, so a killed check retries next launch.
+ * sServedLocalShell ON = intercept() served index.html locally
+ * (silent offline cold launch — no error, no offline screen, so
+ * nothing else knows the page on screen is the offline copy);
+ * OFF = loadSite() via clearServedLocalShell(). Reader:
+ * MainActivity's connectivity callback — when the network comes
+ * back, a silently-offline-served shell reloads from the site,
+ * otherwise its home shelves fetched with no network stay empty
+ * forever (blank-homepage report, 2026-12-22).
  */
 final class FluteWebBundle {
 
@@ -87,6 +100,7 @@ final class FluteWebBundle {
 
     private static final AtomicBoolean sRefreshing = new AtomicBoolean(false);
     private static volatile boolean sForceLocal = false;
+    private static volatile boolean sServedLocalShell = false;
     private static volatile long sLastCheckThisProcessMs = 0L;
     private static volatile boolean sLoggedOfflineServe = false;
 
@@ -99,6 +113,16 @@ final class FluteWebBundle {
 
     static boolean isForceLocal() {
         return sForceLocal;
+    }
+
+    /** True while the page on screen is a locally served shell
+     *  (see flag lifecycle in the class doc). */
+    static boolean servedLocalShell() {
+        return sServedLocalShell;
+    }
+
+    static void clearServedLocalShell() {
+        sServedLocalShell = false;
     }
 
     // ---------------------------------------------------------------
@@ -239,10 +263,13 @@ final class FluteWebBundle {
     // ---------------------------------------------------------------
 
     /**
-     * Serve the stored shell for site-origin requests when offline
-     * or forced local; hashed assets may always be served locally
-     * (content-addressed names cannot go stale). Returns null to
-     * let the WebView use the network.
+     * Serve the stored shell for site-origin requests ONLY when
+     * offline or forced local. Online this returns null for
+     * everything — hashed assets included — so the network +
+     * service-worker path that worked before 1.8.74 is untouched
+     * (see class doc: blank homepage on the first 1.8.74 phone
+     * report, online intercept was the new surface). Returns null
+     * to let the WebView use the network.
      */
     static WebResourceResponse intercept(Context ctx, WebResourceRequest request) {
         try {
@@ -258,18 +285,18 @@ final class FluteWebBundle {
             if (rel.equals("version.json") || rel.endsWith(".apk")) return null;
             if (rel.contains("..")) return null;
 
-            boolean hashedAsset = rel.startsWith("assets/");
             boolean local = sForceLocal || !isOnline(ctx);
-            if (!local && !hashedAsset) return null;
+            if (!local) return null;
 
             // SPA deep link offline (/flute/queue, 404.html): the
             // shell itself is the answer, same as Pages' redirect.
-            if (local && (rel.equals("404.html") || !rel.contains("."))) {
+            if (rel.equals("404.html") || !rel.contains(".")) {
                 rel = "index.html";
             }
             byte[] body = readBundleFile(ctx, rel);
             if (body == null) return null;
-            if (local && !sLoggedOfflineServe) {
+            if (rel.equals("index.html")) sServedLocalShell = true;
+            if (!sLoggedOfflineServe) {
                 sLoggedOfflineServe = true;
                 String notes = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                         .getString(KEY_BUNDLE_NOTES, "");
@@ -277,8 +304,26 @@ final class FluteWebBundle {
                         + "latest copy chal rahi hai"
                         + (notes.isEmpty() ? " (seed copy)" : " (" + notes + ")"));
             }
-            return new WebResourceResponse(mimeFor(rel), "UTF-8",
-                    new ByteArrayInputStream(body));
+            // The shell's JS/CSS are <script type="module" crossorigin>
+            // and <link crossorigin> — CORS-mode requests. A bare
+            // WebResourceResponse has NO headers, and WebView can
+            // refuse such a response for a CORS-mode module/style
+            // load (blank root, black page) even same-origin; the
+            // real server (GitHub Pages) sends Access-Control-Allow-
+            // Origin, so the local copy must too. Same header
+            // AndroidX WebViewAssetLoader sets for exactly this.
+            // Charset only for text types — "UTF-8" on a PNG is
+            // meaningless and some WebViews dislike it.
+            java.util.Map<String, String> headers = new java.util.HashMap<>();
+            headers.put("Access-Control-Allow-Origin", "*");
+            headers.put("Access-Control-Allow-Methods", "GET");
+            headers.put("Cache-Control", "no-cache");
+            String mime = mimeFor(rel);
+            String encoding = (mime.startsWith("text/")
+                    || mime.equals("application/json")
+                    || mime.equals("image/svg+xml")) ? "UTF-8" : null;
+            return new WebResourceResponse(mime, encoding, 200, "OK",
+                    headers, new ByteArrayInputStream(body));
         } catch (Throwable t) {
             return null; // never break a load over the offline shell
         }

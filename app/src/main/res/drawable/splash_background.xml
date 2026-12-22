@@ -6,14 +6,23 @@
      load speed is unchanged; the icon just replaces the plain black
      flash while the web shell loads. Same icon file as launcher and
      notifications (drawable-nodpi/ic_launcher_foreground), so the
-     three surfaces can never drift apart again. -->
+     three surfaces can never drift apart again.
+     Size (2026-12-22, user: "splash logo bahut chota hai — bada
+     karo"): 240dp -> 360dp. The foreground art itself is only
+     ~80% x ~69% of its square canvas (measured bright bbox
+     348x297 of 432px), so 240dp showed a ~193x165dp logo; 360dp
+     shows ~290x248dp and still fits a 320dp-wide screen (the
+     transparent padding is what clips, never the art). Still no
+     timer/hold — load speed unchanged. Android 12+ system splash
+     (values-v31) size is OS-fixed and cannot be enlarged from
+     the theme; this window background is what pre-12 phones see. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@drawable/ic_launcher_background" />
     <item>
         <bitmap
             android:src="@mipmap/ic_launcher_foreground"
             android:gravity="center"
-            android:width="240dp"
-            android:height="240dp" />
+            android:width="360dp"
+            android:height="360dp" />
     </item>
 </layer-list>

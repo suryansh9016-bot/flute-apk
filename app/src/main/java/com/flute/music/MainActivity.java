@@ -390,6 +390,7 @@ public class MainActivity extends Activity {
         // A site load means network first again — the offline
         // bundle only serves when offline or explicitly forced.
         FluteWebBundle.setForceLocal(false);
+        FluteWebBundle.clearServedLocalShell();
         // A pending auto-retry from the previous load must not
         // reload over this one (its attempt number can collide
         // with the new load's first retry).
@@ -437,12 +438,23 @@ public class MainActivity extends Activity {
                     // offline copy too, so the next offline launch
                     // is the latest web.
                     FluteWebBundle.maybeRefresh(MainActivity.this);
-                    if (offlineShown || triedFallback) {
+                    // servedLocalShell: the offline shell was served
+                    // silently at cold launch (no error, no offline
+                    // screen), so neither flag above is set — without
+                    // this, that page (home shelves fetched with no
+                    // network = blank homepage) sticks even after
+                    // connectivity returns. loadSite() clears it, so
+                    // a later network flap does not reload again.
+                    if (offlineShown || triedFallback
+                            || FluteWebBundle.servedLocalShell()) {
                         runOnUiThread(() -> {
                             // Also leave the bundled copy behind
                             // when connectivity returns — otherwise
                             // the ancient app sticks until restart.
-                            if (offlineShown || triedFallback) loadSite();
+                            if (offlineShown || triedFallback
+                                    || FluteWebBundle.servedLocalShell()) {
+                                loadSite();
+                            }
                         });
                     }
                 }
@@ -679,8 +691,10 @@ public class MainActivity extends Activity {
                     WebView view, WebResourceRequest request) {
                 // Offline shell: latest web downloaded into the
                 // phone, served under the site origin. Online this
-                // only answers hashed assets; index/version.json
-                // stay network-fresh (see FluteWebBundle).
+                // answers NOTHING (network + service worker run as
+                // before 1.8.74 — see FluteWebBundle class doc,
+                // blank-homepage report); offline/forced-local it
+                // serves the whole shell, version.json never.
                 WebResourceResponse local =
                         FluteWebBundle.intercept(MainActivity.this, request);
                 return local != null ? local
