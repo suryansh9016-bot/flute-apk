@@ -396,7 +396,7 @@ object FluteStreamResolver {
      *  runs on speculativeExecutor instead of queueing behind
      *  neighbour warming on backgroundExecutor. */
     @JvmStatic
-    fun extractAudioSpeculative(videoId: String?, cb: AudioCallback?) =
+    fun extractAudioSpeculative(videoId: String?, cb: AudioCallback?, urgent: Boolean) =        extractAudioSpeculative(videoId, cb); @JvmStatic    fun extractAudioSpeculative(videoId: String?, cb: AudioCallback?) =
         extractAudioInternal(videoId, cb, false, false, false, true)
 
     private fun extractAudioInternal(videoId: String?, cb: AudioCallback?,
