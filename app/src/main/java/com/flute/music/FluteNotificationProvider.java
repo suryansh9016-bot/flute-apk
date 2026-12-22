@@ -402,6 +402,14 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             mediaStyle.setShowActionsInCompactView(0, 1, 2);
         }
 
+        // Large icon default (2026-12-22, Aura-style): Flute icon on
+        // the right when the song has no artwork yet/anymore, instead
+        // of a blank right side. Every artwork branch below overwrites
+        // it synchronously when the photo is known, and the async
+        // callback overwrites it when the photo lands — song photo
+        // always wins, this is only the no-photo face.
+        builder.setLargeIcon(FluteNotificationIcon.largeIcon(context));
+
         // Metadata (title / artist / album art), same as the default
         // provider. Artwork loads async; the callback re-posts the
         // notification with the art once it arrives.
@@ -524,9 +532,10 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                         .setDeleteIntent(actionFactory.createMediaActionPendingIntent(
                                 mediaSession, Player.COMMAND_STOP))
                         .setOnlyAlertOnce(true)
-                        .setSmallIcon(
-                                androidx.media3.session.R.drawable
-                                        .media3_notification_small_icon)
+                        // Flute icon, Aura-style (2026-12-22) — was
+                        // Media3's generic play glyph. Buttons/order/
+                        // heart/style untouched.
+                        .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
                         .setStyle(mediaStyle)
                         .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                         .setSilent(true)

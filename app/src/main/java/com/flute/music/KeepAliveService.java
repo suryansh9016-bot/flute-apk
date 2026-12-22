@@ -1132,7 +1132,8 @@ public class KeepAliveService extends Service {
         } else {
             b = new Notification.Builder(this);
         }
-        return b.setSmallIcon(R.drawable.ic_note)
+        return b.setSmallIcon(FluteNotificationIcon.SMALL_ICON)
+                .setLargeIcon(FluteNotificationIcon.largeIcon(this))
                 .setContentTitle(title)
                 // Audit: placeholder card tap did nothing.
                 .setContentIntent(contentPendingIntent())
@@ -1159,7 +1160,7 @@ public class KeepAliveService extends Service {
         } else {
             b = new NotificationCompat.Builder(this);
         }
-        b.setSmallIcon(R.drawable.ic_note)
+        b.setSmallIcon(FluteNotificationIcon.SMALL_ICON)
                 .setContentTitle(currentTitle)
                 .setContentText(currentArtist)
                 .setContentIntent(contentPendingIntent())
@@ -1169,9 +1170,9 @@ public class KeepAliveService extends Service {
                 .setOngoing(true) // never-off while app runs
                 .setOnlyAlertOnce(true)
                 .setDeleteIntent(deletePendingIntent());
-        if (currentArtwork != null) {
-            b.setLargeIcon(currentArtwork);
-        }
+        // Song photo wins; Flute icon only when no artwork (2026-12-22).
+        b.setLargeIcon(currentArtwork != null
+                ? currentArtwork : FluteNotificationIcon.largeIcon(this));
         // Icon actions: add-to-liked / previous / play-or-pause / next.
         b.addAction(new NotificationCompat.Action.Builder(
                 FlutePlaybackService.isNotificationHeartRed()

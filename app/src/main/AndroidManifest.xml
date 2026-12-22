@@ -203,14 +203,15 @@
         <!-- Killed-app FCM notification payloads are posted by the
              system, not FluteMessagingService: point them at the
              announcements channel (created in FluteApplication) and
-             the note icon, instead of FCM's fallback channel/icon.
+             the Flute icon (2026-12-22, Aura-style; was the generic
+             note icon), instead of FCM's fallback channel/icon.
              Media card channels/design untouched. -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="flute_broadcast_v1" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
-            android:resource="@drawable/ic_note" />
+            android:resource="@mipmap/ic_launcher_foreground" />
 
     </application>
 

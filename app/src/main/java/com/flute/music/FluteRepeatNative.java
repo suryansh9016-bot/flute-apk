@@ -7,12 +7,14 @@ package com.flute.music;
  *
  * Settled behaviour (user correction 2026-12-16, v1.9.53 web /
  * v1.8.33 native): Repeat 2 is like repeat-one — natural end
- * repeats, a SINGLE Next/Prev restarts the current song — EXCEPT
+ * repeats, a SINGLE Next restarts the current song (Prev normal) — EXCEPT
  * a second Next within {@link #DOUBLE_MS} (5s, user
  * 2026-12-22: not a fast double-click) moves one song forward, and that song then repeats. This class
  * only decides single-vs-double; the caller performs the restart
  * or the one-step advance (FlutePlaybackService.repeat2AdvanceNext
- * / repeat2AdvancePrev natively, playAtIndex/goBack in the web).
+ * natively, playAtIndex in the web). Prev is NORMAL in Repeat 2
+ * (user 2026-12-22) — no caller gates Prev; the prev direction
+ * below is kept only so the gate API stays symmetric/testable.
  *
  * Why this exists (2026-12-22): the gate used to live in TWO
  * places with separate timestamps — native fields in

@@ -70,7 +70,12 @@ public class MainActivity extends Activity {
      */
     static final String SITE_URL = "https://suryansh9016-bot.github.io/flute/";
 
-    /** Bundled copy of the web app, used only when the hosted site is unreachable. */
+    /** Seed copy of the web app in assets/www (current build at APK
+     *  build time). Since 2026-12-22 it is served through
+     *  FluteWebBundle under the real site origin — never loaded as
+     *  file:// any more (that ancient copy had its own empty
+     *  localStorage). Kept only so onPageFinished can still
+     *  recognise an old restored history entry. */
     private static final String FALLBACK_URL = "file:///android_asset/www/index.html";
 
     // v1.4: BackgroundWebView reports VISIBLE while music is playing so
@@ -382,6 +387,9 @@ public class MainActivity extends Activity {
         // triedFallback guard and showed the raw Android error
         // page with no offline screen. A site load is a site load.
         triedFallback = false;
+        // A site load means network first again — the offline
+        // bundle only serves when offline or explicitly forced.
+        FluteWebBundle.setForceLocal(false);
         // A pending auto-retry from the previous load must not
         // reload over this one (its attempt number can collide
         // with the new load's first retry).
@@ -425,6 +433,10 @@ public class MainActivity extends Activity {
             netCallback = new android.net.ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(android.net.Network network) {
+                    // Connectivity back: refresh the downloaded
+                    // offline copy too, so the next offline launch
+                    // is the latest web.
+                    FluteWebBundle.maybeRefresh(MainActivity.this);
                     if (offlineShown || triedFallback) {
                         runOnUiThread(() -> {
                             // Also leave the bundled copy behind
@@ -465,16 +477,23 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** The user explicitly chose the bundled copy from the offline
-     *  screen. Only here — never silently — is the ancient app loaded,
-     *  with the same toast as before so the choice stays visible. */
+    /** Offline copy (2026-12-22): NOT the ancient bundled app any
+     *  more. The latest web shell downloaded into the phone
+     *  (FluteWebBundle; seed copy in assets/www before the first
+     *  download) is served under the real site origin, so library,
+     *  liked, downloads and queue are the same as online. Reached
+     *  from the offline screen's button, or automatically once
+     *  site retries are exhausted — offline cold launch never
+     *  reaches here at all, the intercept serves the shell
+     *  directly with no error and no offline screen. */
     private void useBundledCopy() {
         triedFallback = true;
         hideOfflineView();
         try {
-            if (webView != null) webView.loadUrl(FALLBACK_URL);
+            FluteWebBundle.setForceLocal(true);
+            if (webView != null) webView.loadUrl(SITE_URL);
             Toast.makeText(this,
-                    "Flute site unreachable — using the bundled copy",
+                    "Offline — latest downloaded copy chal rahi hai",
                     Toast.LENGTH_LONG).show();
         } catch (Exception ignored) {
         }
@@ -489,6 +508,14 @@ public class MainActivity extends Activity {
         // failure later and the web falls back to the YT.Player path.
         try {
             FluteStreamResolver.init();
+            // First-song cold fix (2026-12-22): idle-warm the
+            // disk cache + NewPipe init a few seconds after
+            // launch, off the launch path, so the first tap does
+            // not pay them serially. Background thread inside.
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                try { FluteStreamResolver.warmUp(getApplicationContext()); }
+                catch (Throwable ignored) {}
+            }, 2500);
         } catch (Throwable ignored) {
         }
         currentInstance = new WeakReference<>(this);
@@ -648,6 +675,19 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public WebResourceResponse shouldInterceptRequest(
+                    WebView view, WebResourceRequest request) {
+                // Offline shell: latest web downloaded into the
+                // phone, served under the site origin. Online this
+                // only answers hashed assets; index/version.json
+                // stay network-fresh (see FluteWebBundle).
+                WebResourceResponse local =
+                        FluteWebBundle.intercept(MainActivity.this, request);
+                return local != null ? local
+                        : super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
             public void onPageStarted(WebView view, String url,
                                       android.graphics.Bitmap favicon) {
                 mainFrameLoadFailed = false;
@@ -686,6 +726,12 @@ public class MainActivity extends Activity {
                 if (url != null && url.startsWith(SITE_URL)) {
                     siteLoadAttempts = 0;
                     hideOfflineView();
+                }
+                // Site is up: make sure the offline copy on the
+                // phone is this latest web (throttled inside, one
+                // small index check when unchanged).
+                if (url != null && url.startsWith(SITE_URL)) {
+                    FluteWebBundle.maybeRefresh(MainActivity.this);
                 }
                 deliverPendingSpotifyImports();
                 deliverPendingEngagementTap();
@@ -739,6 +785,14 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {
                         }
                     }, 1000L * attempt);
+                } else if (FluteWebBundle.hasLocalShell(this)) {
+                    // Retries exhausted and a latest copy is on the
+                    // phone: open it instead of parking the user on
+                    // the offline screen (2026-12-22). It is the
+                    // same app/origin, just served locally.
+                    DiagnosticsLog.log("WEB", "site unreachable after retries "
+                            + "— opening downloaded offline copy");
+                    useBundledCopy();
                 } else {
                     showOfflineView();
                 }
@@ -903,6 +957,18 @@ public class MainActivity extends Activity {
         }
         FlutePlaybackService.startPlay(this, url, title, artist, artworkUrl, videoId, userAgent);
         connectController();
+    }
+
+    /** First-song cold fix: build service/player/session/cache
+     *  and bind the controller WHILE extraction runs (tap or
+     *  search prefetch), instead of serially after it lands.
+     *  No playback and no card from this alone. */
+    void warmNativePlayer() {
+        try {
+            FlutePlaybackService.startWarmUp(this);
+            connectController();
+        } catch (Throwable ignored) {
+        }
     }
 
     void pauseNative() {

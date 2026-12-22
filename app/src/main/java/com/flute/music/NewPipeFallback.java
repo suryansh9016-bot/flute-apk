@@ -105,6 +105,13 @@ final class NewPipeFallback {
         return initialized;
     }
 
+    /** First-song cold fix: idle init so the first urgent race
+     *  does not pay NewPipe.init + class loading while competing
+     *  with the InnerTube leg for CPU. Idempotent. */
+    static boolean warmInit() {
+        return init();
+    }
+
     /** Blocking; call on a background thread. Never throws. */
     static FluteStreamResolver.AudioResult extract(String videoId, String preferClass) {
         return extract(videoId, preferClass, DEFAULT_DEADLINE_MS);
@@ -329,6 +336,7 @@ final class NewPipeFallback {
                         conn.getHeaderFields() == null ? new HashMap<>() : conn.getHeaderFields();
                 InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
                 String body = "";
+                boolean fullyRead = false;
                 if (in != null) {
                     long readDeadline = System.currentTimeMillis() + 15000;
                     Long overall = DEADLINE_AT_MS.get();
@@ -336,9 +344,24 @@ final class NewPipeFallback {
                         readDeadline = Math.min(readDeadline, overall);
                     }
                     body = readAll(in, readDeadline);
+                    fullyRead = true;
+                } else {
+                    fullyRead = true;
                 }
-                return new Response(code, message == null ? "" : message, respHeaders, body,
+                // First-song cold fix: a fully-read body returns
+                // the socket to HttpURLConnection's keep-alive
+                // pool (readAll closes the stream); disconnect()
+                // here forced a fresh DNS+TLS on the next request
+                // to the same host. Error/interrupted reads still
+                // disconnect in finally. Cancel-by-disconnect for
+                // a superseded song is untouched (cancel()).
+                Response resp = new Response(code, message == null ? "" : message, respHeaders, body,
                         conn.getURL().toString());
+                if (fullyRead) {
+                    unregister(videoId, conn);
+                    conn = null;
+                }
+                return resp;
             } finally {
                 if (conn != null) {
                     unregister(videoId, conn);
@@ -350,6 +373,8 @@ final class NewPipeFallback {
         private static String readAll(InputStream in, long deadlineMs) throws IOException {
             StringBuilder sb = new StringBuilder();
             char[] buf = new char[8192];
+            // try-with-resources closes the stream: required for
+            // the keep-alive pool to reuse the socket.
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
                 int n;

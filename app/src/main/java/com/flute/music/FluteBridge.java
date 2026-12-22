@@ -1240,6 +1240,13 @@ public class FluteBridge {
         FlutePlaybackService.pauseForExplicitPlay(videoId);
         final long playStartedAtMs = System.currentTimeMillis();
         DiagnosticsLog.log("ENGINE", "native requested: \"" + title + "\" (" + videoId + ")");
+        // First-song cold fix: player/session/cache build runs
+        // in parallel with extraction, not after it. Warm-only:
+        // no playback, no card until ACTION_PLAY lands.
+        try {
+            MainActivity warmAct = activityRef.get();
+            if (warmAct != null) warmAct.warmNativePlayer();
+        } catch (Throwable ignored) {}
         resolveAudio(videoId, result -> {
             try {
                 // v1.8.7: stale check FIRST — the old code fired
@@ -1282,6 +1289,9 @@ public class FluteBridge {
                             ? result.durationSec * 1000
                             : Math.max(0, durationMs);
                     out.put("durationMs", knownDurationMs);
+                    DiagnosticsLog.log("ENGINE", "tap-to-link "
+                            + (System.currentTimeMillis() - playStartedAtMs)
+                            + "ms for \"" + title + "\"");
                     DiagnosticsLog.log("ENGINE", (result.source != null
                             && !result.source.isEmpty() ? result.source : "InnerTube")
                             + " OK: " + (result.formatName == null ? "" : result.formatName)
@@ -1373,6 +1383,13 @@ public class FluteBridge {
             // battery khaegi — online hone par web dobara
             // maangega / tap urgent resolve karega.
             if (isOfflineNow()) return;
+            // First-song cold fix: a prefetch hit makes the tap
+            // instant-link, so the player build must already be
+            // done or it becomes the serial delay after the tap.
+            try {
+                MainActivity warmAct = activityRef.get();
+                if (warmAct != null) warmAct.warmNativePlayer();
+            } catch (Throwable ignored) {}
             // refreshStaleForPrefetch: an already-cached but aged
             // link is refreshed now, or the tap re-extracts and
             // this prefetch was a no-op (see resolveAudio).
@@ -2528,7 +2545,7 @@ public class FluteBridge {
 
     /** v1.8.9: repeat mode for native playback ('one' / 'two' /
      *  'off' / 'all' — 'one'/'two' set REPEAT_MODE_ONE ('two' adds
-     *  the native double-tap Next/Prev rule, v1.8.33); 'all' is a
+     *  the native Repeat-2 Next rule (Prev normal, 2026-12-22)); 'all' is a
      *  web queue rule, the service never sees it as a repeat mode). Mirrors
      *  setVolumeNative: the bridge runs off the main thread, the
      *  service applies it there. No-op when the activity is gone. */
@@ -2540,7 +2557,7 @@ public class FluteBridge {
     /** Repeat 2 in-app double-tap gate (2026-12-22): the web's
      *  in-app Next/Prev asks the SAME native gate the notification
      *  and session/headphone taps use (FluteRepeatNative), so the
-     *  800ms window is one source of truth across surfaces instead
+     *  5s window is one source of truth across surfaces instead
      *  of a web timer that could not see a notification first tap.
      *  Synchronous return like getSystemVolumePercent — the web
      *  must know single (restart) vs double (advance) before it
@@ -2552,7 +2569,10 @@ public class FluteBridge {
     public boolean repeat2Tap(final boolean next, final String trackKey) {
         try {
             return FluteRepeatNative.onTap(next, trackKey);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            // Never silent: false here means every tap restarts
+            // and Repeat 2 can never advance — log the reason.
+            DiagnosticsLog.log("STATE", "repeat2Tap failed, treating as single: " + t);
             return false;
         }
     }

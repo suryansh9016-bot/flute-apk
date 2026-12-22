@@ -61,6 +61,20 @@ object FluteStreamResolver {
     // skipped songs do not extract behind the tapped one.
     private val urgentExecutor = Executors.newFixedThreadPool(2) as ThreadPoolExecutor
     private val backgroundExecutor = Executors.newFixedThreadPool(2) as ThreadPoolExecutor
+    // Speculative 403 mint lane (pattern audit 2026-12-22): the
+    // fresh link minted in parallel with an alternate-format swap
+    // used to queue on backgroundExecutor behind the depth-4
+    // neighbour warming submitted in parallel, so it often landed
+    // after the alt had already died. One dedicated thread: at
+    // most one alt-swap incident is live at a time, and a second
+    // speculative mint queueing here still beats waiting behind
+    // four neighbours. Holder/cancel/cache semantics are exactly
+    // the old extractAudio(vid, cb, false) ones — only the lane
+    // differs (see extractAudioSpeculative).
+    // newFixedThreadPool(1), not newSingleThreadExecutor: the
+    // latter returns a delegating wrapper, and the cast to
+    // ThreadPoolExecutor would throw at object init.
+    private val speculativeExecutor = Executors.newFixedThreadPool(1) as ThreadPoolExecutor
     // Urgent race lanes: InnerTube aur NewPipe saath daudte hain,
     // pehla success jeet-ta hai. Haarnewala HTTP apne aap khatam
     // hota hai, uska result phenk diya jata hai (stash/format
@@ -69,7 +83,17 @@ object FluteStreamResolver {
     @Volatile private var innerTubeBothFailedAtMs = 0L
     @Volatile private var innerTubeOkAtMs = 0L
 
-    private class InFlight(val videoId: String, @Volatile var urgent: Boolean, @Volatile var protectedJob: Boolean = false) {
+    // Flag lifecycles: urgent/protectedJob/neighbourJob ON at
+    // holder creation or when a waiter of that kind joins;
+    // speculativeJob ON only at creation (it picks the lane in
+    // startHolder, so a speculative waiter joining an existing
+    // holder does not set it — that holder's lane is already
+    // chosen). All clear with the holder: finish(), the
+    // cancellers below, or promotion replacing the holder
+    // (flags carried into the urgent holder). Readers:
+    // startHolder (lane), cancelStaleRequestsExcept,
+    // cancelNeighbourExcept, cancelJobs, resolve().
+    private class InFlight(val videoId: String, @Volatile var urgent: Boolean, @Volatile var protectedJob: Boolean = false, @Volatile var neighbourJob: Boolean = false, @Volatile var speculativeJob: Boolean = false) {
         val waiters = ArrayList<AudioCallback>()
         @Volatile var future: Future<*>? = null
         @Volatile var startedAtMs = 0L
@@ -120,6 +144,32 @@ object FluteStreamResolver {
     }
 
     @JvmStatic fun isInitialized(): Boolean = true
+
+    /**
+     * First-song cold fix (2026-12-22): idle-warm the two lazy
+     * inits the first tap used to pay serially inside the urgent
+     * race / player build — SimpleCache (SQLite index load) and
+     * NewPipeExtractor init + class loading. Background thread,
+     * best-effort, no playback, no network extraction. Called
+     * ~2.5s after launch from MainActivity so it never competes
+     * with first paint; both inits are idempotent and their
+     * normal first-use paths stay as the fallback.
+     */
+    @JvmStatic
+    fun warmUp(context: android.content.Context?) {
+        if (context == null) return
+        val appCtx = context.applicationContext
+        Thread {
+            val t0 = System.currentTimeMillis()
+            try { FluteAudioCache.getCache(appCtx) } catch (_: Throwable) {}
+            try { NewPipeFallback.warmInit() } catch (_: Throwable) {}
+            DiagnosticsLog.log(
+                "ENGINE",
+                "idle warm-up done in " +
+                    (System.currentTimeMillis() - t0) + "ms (cache+NewPipe)"
+            )
+        }.apply { isDaemon = true; name = "Flute-WarmUp" }.start()
+    }
 
     @JvmStatic
     fun formatClassOf(itag: Int, mime: String?, formatName: String?): String {
@@ -325,8 +375,34 @@ object FluteStreamResolver {
     fun extractAudio(videoId: String?, cb: AudioCallback?, urgent: Boolean) =
         extractAudioInternal(videoId, cb, urgent, false)
 
+    /** Neighbour-window warming (pattern fix 2026-12-22: 3-4 gaane
+     *  instant, fir stall). A rapid Next used to cancelStale-kill
+     *  the +2/+3 extraction that would have made the NEXT Next
+     *  instant, so the window never slid ahead of a skip burst.
+     *  Pure neighbour jobs survive an urgent tap; the service
+     *  prunes out-of-window ones itself via cancelNeighbourExcept
+     *  on every reschedule, so stale warming cannot pile up. A
+     *  neighbour the user then TAPS becomes urgent and loses the
+     *  survival exemption (see cancelStaleRequestsExcept). */
+    @JvmStatic
+    fun extractAudioNeighbour(videoId: String?, cb: AudioCallback?) =
+        extractAudioInternal(videoId, cb, false, false, true)
+
+    /** Speculative 403 mint: same semantics as the old
+     *  extractAudio(videoId, cb, false) call — non-urgent
+     *  sequential/race resolve, joins an existing holder as a
+     *  plain waiter, a user Next tap still cancelStale-kills it,
+     *  an alt 403 still joins/promotes it — but a fresh holder
+     *  runs on speculativeExecutor instead of queueing behind
+     *  neighbour warming on backgroundExecutor. */
+    @JvmStatic
+    fun extractAudioSpeculative(videoId: String?, cb: AudioCallback?) =
+        extractAudioInternal(videoId, cb, false, false, false, true)
+
     private fun extractAudioInternal(videoId: String?, cb: AudioCallback?,
-                                     urgent: Boolean, protectedJob: Boolean) {
+                                     urgent: Boolean, protectedJob: Boolean,
+                                     neighbourJob: Boolean = false,
+                                     speculativeJob: Boolean = false) {
         if (cb == null) return
         if (videoId.isNullOrEmpty()) {
             val failed = AudioResult().apply { error = "no video id" }
@@ -336,7 +412,7 @@ object FluteStreamResolver {
         init()
         if (urgent) cancelStaleRequestsExcept(videoId)
 
-        val mine = InFlight(videoId, urgent, protectedJob)
+        val mine = InFlight(videoId, urgent, protectedJob, neighbourJob, speculativeJob)
         synchronized(mine) { mine.waiters.add(cb) }
         val existing = inFlight.putIfAbsent(videoId, mine)
         if (existing != null) {
@@ -348,6 +424,12 @@ object FluteStreamResolver {
                 // holder — otherwise the next tap's cancelStale killed
                 // the Mix extraction it was supposed to protect.
                 if (protectedJob) existing.protectedJob = true
+                if (neighbourJob) existing.neighbourJob = true
+                // speculativeJob deliberately NOT set on join: it
+                // only picks the lane at startHolder, and this
+                // holder's lane is already chosen — the speculative
+                // waiter simply rides it, exactly as it rode a
+                // neighbour/urgent holder before the lane existed.
                 if (existing.done) {
                     doneResult = existing.result
                 } else if (urgent && !existing.urgent &&
@@ -372,7 +454,7 @@ object FluteStreamResolver {
                     // A user tapped Next while this song was only being
                     // prefetched. Replace the background job with an urgent
                     // InnerTube/NewPipe race and carry every waiter forward.
-                    val urgentHolder = InFlight(videoId, true, existing.protectedJob || protectedJob)
+                    val urgentHolder = InFlight(videoId, true, existing.protectedJob || protectedJob, existing.neighbourJob || neighbourJob, existing.speculativeJob || speculativeJob)
                     urgentHolder.waiters.addAll(existing.waiters)
                     urgentHolder.waiters.add(cb)
                     if (inFlight.replace(videoId, existing, urgentHolder)) {
@@ -418,8 +500,18 @@ object FluteStreamResolver {
             finish(holder, out)
         }
         val future = try {
-            (if (holder.urgent) urgentExecutor else backgroundExecutor)
-                .submit(task)
+            // Lane is picked once, here: urgent wins over
+            // speculative (a promoted holder is urgent), a fresh
+            // speculative holder gets its own thread, everything
+            // else is background. A holder upgraded to urgent
+            // AFTER submit (>=700ms join) stays on its lane and
+            // resolve() re-reads holder.urgent — same as the old
+            // background-lane join.
+            (when {
+                holder.urgent -> urgentExecutor
+                holder.speculativeJob -> speculativeExecutor
+                else -> backgroundExecutor
+            }).submit(task)
         } catch (t: Throwable) {
             // Submit rejection must still answer every waiter and
             // clear inFlight — a leaked holder hangs this song forever.
@@ -723,6 +815,50 @@ object FluteStreamResolver {
         }
     }
 
+    /** Prune neighbour warming that fell out of the window
+     *  (skip/landing reschedule). ON: extractAudioNeighbour.
+     *  Clear: finish(), this prune, cancelAllJobs. Expiry: the
+     *  service calls this on every schedule with the live
+     *  depth-4 keep-set, so a neighbour job lives at most one
+     *  window generation past its usefulness. */
+    @JvmStatic
+    fun cancelNeighbourExcept(keepVideoIds: Set<String>?) {
+        for ((id, holder) in inFlight) {
+            if (!holder.neighbourJob || holder.urgent) continue
+            if (keepVideoIds != null && keepVideoIds.contains(id)) continue
+            var future: Future<*>? = null
+            var shouldCancel = false
+            var waiters: List<AudioCallback> = emptyList()
+            synchronized(holder) {
+                if (!holder.done) {
+                    holder.done = true
+                    val canceled = AudioResult().apply {
+                        error = "superseded by newer selection"
+                    }
+                    holder.result = canceled
+                    waiters = ArrayList(holder.waiters)
+                    holder.waiters.clear()
+                    future = holder.future
+                    shouldCancel = true
+                }
+            }
+            if (shouldCancel) {
+                inFlight.remove(id, holder)
+                try { future?.cancel(true) } catch (_: Throwable) {}
+                try { client.cancelPlayerRequests(id) } catch (_: Throwable) {}
+                try { NewPipeFallback.cancel(id) } catch (_: Throwable) {}
+                val canceled = AudioResult().apply {
+                    error = "superseded by newer selection"
+                }
+                mainHandler.post {
+                    for (waiter in waiters) {
+                        try { waiter.onResult(canceled) } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+    }
+
     /** Latest user selection wins. Cancel stale prefetch AND stale urgent
      *  extraction jobs, then disconnect their active InnerTube sockets. This
      *  keeps a 5-skip burst from leaving old /player requests ahead of the
@@ -730,7 +866,22 @@ object FluteStreamResolver {
      *  runs on the independent race executor and cannot block the urgent lane. */
     private fun cancelStaleRequestsExcept(activeVideoId: String) {
         for ((id, holder) in inFlight) {
-            if (id == activeVideoId || holder.protectedJob) continue
+            // Pattern audit 2026-12-22: the neighbour exemption
+            // must be pure-warming only. neighbourJob carries
+            // onto urgent holders three ways — a neighbour waiter
+            // joining an urgent holder, an urgent tap joining a
+            // >=700ms neighbour extraction, and promotion copying
+            // the flag — while cancelNeighbourExcept skips urgent
+            // holders, so a tapped neighbour song was immune to
+            // BOTH cancellers and a skip burst queued behind its
+            // stale extraction on the 2-thread urgent lane. An
+            // urgent+neighbour holder is a user selection like
+            // any other: the newer tap supersedes it (waiters get
+            // the same "superseded" result stale urgent jobs get,
+            // which the neighbour callback already treats as a
+            // cancellation, not a failure/backoff).
+            if (id == activeVideoId || holder.protectedJob ||
+                (holder.neighbourJob && !holder.urgent)) continue
             var shouldCancel = false
             var future: Future<*>? = null
             var waiters: List<AudioCallback> = emptyList()

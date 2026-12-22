@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Flute" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
+        <!-- Native splash (2026-12-22): black + Flute icon as the
+             window background Android draws before first frame.
+             No splash activity/timer — load speed unchanged, the
+             opaque WebView layout covers it on paint. Android 12+
+             overrides live in values-v31 (system splash API). -->
+        <item name="android:windowBackground">@drawable/splash_background</item>
         <item name="android:colorPrimary">#000000</item>
         <item name="android:colorPrimaryDark">#000000</item>
         <item name="android:colorAccent">#FFFFFF</item>

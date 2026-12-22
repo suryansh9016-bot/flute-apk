@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Native splash (2026-12-22, user: icon on splash, fast load screen).
+     This is only the window background Android draws before the first
+     frame — no splash activity, no timer, no artificial hold. The
+     WebView layout (opaque black) covers it as soon as it paints, so
+     load speed is unchanged; the icon just replaces the plain black
+     flash while the web shell loads. Same icon file as launcher and
+     notifications (drawable-nodpi/ic_launcher_foreground), so the
+     three surfaces can never drift apart again. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/ic_launcher_background" />
+    <item>
+        <bitmap
+            android:src="@mipmap/ic_launcher_foreground"
+            android:gravity="center"
+            android:width="240dp"
+            android:height="240dp" />
+    </item>
+</layer-list>

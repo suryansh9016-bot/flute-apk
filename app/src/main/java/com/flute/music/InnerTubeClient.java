@@ -1879,6 +1879,9 @@ public class InnerTubeClient {
                             }
                         } catch (Throwable ignored) {}
                         String html = readAll(conn.getInputStream());
+                        // Fully read+closed: keep-alive pool reuse
+                        // instead of disconnect in finally.
+                        conn = null;
                         try {
                             Matcher vm = Pattern.compile(
                                     "\"(?:INNERTUBE_CLIENT_VERSION|INNERTUBE_CONTEXT_CLIENT_VERSION)\"\\s*:\\s*\"(1\\.[0-9.]+)\"")
@@ -2129,6 +2132,10 @@ public class InnerTubeClient {
                 try {
                     InputStream es = conn.getErrorStream();
                     if (es != null) errBody = readAll(es, deadlineAbsMs);
+                    // Error body fully read+closed: socket can go
+                    // back to the keep-alive pool (see success path).
+                    if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
+                    conn = null;
                 } catch (Exception ignored) {}
                 if (errBody.length() > 200) errBody = errBody.substring(0, 200);
                 throw new Exception("HTTP " + code + " from " + host + endpoint
@@ -2140,8 +2147,18 @@ public class InnerTubeClient {
             // full budget after connect/write/response-code had
             // already spent part of it, so a slow host could hold
             // the call past its overall deadline.
-            return new JSONObject(readAll(conn.getInputStream(),
+            JSONObject parsed = new JSONObject(readAll(conn.getInputStream(),
                     deadlineAbsMs));
+            // First-song cold fix: body fully read + stream closed
+            // (readAll), so do NOT disconnect — the socket returns
+            // to HttpURLConnection's keep-alive pool and the next
+            // request to this host skips fresh DNS+TLS (the token
+            // leg / next song used to pay it every time).
+            // Interrupted/error reads still disconnect in finally;
+            // cancelPlayerRequests disconnect is untouched.
+            if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
+            conn = null;
+            return parsed;
         } finally {
             if (conn != null) {
                 if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
@@ -2160,17 +2177,23 @@ public class InnerTubeClient {
      *  checked between hosts/clients. The read now stops at the
      *  absolute deadline and at an 8M-char body cap. */
     private static String readAll(InputStream in, long deadlineMs) throws Exception {
-        BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = r.readLine()) != null) {
-            if (Thread.currentThread().isInterrupted()) {
-                throw new InterruptedException("request superseded");
-            }
-            sb.append(line).append('\n');
-            if (sb.length() > 8_000_000) throw new Exception("response too large");
-            if (System.currentTimeMillis() > deadlineMs) {
-                throw new Exception("read deadline exceeded");
+        // First-song cold fix: close the stream (it never was) —
+        // a fully-read + closed body returns the socket to the
+        // keep-alive pool instead of disconnect() forcing fresh
+        // DNS+TLS on the next request to the same host.
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("request superseded");
+                }
+                sb.append(line).append('\n');
+                if (sb.length() > 8_000_000) throw new Exception("response too large");
+                if (System.currentTimeMillis() > deadlineMs) {
+                    throw new Exception("read deadline exceeded");
+                }
             }
         }
         return sb.toString();

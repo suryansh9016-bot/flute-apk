@@ -510,8 +510,12 @@ final class EngagementNotifications {
             PendingIntent pi = PendingIntent.getActivity(
                     ctx, requestCode, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            // Aura-style icon (2026-12-22): small + large both the
+            // Flute icon. Timing/caps/algorithm untouched — user
+            // decides those later.
             NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_note)
+                    .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
+                    .setLargeIcon(FluteNotificationIcon.largeIcon(ctx))
                     .setContentTitle(title)
                     .setContentText(body)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(body))

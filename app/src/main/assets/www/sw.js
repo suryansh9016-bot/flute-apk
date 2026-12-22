@@ -1,15 +1,115 @@
-/* Flute v1 service worker — cache the app shell so Flute opens offline.
-   Audio downloads are stored separately in IndexedDB by the app itself. */
-const CACHE='flute-v1';
-const SHELL=['./','./index.html','./manifest.json','./icon.svg','./icon-192.png','./icon-512.png'];
-self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).catch(()=>{}));self.skipWaiting();});
-self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));self.clients.claim();});
-self.addEventListener('fetch',e=>{
-  if(e.request.method!=='GET')return;
-  const url=new URL(e.request.url);
-  if(url.origin!==self.location.origin)return; // never cache Piped / stream hosts
-  e.respondWith(caches.match(e.request).then(hit=>hit||fetch(e.request).then(res=>{
-    if(res.ok){const copy=res.clone();caches.open(CACHE).then(c=>c.put(e.request,copy)).catch(()=>{});}
-    return res;
-  }).catch(()=>caches.match('./index.html'))));
+/* Flute service worker — offline-first app shell + images.
+   Scope is /flute/ (registered from /flute/sw.js). Takes over immediately
+   so an older Flute SW (flute-v1) cannot keep serving a stale index.html.
+
+   v1.9.29 (item 8): full offline. The old SW only cached index.html —
+   the JS/CSS bundle was never stored, so opening offline showed a
+   blank page. Now the first online load stores the whole UI plus
+   every cover already seen, and the app opens offline with its UI
+   and pictures intact. Library, Liked Songs, playlists, Downloads
+   and the queue already live in localStorage, so they work offline
+   too. Limits: search and streaming still need the network, and
+   only songs already downloaded play offline — the SW never caches
+   search/stream APIs, so it can never serve stale results. */
+const CACHE_NAME = 'flute-msc-v3'; // v3: flush shells that predate the updater gone-fix
+const SHELL_URLS = ['./', './index.html', './manifest.json'];
+
+self.addEventListener('install', (e) => {
+  // v1.9.44: cache each shell URL individually — addAll rejects
+  // as a whole if ONE url fails, leaving NO shell cached, so an
+  // offline open fell through to the raw Android error page.
+  e.waitUntil(caches.open(CACHE_NAME).then((cache) =>
+    Promise.all(SHELL_URLS.map((u) => cache.add(u).catch(() => {})))
+  ).catch(() => {}));
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+  const sameOrigin = url.origin === self.location.origin;
+  const isImage =
+    e.request.destination === 'image' ||
+    /\.(png|jpe?g|webp|avif|gif|svg|ico)$/i.test(url.pathname);
+
+  // Navigations: network first so a new deploy shows up, cache as fallback.
+  if (e.request.mode === 'navigate') {
+    e.respondWith(
+      fetch(e.request).then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put('./index.html', copy)).catch(() => {});
+        }
+        return res;
+      }).catch(async () =>
+        (await caches.match('./index.html', { ignoreSearch: true }))
+        || (await caches.match('./', { ignoreSearch: true }))
+        || new Response('<!doctype html><title>Flute</title><body style="background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h1>You\'re offline</h1><p style="color:#9ca3af">Connect to the internet and reopen Flute.</p></div></body>', { headers: { 'Content-Type': 'text/html' } }))
+    );
+    return;
+  }
+
+  // Images (any origin — covers come from iTunes / YouTube): cache
+  // first, so artwork already seen on screen shows offline. <img>
+  // fetches are opaque (no CORS), and opaque responses are
+  // cacheable — a failed fetch falls back to the stored copy.
+  if (isImage) {
+    e.respondWith(
+      caches.match(e.request).then((hit) => {
+        const network = fetch(e.request).then((res) => {
+          if (res.ok || res.type === 'opaque') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(e.request, copy)).catch(() => {});
+          }
+          return res;
+        }).catch(() => hit);
+        return hit || network;
+      })
+    );
+    return;
+  }
+
+  if (!sameOrigin) return; // search / stream APIs: network only, never cached.
+
+  // version.json must stay fresh or the in-app updater misses new
+  // releases — network first, cache only as an offline fallback.
+  if (url.pathname.endsWith('/version.json') || url.pathname.endsWith('/sw.js')) {
+    // Night bug 105: store under the query-stripped URL. Every
+    // updater check fetches version.json?t=<now> — caching under
+    // the full request URL grew the cache without bound, and the
+    // offline match with a fresh ?t= always missed.
+    const cleanUrl = `${url.origin}${url.pathname}`;
+    e.respondWith(
+      fetch(e.request).then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(cleanUrl, copy)).catch(() => {});
+        }
+        return res;
+      }).catch(() => caches.match(cleanUrl))
+    );
+    return;
+  }
+
+  // Same-origin static assets (hashed JS/CSS/fonts): cache first with
+  // runtime fill. Filenames are content-hashed, so a new deploy
+  // means new URLs — cache-first can never serve a stale bundle.
+  e.respondWith(
+    caches.match(e.request).then((hit) => hit || fetch(e.request).then((res) => {
+      if (res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE_NAME).then((c) => c.put(e.request, copy)).catch(() => {});
+      }
+      return res;
+    }).catch(() => caches.match(e.request)))
+  );
 });

@@ -84,8 +84,11 @@ final class BroadcastNotifications {
             PendingIntent pi = PendingIntent.getActivity(
                     ctx, 9101, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            // Aura-style icon (2026-12-22): small + large both the
+            // Flute icon. Delivery/timing untouched.
             NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_note)
+                    .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
+                    .setLargeIcon(FluteNotificationIcon.largeIcon(ctx))
                     .setContentTitle(t)
                     .setContentText(b)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(b))
