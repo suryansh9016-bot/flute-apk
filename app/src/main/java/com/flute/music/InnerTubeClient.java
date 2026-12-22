@@ -74,12 +74,11 @@ import java.util.regex.Pattern;
  *
  * poToken: Kreate's PlayerBody includes a hardcoded
  * serviceIntegrityDimensions.poToken. We do NOT bundle one (it is a
- * proof-of-origin token from their repo, not ours to copy). poToken is
- * an empty, settable field: if a track comes back LOGIN_REQUIRED /
- * UNPLAYABLE, the caller logs it and falls back. If YouTube starts
- * requiring a poToken for ordinary music tracks, the fix is a
- * poToken-refresh flow (fetch a fresh token from YouTube's botguard),
- * not a hardcoded token.
+ * proof-of-origin token from their repo, not ours to copy). Tokens are
+ * minted at runtime by the BotGuard module (FlutePoTokenManager) and
+ * sent only on the matching WEB_REMIX leg — never on VR/IOS. (The old
+ * empty settable poToken field was removed 2026-12-22: dead trap, a
+ * stale value would have ridden every legacy-ladder request.)
  *
  * All network work runs on a single background thread; results are
  * delivered on the main thread via the Callback. Uses only
@@ -135,13 +134,22 @@ public class InnerTubeClient {
     private static final String SEARCH_ARTIST_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D";
     private static final String SEARCH_ALBUM_PARAMS = "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D";
 
-    /** Optional proof-of-origin token. Empty unless set at runtime. */
-    private volatile String poToken = "";
-    /** Optional visitorData (from a music.youtube.com page fetch). */
+    /** Optional visitorData (from a music.youtube.com page fetch).
+     *  TTL ke saath: purana visitorData token rejection ki wajah
+     *  banta tha, isliye expiry par re-scrape hota hai. */
     private volatile String visitorData = "";
+    private volatile long visitorFetchedAtMs = 0L;
+    private static final long VISITOR_DATA_TTL_MS = 6L * 60L * 60L * 1000L;
 
-    public void setPoToken(String token) { poToken = token == null ? "" : token; }
-    public void setVisitorData(String v) { visitorData = v == null ? "" : v; }
+    public void setVisitorData(String v) {
+        visitorData = v == null ? "" : v;
+        visitorFetchedAtMs = visitorData.isEmpty() ? 0L : System.currentTimeMillis();
+    }
+
+    private boolean isVisitorDataFresh() {
+        return !visitorData.isEmpty()
+                && System.currentTimeMillis() - visitorFetchedAtMs < VISITOR_DATA_TTL_MS;
+    }
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     // Prevent every rapid song request from launching another homepage
@@ -1095,11 +1103,6 @@ public class InnerTubeClient {
                     contentCtx.put("contentPlaybackContext", playback);
                     // playbackContext is a sibling of context, per Kreate.
                     body.put("playbackContext", contentCtx);
-                    if (!poToken.isEmpty()) {
-                        JSONObject sid = new JSONObject();
-                        sid.put("poToken", poToken);
-                        body.put("serviceIntegrityDimensions", sid);
-                    }
                     JSONObject res = post("player", body, c, PLAYER_DEADLINE_MS - (System.currentTimeMillis() - start));
                     StreamResult r = parsePlayer(res, c.name, videoId);
                     r.userAgent = c.userAgent;
@@ -1165,79 +1168,235 @@ public class InnerTubeClient {
                                           String preferClass,
                                           long deadlineMs) {
         long start = System.currentTimeMillis();
-        if (visitorData.isEmpty()) {
-            refreshVisitorData();
-            awaitVisitorData(350L);
-        }
-        // PoToken (2026-12-22): web-minted token, bounded 650ms wait.
-        // Ready na ho to bina token aage — token baad ke liye cache.
-        long tokenStart = System.currentTimeMillis();
-        FlutePoTokenResult tokens = visitorData.isEmpty() ? null
-                : FlutePoTokenManager.getTokens(videoId, visitorData, 650L);
-        if (tokens != null) {
-            DiagnosticsLog.log("POTOKEN", "token ready videoId=\"" + videoId
-                    + "\" wait=" + (System.currentTimeMillis() - tokenStart)
-                    + "ms playerLen=" + tokens.getPlayerRequestPoToken().length()
-                    + " streamingLen=" + tokens.getStreamingDataPoToken().length());
-            StringBuilder tokenErr = new StringBuilder();
-            StreamResult withToken = runPlayerLadder(videoId, preferClass,
-                    deadlineMs, start,
-                    tokens.getPlayerRequestPoToken(),
-                    tokens.getStreamingDataPoToken(), true, tokenErr);
-            if (withToken != null) {
-                DiagnosticsLog.log("POTOKEN", "token ACCEPTED via "
-                        + withToken.clientUsed + " videoId=\"" + videoId + "\"");
-                return withToken;
-            }
-            if (Thread.currentThread().isInterrupted()) return null;
-            // Token reject/fail: bina-token retry, fresh bounded budget.
-            // Token wali hard failure par client cooldown NAHI laga
-            // (runPlayerLadder token pass me noteClientFailure nahi
-            // bulata), taaki bimaar legs aur na bigdein. Race me
-            // NewPipe parallel chal raha hai, ye retry use rokta nahi.
-            DiagnosticsLog.log("POTOKEN", "token rejected/failed videoId=\""
-                    + videoId + "\" (" + tokenErr + ") — bina-token retry");
-            StringBuilder retryErr = new StringBuilder();
-            StreamResult retry = runPlayerLadder(videoId, preferClass,
-                    4000L, System.currentTimeMillis(),
-                    poToken, "", false, retryErr);
-            if (retry != null) {
-                DiagnosticsLog.log("POTOKEN", "bina-token retry OK via "
-                        + retry.clientUsed + " videoId=\"" + videoId + "\"");
-                return retry;
-            }
-            DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
-                    + videoId + "\" token: " + tokenErr
-                    + " | bina-token: " + retryErr + " in "
-                    + (System.currentTimeMillis() - start) + "ms");
-            return null;
-        }
+        // 1) Bina-token VR/IOS pehle (2026-12-22 fix): web-minted
+        // PoToken in mobile legs par LOGIN_REQUIRED / HTTP 400
+        // precondition de raha tha — token client-bound hota hai,
+        // web token sirf web client ke saath valid hai. Token wait
+        // har song par lagne se Next bhi 650ms+ dheema tha.
+        // Normal budget me token leg ke liye slice reserve rakho,
+        // warna ladder poora deadline kha kar token leg ko budget
+        // ke bahar dhakel deti thi. Degraded (chhota) budget me
+        // reserve nahi — wahan fail-fast hi sahi hai.
+        long ladderDeadlineMs = deadlineMs >= 2500
+                ? deadlineMs - TOKEN_LEG_RESERVE_MS : deadlineMs;
         StringBuilder err = new StringBuilder();
-        StreamResult r = runPlayerLadder(videoId, preferClass, deadlineMs,
-                start, poToken, "", false, err);
-        if (r == null) {
-            DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
-                    + videoId + "\" (" + err + ") in "
-                    + (System.currentTimeMillis() - start) + "ms");
-        }
-        return r;
+        StreamResult r = runPlayerLadder(videoId, preferClass, ladderDeadlineMs,
+                start, err);
+        if (r != null) return r;
+        if (Thread.currentThread().isInterrupted()) return null;
+        // 2) Token leg sirf matching WEB_REMIX client par, sirf
+        // VR/IOS fail hone ke baad, aur sirf bache hue deadline
+        // budget ke andar (degraded budget me aksar skip).
+        StreamResult withToken = runTokenLegWithinBudget(
+                videoId, preferClass, deadlineMs, start, false);
+        if (withToken != null) return withToken;
+        DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
+                + videoId + "\" (" + err + ") in "
+                + (System.currentTimeMillis() - start) + "ms");
+        return null;
     }
 
-    /** ANDROID_VR -> IOS ladder, ek pass. tokenPass=true par cooldown
-     *  bypass hota hai (token hi ilaaj hai, bench client ko bhi mauka
-     *  mile) aur hard failure cooldown me nahi gina jaata. */
+    private static final long TOKEN_LEG_RESERVE_MS = 1000L;
+    private static final long TOKEN_LEG_MIN_BUDGET_MS = 500L;
+
+    /** Token mint + WEB_REMIX leg, deadline budget ke andar bandha.
+     *  Rejected token par cache evict + visitorData invalidate karke
+     *  ek baar re-scrape + fresh mint try hota hai (retried=true par
+     *  dusri baar nahi). Budget khatm ho to leg skip, log ke saath. */
+    private StreamResult runTokenLegWithinBudget(String videoId,
+                                                 String preferClass,
+                                                 long deadlineMs,
+                                                 long start,
+                                                 boolean retried) {
+        long remaining = deadlineMs - (System.currentTimeMillis() - start);
+        if (remaining < TOKEN_LEG_MIN_BUDGET_MS) {
+            DiagnosticsLog.log("POTOKEN", "token leg skipped — budget "
+                    + remaining + "ms baki (deadline " + deadlineMs
+                    + "ms) videoId=\"" + videoId + "\"");
+            return null;
+        }
+        if (!isVisitorDataFresh()) {
+            refreshVisitorData();
+            awaitVisitorData(Math.min(350L, remaining / 4));
+        }
+        if (visitorData.isEmpty()) {
+            DiagnosticsLog.log("POTOKEN", "visitorData missing — token leg skipped"
+                    + " videoId=\"" + videoId + "\"");
+            return null;
+        }
+        String usedVisitorData = visitorData;
+        remaining = deadlineMs - (System.currentTimeMillis() - start);
+        if (remaining < TOKEN_LEG_MIN_BUDGET_MS) {
+            DiagnosticsLog.log("POTOKEN", "token leg skipped — visitorData "
+                    + "wait ke baad budget " + remaining + "ms videoId=\""
+                    + videoId + "\"");
+            return null;
+        }
+        // Mint wait budget ka aadha se zyada nahi, leg ke liye bache.
+        long waitMs = Math.min(650L, remaining / 2);
+        long tokenStart = System.currentTimeMillis();
+        FlutePoTokenResult tokens =
+                FlutePoTokenManager.getTokens(videoId, usedVisitorData, waitMs);
+        if (tokens == null) {
+            DiagnosticsLog.log("POTOKEN", "token null/unavailable videoId=\""
+                    + videoId + "\" wait=" + waitMs + "ms — leg skipped");
+            return null;
+        }
+        if (!isPlausiblePoToken(tokens.getPlayerRequestPoToken())
+                || !isPlausiblePoToken(tokens.getStreamingDataPoToken())) {
+            FlutePoTokenManager.evict(videoId, usedVisitorData);
+            DiagnosticsLog.log("POTOKEN", "token format invalid videoId=\""
+                    + videoId + "\" playerLen="
+                    + tokens.getPlayerRequestPoToken().length()
+                    + " streamingLen=" + tokens.getStreamingDataPoToken().length()
+                    + " — evict, bheja nahi");
+            return null;
+        }
+        DiagnosticsLog.log("POTOKEN", "token minted (generation OK, usage unproven)"
+                + " videoId=\"" + videoId + "\" wait="
+                + (System.currentTimeMillis() - tokenStart)
+                + "ms playerLen=" + tokens.getPlayerRequestPoToken().length()
+                + " streamingLen=" + tokens.getStreamingDataPoToken().length()
+                + " leg=WEB_REMIX (VR/IOS par web token nahi bheja)");
+        remaining = deadlineMs - (System.currentTimeMillis() - start);
+        if (remaining < 250) {
+            DiagnosticsLog.log("POTOKEN", "token leg skipped — mint ke baad "
+                    + "budget " + remaining + "ms videoId=\"" + videoId + "\"");
+            return null;
+        }
+        StringBuilder tokenErr = new StringBuilder();
+        StreamResult withToken = runWebRemixTokenLeg(videoId, preferClass,
+                tokens, Math.min(2200L, remaining), tokenErr);
+        if (withToken != null) {
+            DiagnosticsLog.log("POTOKEN", "token ACCEPTED via WEB_REMIX"
+                    + " videoId=\"" + videoId + "\" itag=" + withToken.itag);
+            return withToken;
+        }
+        DiagnosticsLog.log("POTOKEN", "token rejected/unusable via WEB_REMIX"
+                + " videoId=\"" + videoId + "\" (" + tokenErr
+                + ") — NewPipe/iframe fallback bacha hai");
+        // Rejected token cache me pada rahe to har retry wahi marega.
+        FlutePoTokenManager.evict(videoId, usedVisitorData);
+        if (retried || Thread.currentThread().isInterrupted()) return null;
+        // Ek baar: visitorData hi stale/rejected ho sakta hai —
+        // invalidate + re-scrape, naya VD mile to fresh mint + leg.
+        // 429/5xx par retry nahi (negative cache Manager me lag chuka).
+        String errText = tokenErr.toString();
+        if (errText.contains("HTTP 429") || errText.contains("HTTP 5")) {
+            return null;
+        }
+        invalidateVisitorData(usedVisitorData);
+        refreshVisitorData();
+        long retryRemaining = deadlineMs - (System.currentTimeMillis() - start);
+        awaitVisitorData(Math.min(350L, Math.max(0L, retryRemaining / 4)));
+        if (visitorData.isEmpty() || visitorData.equals(usedVisitorData)) {
+            DiagnosticsLog.log("POTOKEN", "visitorData re-scrape par naya "
+                    + "nahi mila — token retry nahi videoId=\"" + videoId + "\"");
+            return null;
+        }
+        DiagnosticsLog.log("POTOKEN", "visitorData refreshed after token "
+                + "rejection — ek fresh token retry videoId=\"" + videoId + "\"");
+        return runTokenLegWithinBudget(videoId, preferClass, deadlineMs,
+                start, true);
+    }
+
+    /** Stale/rejected visitorData hatao: us session ke cached token
+     *  bhi evict, aur refresh throttle reset taaki re-scrape turant ho. */
+    private void invalidateVisitorData(String expected) {
+        if (expected != null && expected.equals(visitorData)) {
+            visitorData = "";
+            visitorFetchedAtMs = 0L;
+        }
+        visitorRefreshAttemptAtMs = 0L;
+        if (expected != null) FlutePoTokenManager.invalidateSession(expected);
+    }
+
+    /** Token format sanity: base64url-ish, makool length. String
+     *  banna hi success nahi — asal ACCEPTED log player response
+     *  playable hone par hi aata hai. */
+    private static boolean isPlausiblePoToken(String t) {
+        if (t == null || t.length() < 40 || t.length() > 4096) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char ch = t.charAt(i);
+            boolean ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                    || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+                    || ch == '=' || ch == '+' || ch == '/';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** Web token ka matching leg: WEB_REMIX + visitorData (music
+     *  host se scraped) + serviceIntegrityDimensions.poToken +
+     *  streaming pot=. Sirf direct playable 251/140 accept;
+     *  SABR/cipher-only reject (log me wajah). Cooldown nahi —
+     *  token failure kisi client ko bench nahi karega. */
+    private StreamResult runWebRemixTokenLeg(String videoId, String preferClass,
+                                             FlutePoTokenResult tokens,
+                                             long budgetMs,
+                                             StringBuilder lastErrOut) {
+        try {
+            JSONObject body = baseContext(WEB_REMIX);
+            body.put("videoId", videoId);
+            body.put("contentCheckOk", true);
+            body.put("racyCheckOk", true);
+            JSONObject playback = new JSONObject();
+            playback.put("html5Preference", "HTML5_PREF_WANTS");
+            playback.put("signatureTimestamp", 20110);
+            JSONObject contentCtx = new JSONObject();
+            contentCtx.put("contentPlaybackContext", playback);
+            body.put("playbackContext", contentCtx);
+            JSONObject sid = new JSONObject();
+            sid.put("poToken", tokens.getPlayerRequestPoToken());
+            body.put("serviceIntegrityDimensions", sid);
+            JSONObject res = postOnce(HOSTS[0], "player", body, WEB_REMIX,
+                    Math.max(250L, budgetMs), videoId);
+            StreamResult r = parsePlayer(res, WEB_REMIX.name, videoId,
+                    preferClass == null ? "" : preferClass);
+            r.userAgent = WEB_REMIX.userAgent;
+            appendStreamingPoToken(r, tokens.getStreamingDataPoToken());
+            boolean playable = r.playabilityStatus == null
+                    || r.playabilityStatus.isEmpty()
+                    || "OK".equals(r.playabilityStatus);
+            boolean directAudio = r.url != null && !r.url.isEmpty()
+                    && (r.itag == 251 || r.itag == 140)
+                    && !r.sabrOnly && !r.cipherOnly;
+            if (playable && directAudio) return r;
+            lastErrOut.append("WEB_REMIX: ").append(r.playabilityStatus)
+                    .append(r.playabilityReason != null
+                            && !r.playabilityReason.isEmpty()
+                            ? " reason=\"" + r.playabilityReason + "\"" : "")
+                    .append(r.sabrOnly ? " SABR-only" : "")
+                    .append(r.cipherOnly ? " cipher-only" : "")
+                    .append(!directAudio && r.url != null && !r.url.isEmpty()
+                            ? " unsupported itag " + r.itag : "")
+                    .append(r.error != null && !r.error.isEmpty()
+                            ? " " + r.error : "");
+            return null;
+        } catch (Exception e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            lastErrOut.append("WEB_REMIX: ").append(msg);
+            // 429/5xx: chhota negative cache — rate-limit par
+            // har gaane ke saath mint+leg dobara mat maro.
+            if (msg.contains("HTTP 429")) FlutePoTokenManager.noteHttpFailure(429);
+            else if (msg.contains("HTTP 5")) FlutePoTokenManager.noteHttpFailure(503);
+            return null;
+        }
+    }
+
+    /** ANDROID_VR -> IOS ladder, ek pass, bina token ke. (Purane
+     *  requestPoToken/streamPoToken/tokenPass params 2026-12-22 ko
+     *  hataye: web token mobile legs par bhejna dead trap tha,
+     *  koi caller token pass nahi karta tha.) */
     private StreamResult runPlayerLadder(String videoId, String preferClass,
                                          long deadlineMs, long start,
-                                         String requestPoToken,
-                                         String streamPoToken,
-                                         boolean tokenPass,
                                          StringBuilder lastErrOut) {
         ClientDef[] ladder = {ANDROID_VR, IOS};
         String lastErr = "";
         for (int i = 0; i < ladder.length; i++) {
             if (Thread.currentThread().isInterrupted()) return null;
             ClientDef c = ladder[i];
-            if (!tokenPass && isPlayerClientCoolingDown(c, System.currentTimeMillis())) {
+            if (isPlayerClientCoolingDown(c, System.currentTimeMillis())) {
                 lastErr = c.name + ": cooling down after recent hard rejection";
                 DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
                         + " skipped for \"" + videoId + "\" — client cooldown");
@@ -1260,19 +1419,11 @@ public class InnerTubeClient {
                 JSONObject contentCtx = new JSONObject();
                 contentCtx.put("contentPlaybackContext", playback);
                 body.put("playbackContext", contentCtx);
-                if (requestPoToken != null && !requestPoToken.isEmpty()) {
-                    JSONObject sid = new JSONObject();
-                    sid.put("poToken", requestPoToken);
-                    body.put("serviceIntegrityDimensions", sid);
-                }
                 JSONObject res = postOnce(HOSTS[2], "player", body, c,
                         attemptBudgetMs, videoId);
                 StreamResult r = parsePlayer(res, c.name, videoId,
                         preferClass == null ? "" : preferClass);
                 r.userAgent = c.userAgent;
-                if (streamPoToken != null && !streamPoToken.isEmpty()) {
-                    appendStreamingPoToken(r, streamPoToken);
-                }
                 boolean playable = r.playabilityStatus == null
                         || r.playabilityStatus.isEmpty()
                         || "OK".equals(r.playabilityStatus);
@@ -1294,18 +1445,10 @@ public class InnerTubeClient {
                                 ? " unsupported itag " + r.itag : "")
                         + (r.error != null && !r.error.isEmpty()
                                 ? " " + r.error : "");
-                if (!tokenPass) {
-                    noteClientFailure(c, videoId, lastErr);
-                } else {
-                    DiagnosticsLog.log("POTOKEN", "token leg fail " + lastErr);
-                }
+                noteClientFailure(c, videoId, lastErr);
             } catch (Exception e) {
                 lastErr = c.name + ": " + e.getMessage();
-                if (!tokenPass) {
-                    noteClientFailure(c, videoId, lastErr);
-                } else {
-                    DiagnosticsLog.log("POTOKEN", "token leg fail " + lastErr);
-                }
+                noteClientFailure(c, videoId, lastErr);
             }
         }
         lastErrOut.append(lastErr);
@@ -1328,7 +1471,7 @@ public class InnerTubeClient {
     /** Already-scheduled visitorData refresh ko thoda wait karo. */
     private void awaitVisitorData(long maxWaitMs) {
         long until = System.currentTimeMillis() + Math.max(0L, maxWaitMs);
-        while (visitorData.isEmpty() && visitorRefreshInFlight.get()
+        while (!isVisitorDataFresh() && visitorRefreshInFlight.get()
                 && System.currentTimeMillis() < until) {
             if (Thread.currentThread().isInterrupted()) return;
             try { Thread.sleep(20L); }
@@ -1438,7 +1581,7 @@ public class InnerTubeClient {
      *  A single guarded refresh is shared by all song requests; otherwise
      *  every empty visitorData check can create another homepage request. */
     public void refreshVisitorData() {
-        if (!visitorData.isEmpty()) return;
+        if (isVisitorDataFresh()) return;
         long now = System.currentTimeMillis();
         if (now - visitorRefreshAttemptAtMs < VISITOR_REFRESH_RETRY_MS) return;
         if (!visitorRefreshInFlight.compareAndSet(false, true)) return;
@@ -1456,7 +1599,16 @@ public class InnerTubeClient {
                         String html = readAll(conn.getInputStream());
                         Matcher m = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
                                 .matcher(html);
-                        if (m.find()) visitorData = m.group(1);
+                        if (m.find()) {
+                            // Page JSON me \u003d jaise escapes hote
+                            // hain — raw scraped value header/body me
+                            // mismatch karti thi, unescape karke rakho.
+                            String scraped = unescapeJsonString(m.group(1));
+                            if (!scraped.isEmpty()) {
+                                visitorData = scraped;
+                                visitorFetchedAtMs = System.currentTimeMillis();
+                            }
+                        }
                     }
                 } catch (Exception e) {
                     Log.w(TAG, "visitorData refresh failed", e);
@@ -1468,6 +1620,18 @@ public class InnerTubeClient {
         } catch (Throwable t) {
             visitorRefreshInFlight.set(false);
             Log.w(TAG, "visitorData refresh could not be scheduled", t);
+        }
+    }
+
+    /** JSON string escapes (\uXXXX, \/, \\, \") kholo. JSONObject
+     *  parser hi istemal karo taaki har escape sahi khule; fail ho
+     *  to raw value wapas. */
+    private static String unescapeJsonString(String raw) {
+        if (raw == null || raw.indexOf('\\') < 0) return raw == null ? "" : raw;
+        try {
+            return new JSONObject("{\"v\":\"" + raw + "\"}").getString("v");
+        } catch (Exception e) {
+            return raw;
         }
     }
 
@@ -1525,7 +1689,12 @@ public class InnerTubeClient {
         if (c.osName != null && !c.osName.isEmpty()) client.put("osName", c.osName);
         if (c.osVersion != null && !c.osVersion.isEmpty()) client.put("osVersion", c.osVersion);
         if (c.androidSdkVersion > 0) client.put("androidSdkVersion", c.androidSdkVersion);
-        if (!visitorData.isEmpty()) client.put("visitorData", visitorData);
+        // Web-scraped visitorData sirf web (DESKTOP) clients ko:
+        // VR/IOS payload me web visitorData mismatch precondition
+        // 400 / LOGIN_REQUIRED ki ek wajah ban sakta hai.
+        if (!visitorData.isEmpty() && "DESKTOP".equals(c.platform)) {
+            client.put("visitorData", visitorData);
+        }
         JSONObject context = new JSONObject();
         context.put("client", client);
         JSONObject body = new JSONObject();
@@ -1590,6 +1759,9 @@ public class InnerTubeClient {
             // /player POST is HTTP 400, VR answers LOGIN_REQUIRED.
             // Only DESKTOP web clients send them, matched to the host.
             if ("DESKTOP".equals(c.platform)) {
+                if (!visitorData.isEmpty()) {
+                    conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
+                }
                 conn.setRequestProperty("Origin",
                         host.contains("music.youtube.com")
                                 ? "https://music.youtube.com"

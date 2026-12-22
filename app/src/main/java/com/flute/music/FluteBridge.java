@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -1955,8 +1956,35 @@ public class FluteBridge {
             Executors.newSingleThreadExecutor();
     /** One update download at a time, across bridge instances
      *  (activity recreation made a fresh bridge that happily
-     *  enqueued a second download onto the same file). */
-    private static volatile boolean sUpdateDownloadInFlight = false;
+     *  enqueued a second download onto the same file).
+     *  Audit batch C: this used to be a plain volatile boolean set
+     *  only AFTER dm.enqueue() on the UI thread, while the guard
+     *  check ran on the bridge thread before runOnUiThread — a
+     *  double-tap (or two bridge calls in one frame) both passed
+     *  the check before either enqueue set the flag, so two
+     *  downloads raced onto the same destination file. Now an
+     *  AtomicBoolean CAS-acquired BEFORE posting/enqueueing (see
+     *  tryAcquireUpdateDownload); every acquire path clears it on
+     *  failure, and terminal handling clears it on completion. */
+    private static final AtomicBoolean sUpdateDownloadInFlight = new AtomicBoolean(false);
+    /** When the guard was acquired (elapsedRealtime). Only used to
+     *  steal a guard whose start runnable was somehow lost before
+     *  enqueue (no pending-download record after 60s) instead of
+     *  wedging updates until process death. */
+    private static volatile long sUpdateDownloadAcquiredAtMs = 0;
+
+    /** CAS-acquire the one-download guard. True = caller owns the
+     *  download slot and MUST clear it on every non-terminal exit
+     *  (terminal handling clears it on completion). */
+    private static boolean tryAcquireUpdateDownload() {
+        if (!sUpdateDownloadInFlight.compareAndSet(false, true)) return false;
+        sUpdateDownloadAcquiredAtMs = SystemClock.elapsedRealtime();
+        return true;
+    }
+
+    private static void releaseUpdateDownload() {
+        sUpdateDownloadInFlight.set(false);
+    }
     /** Download id already terminally handled (receiver + progress
      *  poll can both report completion; handle exactly once). */
     private static volatile long sHandledDownloadId = -1;
@@ -2208,35 +2236,65 @@ public class FluteBridge {
             sendUpdateResult("failed", "Only HTTPS downloads are allowed.");
             return;
         }
+        // Audit batch C: mirror the web allowlist natively — the
+        // bridge is callable by any JS in the WebView, so HTTPS
+        // alone let any host serve the "update" APK. The installer
+        // still enforces the signing cert; this keeps the download
+        // itself on the project's own GitHub Pages host.
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host == null || !(host.equals("github.io") || host.endsWith(".github.io"))) {
+                sendUpdateResult("failed", "That update host is not allowed.");
+                return;
+            }
+        } catch (Exception ignored) {
+            sendUpdateResult("failed", "That update URL is not valid.");
+            return;
+        }
         if (versionCode > 0 && versionCode <= BuildConfig.VERSION_CODE) {
             sendUpdateResult("failed", "That update is not newer than the installed app.");
             return;
         }
-        if (sUpdateDownloadInFlight) {
-            // Double-tap / recreated bridge: a second enqueue
-            // deleted the file under the first download and the
-            // receiver id was overwritten, losing completion.
-            // If the recorded download is actually terminal (lost
-            // receiver), handle it now instead of wedging forever.
+        // Audit batch C: same sanity bound as web appUpdate.ts — a
+        // typo'd/huge versionCode in version.json must never start
+        // a download recorded under an impossible version.
+        if (versionCode > 100_000) {
+            sendUpdateResult("failed", "That update version is not valid.");
+            return;
+        }
+        // Audit batch C: CAS-acquire BEFORE posting to the UI
+        // thread / enqueueing. The old check-then-set-after-enqueue
+        // let a double-tap enqueue twice onto the same file (the
+        // second deleteDownloadedApk + enqueue raced the first and
+        // overwrote the receiver id, losing completion).
+        if (!tryAcquireUpdateDownload()) {
+            // A download already owns the slot. If the recorded
+            // download is actually terminal (lost receiver), handle
+            // it now — that releases the guard — and retry the CAS
+            // once instead of wedging forever.
             long pendingId = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
                     .getLong(KEY_PENDING_DOWNLOAD_ID, -1);
             int st = pendingId >= 0 ? downloadStatus(pendingId) : -1;
             if (st == DownloadManager.STATUS_SUCCESSFUL
                     || st == DownloadManager.STATUS_FAILED) {
                 handleDownloadComplete(appContext, pendingId);
-            } else if (pendingId < 0) {
-                sUpdateDownloadInFlight = false;
-            } else {
-                sendUpdateResult("downloading", null);
-                return;
+            } else if (pendingId < 0
+                    && SystemClock.elapsedRealtime() - sUpdateDownloadAcquiredAtMs > 60_000) {
+                // Guard held >60s with no enqueue record: the start
+                // runnable was lost before enqueue. Steal the slot.
+                // (pendingId < 0 inside the first moments is just
+                // the first tap not having enqueued yet — that is
+                // the double-tap window and must NOT clear.)
+                releaseUpdateDownload();
             }
-            if (sUpdateDownloadInFlight) {
+            if (!tryAcquireUpdateDownload()) {
                 sendUpdateResult("downloading", null);
                 return;
             }
         }
         MainActivity a = activityRef.get();
         if (a == null) {
+            releaseUpdateDownload();
             sendUpdateResult("failed", "Flute is not running.");
             return;
         }
@@ -2280,12 +2338,19 @@ public class FluteBridge {
         }
     }
 
+    /** Enqueue the update download. Callers MUST already hold the
+     *  sUpdateDownloadInFlight guard (tryAcquireUpdateDownload)
+     *  before posting here — acquiring inside, after the UI-thread
+     *  hop, is exactly the double-tap race batch C fixed. This
+     *  method releases the guard on every failure exit; on success
+     *  terminal handling (handleDownloadComplete /
+     *  finishDownloadValidation) releases it. */
     private void startApkDownload(Context a, String url) {
         // Android 8+ (API 26): the per-source "Install unknown apps"
         // toggle gates every install. canRequestPackageInstalls() is
         // API 26+ so the SDK check is required (minSdk is 24).
         if (!canInstallPackages(a)) {
-            sUpdateDownloadInFlight = false;
+            releaseUpdateDownload();
             sendUpdateResult("needs-permission", null);
             // Settings screen may fail to open — the web already
             // shows the one-line explanation; the user can retry.
@@ -2295,6 +2360,10 @@ public class FluteBridge {
         try {
             DownloadManager dm = (DownloadManager) a.getSystemService(Context.DOWNLOAD_SERVICE);
             if (dm == null) {
+                // Audit batch C: release here too — with the guard
+                // now acquired before enqueue, this exit would
+                // otherwise wedge every later update tap.
+                releaseUpdateDownload();
                 sendUpdateResult("failed", "Downloads are unavailable on this device.");
                 return;
             }
@@ -2315,7 +2384,8 @@ public class FluteBridge {
             req.setDestinationInExternalFilesDir(a, Environment.DIRECTORY_DOWNLOADS, APK_FILE_NAME);
             req.setMimeType("application/vnd.android.package-archive");
             updateDownloadId = dm.enqueue(req);
-            sUpdateDownloadInFlight = true;
+            // Guard already held since before the UI-thread hop
+            // (batch C) — nothing to set after enqueue.
             // v1.8.15 (BUG 3): persist the id + version BEFORE the
             // download can outlive us. The dynamic receiver below dies
             // with the process (swipe-away, low-memory kill); only
@@ -2327,7 +2397,7 @@ public class FluteBridge {
             registerUpdateReceiver(a.getApplicationContext());
             sendUpdateResult("downloading", null);
         } catch (Exception e) {
-            sUpdateDownloadInFlight = false;
+            releaseUpdateDownload();
             sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
         }
     }
@@ -2378,7 +2448,7 @@ public class FluteBridge {
         try {
             DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
             if (dm == null) {
-                sUpdateDownloadInFlight = false;
+                releaseUpdateDownload();
                 sendUpdateResult("failed", "Downloads are unavailable on this device.");
                 return;
             }
@@ -2401,7 +2471,7 @@ public class FluteBridge {
                 // Terminal state (failed / cancelled) — drop the
                 // pending record so a later launch does not try to
                 // recover a download that will never finish.
-                sUpdateDownloadInFlight = false;
+                releaseUpdateDownload();
                 ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                         .remove(KEY_PENDING_DOWNLOAD_ID)
                         .remove(KEY_PENDING_VERSION).apply();
@@ -2413,7 +2483,7 @@ public class FluteBridge {
             final long total = totalBytes;
             sUpdateExecutor.execute(() -> finishDownloadValidation(ctx, total));
         } catch (Exception e) {
-            sUpdateDownloadInFlight = false;
+            releaseUpdateDownload();
             sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
         }
     }
@@ -2435,7 +2505,7 @@ public class FluteBridge {
                 ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                         .remove(KEY_PENDING_DOWNLOAD_ID)
                         .remove(KEY_PENDING_VERSION).apply();
-                sUpdateDownloadInFlight = false;
+                releaseUpdateDownload();
                 String url = updateDownloadUrl != null ? updateDownloadUrl
                         : ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
                                 .getString(KEY_UPDATE_URL, null);
@@ -2449,6 +2519,14 @@ public class FluteBridge {
                     // never retried.
                     updateRetryUsed = true;
                     updateDownloadUrl = url;
+                    // Batch C: re-acquire before posting — between
+                    // the release above and the UI-thread hop a
+                    // user tap could otherwise enqueue a second
+                    // download onto the same file.
+                    if (!tryAcquireUpdateDownload()) {
+                        sendUpdateResult("downloading", null);
+                        return;
+                    }
                     mainHandler.post(() -> startApkDownload(appContext, url));
                     return;
                 }
@@ -2460,7 +2538,7 @@ public class FluteBridge {
             // fingerprint, so a later boot can offer "Install"
             // without re-downloading or re-validating. Clear the
             // pending record too — this download is done.
-            sUpdateDownloadInFlight = false;
+            releaseUpdateDownload();
             ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                     .remove(KEY_PENDING_DOWNLOAD_ID)
                     .remove(KEY_PENDING_VERSION).apply();
@@ -2484,7 +2562,7 @@ public class FluteBridge {
                 sendUpdateResult("installing", null);
             }
         } catch (Exception e) {
-            sUpdateDownloadInFlight = false;
+            releaseUpdateDownload();
             sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
         }
     }
@@ -2504,7 +2582,7 @@ public class FluteBridge {
                 String url = appContext.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
                         .getString(KEY_UPDATE_URL, null);
                 DiagnosticsLog.log("UPDATE", "install tapped but downloaded APK missing — auto re-download");
-                if (url != null && !sUpdateDownloadInFlight) {
+                if (url != null && tryAcquireUpdateDownload()) {
                     updateDownloadUrl = url;
                     sendUpdateResult("downloading", null);
                     mainHandler.post(() -> startApkDownload(appContext, url));
@@ -2524,7 +2602,7 @@ public class FluteBridge {
                         .getString(KEY_UPDATE_URL, null);
                 deleteDownloadedApk(appContext);
                 if (url != null && wanted > BuildConfig.VERSION_CODE
-                        && !sUpdateDownloadInFlight) {
+                        && tryAcquireUpdateDownload()) {
                     pendingUpdateVersionCode = wanted;
                     updateDownloadUrl = url;
                     updateRetryUsed = true;
@@ -2719,7 +2797,8 @@ public class FluteBridge {
                 // process) so completion still fires the installer.
                 updateDownloadId = id;
                 pendingUpdateVersionCode = version;
-                sUpdateDownloadInFlight = true;
+                sUpdateDownloadInFlight.set(true);
+                sUpdateDownloadAcquiredAtMs = SystemClock.elapsedRealtime();
                 registerUpdateReceiver(a.getApplicationContext());
             }
         } catch (Exception ignored) {

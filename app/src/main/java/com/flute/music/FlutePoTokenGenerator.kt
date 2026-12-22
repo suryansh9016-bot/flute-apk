@@ -9,6 +9,7 @@ package com.flute.music
 import android.os.Build
 import android.webkit.CookieManager
 import androidx.annotation.RequiresApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -19,26 +20,53 @@ class FlutePoTokenGenerator(private val appContext: android.content.Context) {
     private val TAG = "PoTokenGenerator"
 
     private val webViewSupported by lazy { runCatching { CookieManager.getInstance() }.isSuccess }
-    private var webViewBadImpl = false // whether the system has a bad WebView implementation
+    // Bad WebView implementation: permanent band ke bajaye cooldown —
+    // WebView update / transient syntax failure ke baad retry mile.
+    @Volatile private var webViewBadUntilMs = 0L
+    @Volatile private var lastBadLogMs = 0L
 
     private val webPoTokenGenLock = Mutex()
-    private var webPoTokenSessionId: String? = null
-    private var webPoTokenStreamingPot: String? = null
-    private var webPoTokenGenerator: FlutePoTokenWebView? = null
+    @Volatile private var webPoTokenSessionId: String? = null
+    @Volatile private var webPoTokenStreamingPot: String? = null
+    @Volatile private var webPoTokenGenerator: FlutePoTokenWebView? = null
+
+    /** BotGuard integrity-token expiry (epoch ms, 0 = unknown) taaki
+     *  Manager cache expiry usse aage na badhaye. */
+    fun integrityExpiresAtMs(): Long =
+        webPoTokenGenerator?.expirationEpochMs() ?: 0L
+
+    private fun logBadWebViewNull(reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastBadLogMs < BAD_LOG_THROTTLE_MS) return
+        lastBadLogMs = now
+        DiagnosticsLog.log("POTOKEN", "token null — $reason")
+    }
 
     @RequiresApi(Build.VERSION_CODES.O)
     fun getWebClientPoToken(videoId: String, sessionId: String): FlutePoTokenResult? {
-        if (!webViewSupported || webViewBadImpl) {
+        if (!webViewSupported) {
+            logBadWebViewNull("WebView unsupported (CookieManager fail)")
+            return null
+        }
+        val now = System.currentTimeMillis()
+        if (now < webViewBadUntilMs) {
+            logBadWebViewNull(
+                "BadWebView cooldown ${(webViewBadUntilMs - now) / 1000}s baki")
             return null
         }
 
         return try {
             runBlocking { getWebClientPoToken(videoId, sessionId, forceRecreate = false) }
+                .also { webViewBadUntilMs = 0L }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             when (e) {
                 is FluteBadWebViewException -> {
-                    //Log.e(TAG, "Could not obtain poToken because WebView is broken", e)
-                    webViewBadImpl = true
+                    webViewBadUntilMs = System.currentTimeMillis() + BAD_WEBVIEW_COOLDOWN_MS
+                    DiagnosticsLog.log("POTOKEN",
+                        "BadWebView — cooldown ${BAD_WEBVIEW_COOLDOWN_MS / 1000}s, " +
+                            "uske baad retry: ${e.message}")
                     null
                 }
                 else -> throw e // includes FlutePoTokenException
@@ -53,29 +81,49 @@ class FlutePoTokenGenerator(private val appContext: android.content.Context) {
      */
     @RequiresApi(Build.VERSION_CODES.O)
     private suspend fun getWebClientPoToken(videoId: String, sessionId: String, forceRecreate: Boolean): FlutePoTokenResult {
-        //Log.d(TAG, "Web poToken requested: $videoId, $sessionId")
-
         val (poTokenGenerator, streamingPot, hasBeenRecreated) =
             webPoTokenGenLock.withLock {
+                val existing = webPoTokenGenerator
                 val shouldRecreate =
-                    forceRecreate || webPoTokenGenerator == null || webPoTokenGenerator!!.isExpired || webPoTokenSessionId != sessionId
+                    forceRecreate || existing == null || existing.isExpired ||
+                        webPoTokenSessionId != sessionId || webPoTokenStreamingPot == null
 
-                if (shouldRecreate) {
-                    webPoTokenSessionId = sessionId
-
-                    withContext(Dispatchers.Main) {
-                        webPoTokenGenerator?.close()
-                    }
-
-                    // create a new webPoTokenGenerator
-                    webPoTokenGenerator = FlutePoTokenWebView.getNewPoTokenGenerator(appContext)
-
-                    // The streaming poToken needs to be generated exactly once before generating
-                    // any other (player) tokens.
-                    webPoTokenStreamingPot = webPoTokenGenerator!!.generatePoToken(webPoTokenSessionId!!)
+                if (!shouldRecreate) {
+                    // existing/streaming non-null yahan shouldRecreate
+                    // ki sharton se pakka hai; phir bhi !! ke bajaye
+                    // saaf exception — null streaming pot NPE band.
+                    val gen = existing
+                        ?: throw FlutePoTokenException("PoToken generator missing")
+                    val streaming = webPoTokenStreamingPot
+                        ?: throw FlutePoTokenException("streaming poToken missing")
+                    return@withLock Triple(gen, streaming, false)
                 }
 
-                Triple(webPoTokenGenerator!!, webPoTokenStreamingPot!!, shouldRecreate)
+                // Atomic recreate: fields pehle null, assign sirf
+                // poori kamyabi par. Beech me fail ho to band/closed
+                // generator dobara reuse nahi hoga — agli call fresh
+                // recreate karegi.
+                webPoTokenGenerator = null
+                webPoTokenStreamingPot = null
+                webPoTokenSessionId = null
+                if (existing != null) {
+                    withContext(Dispatchers.Main) { existing.close() }
+                }
+
+                val fresh = FlutePoTokenWebView.getNewPoTokenGenerator(appContext)
+                val streaming = try {
+                    // The streaming poToken needs to be generated exactly once before generating
+                    // any other (player) tokens.
+                    fresh.generatePoToken(sessionId)
+                } catch (t: Throwable) {
+                    withContext(Dispatchers.Main) { fresh.close() }
+                    throw t
+                }
+
+                webPoTokenGenerator = fresh
+                webPoTokenStreamingPot = streaming
+                webPoTokenSessionId = sessionId
+                Triple(fresh, streaming, true)
             }
 
         val playerPot = try {
@@ -83,6 +131,8 @@ class FlutePoTokenGenerator(private val appContext: android.content.Context) {
             // multiple poTokens in parallel if needed. The only important thing is for exactly one
             // streaming poToken (based on [sessionId]) to be generated before anything else.
             poTokenGenerator.generatePoToken(videoId)
+        } catch (e: CancellationException) {
+            throw e
         } catch (throwable: Throwable) {
             if (hasBeenRecreated) {
                 // the poTokenGenerator has just been recreated (and possibly this is already the
@@ -92,13 +142,15 @@ class FlutePoTokenGenerator(private val appContext: android.content.Context) {
                 // retry, this time recreating the [webPoTokenGenerator] from scratch;
                 // this might happen for example if the app goes in the background and the WebView
                 // content is lost
-                //Log.e(TAG, "Failed to obtain poToken, retrying", throwable)
                 return getWebClientPoToken(videoId = videoId, sessionId = sessionId, forceRecreate = true)
             }
         }
 
-        //Log.d(TAG, "[$videoId] playerPot=$playerPot, streamingPot=$streamingPot")
-
         return FlutePoTokenResult(playerPot, streamingPot)
+    }
+
+    private companion object {
+        const val BAD_WEBVIEW_COOLDOWN_MS = 5L * 60L * 1000L
+        const val BAD_LOG_THROTTLE_MS = 30_000L
     }
 }

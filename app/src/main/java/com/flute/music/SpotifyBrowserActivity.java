@@ -3,6 +3,7 @@ package com.flute.music;
 import android.app.Activity;
 import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -91,6 +92,10 @@ public class SpotifyBrowserActivity extends Activity {
     private WebView webView;
     private Button importButton;
     private String currentUrl = "";
+    /** Audit batch C: set in onDestroy so late callbacks (scrape
+     *  result, embed-fetch thread) never touch a dead activity /
+     *  destroyed WebView. */
+    private volatile boolean destroyed = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -181,6 +186,7 @@ public class SpotifyBrowserActivity extends Activity {
             webView.evaluateJavascript(SCRAPE_JS, new ValueCallback<String>() {
                 @Override
                 public void onReceiveValue(String value) {
+                    if (destroyed) return;
                     importButton.setEnabled(true);
                     handleScrapeResult(value);
                 }
@@ -242,7 +248,9 @@ public class SpotifyBrowserActivity extends Activity {
         Toast.makeText(this, "Reading playlist…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             final JSONObject data = SpotifyImport.fetchEmbedPlaylist(playlistId);
+            if (destroyed) return;
             runOnUiThread(() -> {
+                if (destroyed) return;
                 if (data == null) {
                     Toast.makeText(SpotifyBrowserActivity.this,
                             "Could not read this playlist — it may be private.",
@@ -265,6 +273,39 @@ public class SpotifyBrowserActivity extends Activity {
                 "Imported " + count + " tracks — check your Library",
                 Toast.LENGTH_LONG).show();
         finish();
+    }
+
+    /** Audit batch C: WebView teardown. There was no onDestroy at
+     *  all — the Spotify WebView (a full Chromium page with media
+     *  playback allowed) kept loading/playing and held the activity
+     *  (and its JS bridges/clients) after finish(), leaking the
+     *  whole activity per visit and sometimes leaving Spotify
+     *  audio running behind Flute. Standard teardown: stop
+     *  loading, blank the page, detach from the parent, drop the
+     *  clients, destroy. Cookies are flushed first so the Spotify
+     *  login still persists for the next visit. */
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Throwable ignored) {
+        }
+        if (webView != null) {
+            try {
+                webView.stopLoading();
+                webView.loadUrl("about:blank");
+                webView.setWebChromeClient(null);
+                webView.setWebViewClient(null);
+                ViewGroup parent = (ViewGroup) webView.getParent();
+                if (parent != null) parent.removeView(webView);
+                webView.removeAllViews();
+                webView.destroy();
+            } catch (Throwable ignored) {
+            }
+            webView = null;
+        }
+        super.onDestroy();
     }
 
     @Override

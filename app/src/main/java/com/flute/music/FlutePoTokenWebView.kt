@@ -15,12 +15,15 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.annotation.MainThread
 import androidx.annotation.RequiresApi
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.tryResume
+import kotlinx.coroutines.tryResumeWithException
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
@@ -28,20 +31,22 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Collections
-import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RequiresApi(Build.VERSION_CODES.O)
 class FlutePoTokenWebView private constructor(
     context: Context,
-    // to be used exactly once only during initialization!
-    private val continuation: Continuation<FlutePoTokenWebView>,
+    // to be used exactly once only during initialization! tryResume
+    // guard: init success/error dono race karein to dusra resume
+    // IllegalStateException nahi marega.
+    private val continuation: CancellableContinuation<FlutePoTokenWebView>,
 ) {
     private val webView = WebView(context)
     private val scope = MainScope()
     private val poTokenContinuations =
-        Collections.synchronizedMap(java.util.concurrent.ConcurrentHashMap<String, Continuation<String>>())
+        Collections.synchronizedMap(
+            java.util.concurrent.ConcurrentHashMap<String, CancellableContinuation<String>>())
+    private val closed = AtomicBoolean(false)
     private val exceptionHandler = CoroutineExceptionHandler { _, t ->
         onInitializationErrorCloseAndCancel(t)
     }
@@ -72,7 +77,6 @@ class FlutePoTokenWebView private constructor(
                     Log.e(TAG, "This WebView implementation is broken: $fmt")
 
                     onInitializationErrorCloseAndCancel(exception)
-                    popAllPoTokenContinuations().forEach { (_, cont) -> cont.resumeWithException(exception) }
                 }
                 return super.onConsoleMessage(m)
             }
@@ -158,7 +162,7 @@ class FlutePoTokenWebView private constructor(
 
             webView.evaluateJavascript("this.integrityToken = $integrityToken") {
                 Log.d(TAG, "initialization finished, expiration=${expirationTimeInSeconds}s")
-                continuation.resume(this)
+                continuation.tryResume(this)
             }
         }
     }
@@ -166,9 +170,16 @@ class FlutePoTokenWebView private constructor(
 
     //region Obtaining poTokens
     suspend fun generatePoToken(identifier: String): String {
+        if (closed.get()) throw FlutePoTokenException("PoToken WebView closed")
         return withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { cont ->
                 Log.d(TAG, "generatePoToken() called")
+                // Cancellation cleanup: mint cancel/timeout ho to
+                // continuation map se hate, warna JS result baad me
+                // mare hue continuation ko resume karne aata tha.
+                cont.invokeOnCancellation {
+                    poTokenContinuations.remove(identifier, cont)
+                }
                 addPoTokenEmitter(identifier, cont)
                 webView.evaluateJavascript(
                     """try {
@@ -195,7 +206,8 @@ class FlutePoTokenWebView private constructor(
 
         Log.e(TAG, "obtainPoToken error from JavaScript: $error")
 
-        popPoTokenContinuation(identifier)?.resumeWithException(buildFlutePoTokenException(error))
+        popPoTokenContinuation(identifier)
+            ?.tryResumeWithException(buildFlutePoTokenException(error))
     }
 
     /**
@@ -208,16 +220,20 @@ class FlutePoTokenWebView private constructor(
         val poToken = try {
             fluteU8ToBase64(poTokenU8)
         } catch (t: Throwable) {
-            popPoTokenContinuation(identifier)?.resumeWithException(t)
+            popPoTokenContinuation(identifier)?.tryResumeWithException(t)
             return
         }
 
-        //Timber.tag(TAG).d("Generated poToken: identifier=$identifier poToken=$poToken")
-        popPoTokenContinuation(identifier)?.resume(poToken)
+        popPoTokenContinuation(identifier)?.tryResume(poToken)
     }
 
     val isExpired: Boolean
-        get() = expirationInstant?.let { Instant.now().isAfter(it) } ?: true
+        get() = closed.get() ||
+            (expirationInstant?.let { Instant.now().isAfter(it) } ?: true)
+
+    /** Integrity-token expiry epoch ms (0 = abhi set nahi) — cache
+     *  expiry isse bandhne ke liye. */
+    fun expirationEpochMs(): Long = expirationInstant?.toEpochMilli() ?: 0L
     //endregion
 
     //region Handling multiple emitters
@@ -226,8 +242,17 @@ class FlutePoTokenWebView private constructor(
      * it so that multiple poToken requests can be generated in parallel, and the results will be
      * notified to the right continuations.
      */
-    private fun addPoTokenEmitter(identifier: String, continuation: Continuation<String>) {
-        poTokenContinuations[identifier] = continuation
+    private fun addPoTokenEmitter(
+        identifier: String,
+        continuation: CancellableContinuation<String>,
+    ) {
+        // Duplicate identifier: purana waiter chup-chaap overwrite
+        // hokar hamesha latka rehta tha — use saaf fail karo.
+        val previous = poTokenContinuations.put(identifier, continuation)
+        if (previous != null && previous !== continuation) {
+            previous.tryResumeWithException(
+                FlutePoTokenException("duplicate poToken identifier superseded"))
+        }
     }
 
     /**
@@ -235,7 +260,9 @@ class FlutePoTokenWebView private constructor(
      * [identifier]. The continuation is supposed to be used immediately after to either signal a
      * success or an error.
      */
-    private fun popPoTokenContinuation(identifier: String): Continuation<String>? {
+    private fun popPoTokenContinuation(
+        identifier: String,
+    ): CancellableContinuation<String>? {
         return poTokenContinuations.remove(identifier)
     }
 
@@ -243,7 +270,8 @@ class FlutePoTokenWebView private constructor(
      * Clears [poTokenContinuations] and returns its previous contents. The continuations are supposed
      * to be used immediately after to either signal a success or an error.
      */
-    private fun popAllPoTokenContinuations(): Map<String, Continuation<String>> {
+    private fun popAllPoTokenContinuations(
+    ): Map<String, CancellableContinuation<String>> {
         val result = poTokenContinuations.toMap()
         poTokenContinuations.clear()
         return result
@@ -275,16 +303,16 @@ class FlutePoTokenWebView private constructor(
                     "x-user-agent" to "grpc-web-javascript/0.1",
                 ).toHeaders())
                 .url(url)
-            val response = withContext(Dispatchers.IO) {
-                httpClient.newCall(requestBuilder.build()).execute()
+            // response.use: non-200 par bhi body/connection close —
+            // pehle sirf 200 path body padhta tha, error path leak tha.
+            val (httpCode, body) = withContext(Dispatchers.IO) {
+                httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    response.code to (response.body?.string() ?: "")
+                }
             }
-            val httpCode = response.code
             if (httpCode != 200) {
                 onInitializationErrorCloseAndCancel(FlutePoTokenException("Invalid response code: $httpCode"))
             } else {
-                val body = withContext(Dispatchers.IO) {
-                    response.body!!.string()
-                }
                 handleResponseBody(body)
             }
         }
@@ -296,17 +324,27 @@ class FlutePoTokenWebView private constructor(
      */
     private fun onInitializationErrorCloseAndCancel(error: Throwable) {
         close()
-        continuation.resumeWithException(error)
+        continuation.tryResumeWithException(error)
     }
 
     /**
      * Releases all [webView] resources.
      */
     fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        // Pending mint waiters ko latka mat chhodo — saaf fail.
+        popAllPoTokenContinuations().forEach { (_, cont) ->
+            cont.tryResumeWithException(
+                FlutePoTokenException("PoToken WebView closed"))
+        }
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            android.os.Handler(android.os.Looper.getMainLooper()).post { close() }
+            android.os.Handler(android.os.Looper.getMainLooper()).post { closeOnMain() }
             return
         }
+        closeOnMain()
+    }
+
+    private fun closeOnMain() {
         scope.cancel()
         webView.clearHistory()
         // clearCache(true) is GLOBAL for all WebViews — it would wipe
@@ -338,6 +376,8 @@ class FlutePoTokenWebView private constructor(
             return withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine { cont ->
                     val potWv = FlutePoTokenWebView(context, cont)
+                    // Init cancel/timeout: aadha bana WebView band karo.
+                    cont.invokeOnCancellation { potWv.close() }
                     potWv.loadHtmlAndObtainBotguard()
                 }
             }

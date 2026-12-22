@@ -26,7 +26,12 @@ public final class FluteQueueOwner {
          *  different queue: a stale sync must not overwrite. */
         REJECT_STALE,
         /** Payload from an older web build (no revision fields). */
-        ACCEPT_LEGACY
+        ACCEPT_LEGACY,
+        /** Stale baseNativeRevision, but the native queue only
+         *  grew by appending (radio refill) past the incoming
+         *  queue, which is an exact prefix of it: accept the
+         *  incoming queue and keep the native tail. */
+        ACCEPT_MERGE_TAIL
     }
 
     private FluteQueueOwner() {
@@ -50,19 +55,83 @@ public final class FluteQueueOwner {
             String lastSessionId,
             long lastRevision,
             boolean sameSignature) {
+        return decideSync(incomingSessionId, incomingRevision,
+                lastSessionId, lastRevision, sameSignature,
+                0, 0, false);
+    }
+
+    /**
+     * Base-revision check (audit batch B, 2026-12-22): the web
+     * stamps each sync with baseNativeRevision — the native
+     * revision its queue snapshot was taken against. The old
+     * decideSync ignored it, so a sync authored BEFORE a native
+     * mutation (radio refill append, notification advance) but
+     * delivered after it replaced the whole native queue and
+     * silently dropped the appended tail / moved the pointer
+     * back. Now: base > 0 and base < currentNativeRevision means
+     * native mutated after the web snapshot. That sync is only
+     * safe when the native change was a pure append past the
+     * incoming queue (nativeTailMergeable, computed by the
+     * caller: incoming is an exact prefix of the native queue)
+     * — then ACCEPT_MERGE_TAIL keeps the tail. Anything else
+     * accepts: the web refreshes its base stamp only on adopt,
+     * so a stale base alone must never reject a genuine edit
+     * (see the newer-revision branch). base == 0 and
+     * base >= current (no native mutation since the snapshot)
+     * keep the previous behaviour exactly. A new web session
+     * still accepts outright (page reload re-authors from the
+     * state it read back; the pending-advance guard in the
+     * service covers an in-flight advance).
+     */
+    public static SyncDecision decideSync(
+            String incomingSessionId,
+            long incomingRevision,
+            String lastSessionId,
+            long lastRevision,
+            boolean sameSignature,
+            long baseNativeRevision,
+            long currentNativeRevision,
+            boolean nativeTailMergeable) {
         if (incomingRevision <= 0 || incomingSessionId == null
                 || incomingSessionId.isEmpty()) {
             return SyncDecision.ACCEPT_LEGACY;
         }
         if (lastSessionId == null || lastSessionId.isEmpty()
                 || !incomingSessionId.equals(lastSessionId)) {
+            // New session accepts (reload must not strand), but a
+            // stale-base snapshot still must not drop a native
+            // appended tail it never saw.
+            if (baseNativeRevision > 0
+                    && baseNativeRevision < currentNativeRevision
+                    && nativeTailMergeable) {
+                return SyncDecision.ACCEPT_MERGE_TAIL;
+            }
             return SyncDecision.ACCEPT;
         }
-        if (incomingRevision > lastRevision) return SyncDecision.ACCEPT;
-        if (incomingRevision == lastRevision && sameSignature) {
-            return SyncDecision.ACCEPT_IDEMPOTENT;
+        if (incomingRevision < lastRevision) {
+            return SyncDecision.REJECT_STALE;
         }
-        return SyncDecision.REJECT_STALE;
+        if (incomingRevision == lastRevision) {
+            return sameSignature
+                    ? SyncDecision.ACCEPT_IDEMPOTENT
+                    : SyncDecision.REJECT_STALE;
+        }
+        // Newer web revision, but authored against a stale
+        // native snapshot that native has since mutated.
+        // Merge-tail when the caller proved native appended
+        // entries this sync never saw; otherwise ACCEPT — never
+        // reject on base alone: the web only refreshes its base
+        // stamp on adopt (boot/unlock), not after every sync,
+        // so base < current is the NORMAL state after the first
+        // native pointer move, and rejecting would strand every
+        // later web edit. Stale WEB revisions still reject
+        // above, which is the debounced-sync race guard.
+        if (baseNativeRevision > 0
+                && baseNativeRevision < currentNativeRevision
+                && nativeTailMergeable) {
+            return SyncDecision.ACCEPT_MERGE_TAIL;
+        }
+        return SyncDecision.ACCEPT;
     }
 
     /**
