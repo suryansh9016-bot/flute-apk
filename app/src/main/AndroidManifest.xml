@@ -205,13 +205,16 @@
              announcements channel (created in FluteApplication) and
              the Flute icon (2026-12-22, Aura-style; was the generic
              note icon), instead of FCM's fallback channel/icon.
+             Icon must be the transparent ic_stat_flute silhouette —
+             the opaque launcher art renders as a white square here
+             too (small icons are alpha-mask only).
              Media card channels/design untouched. -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="flute_broadcast_v1" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
-            android:resource="@mipmap/ic_launcher_foreground" />
+            android:resource="@drawable/ic_stat_flute" />
 
     </application>
 

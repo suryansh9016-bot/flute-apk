@@ -658,7 +658,7 @@ public final class MixSongPlayer {
                 // buffer is what makes a range-loop seek back to
                 // the segment start instant.
                 .setLoadControl(new DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(15_000, 180_000, 500, 1_000)
+                        .setBufferDurationsMs(50_000, 180_000, 500, 2_500)
                         .setBackBuffer(30_000, true)
                         .build())
                 .setAudioAttributes(

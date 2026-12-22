@@ -351,8 +351,14 @@ object FluteStreamResolver {
             if (videoId.isNullOrEmpty()) return null
             val s = alternateStash.remove(videoId) ?: return null
             if (s.url.isEmpty()) return null
-            val maxAgeMs = if (s.formatClass == FORMAT_M4A) 6 * 60 * 1000L
-                           else 3 * 60 * 1000L
+            // 403 fix 2026-12-22: alternate usi umar ka hai jis
+            // URL ne abhi 403 diya — purana alt aksar khud mar
+            // chuka hota hai aur uska buffering stall sequential
+            // time khata hai (Malang Sajna 20s). Windows urgent
+            // cache se align: opus 2m / m4a 5m (pehle 3m/6m);
+            // isse purana alt skip, seedha fresh extraction.
+            val maxAgeMs = if (s.formatClass == FORMAT_M4A) 5 * 60 * 1000L
+                           else 2 * 60 * 1000L
             if (System.currentTimeMillis() - s.mintedAtMs > maxAgeMs) return null
             if (!failedClass.isNullOrEmpty() && failedClass == s.formatClass) return null
             if (isFormatDeadForVideo(videoId, s.formatClass)) return null
@@ -396,7 +402,8 @@ object FluteStreamResolver {
      *  runs on speculativeExecutor instead of queueing behind
      *  neighbour warming on backgroundExecutor. */
     @JvmStatic
-    @JvmOverloads fun extractAudioSpeculative(videoId:String?,cb:AudioCallback?,u:Boolean=false)=
+    @JvmOverloads
+    fun extractAudioSpeculative(videoId: String?, cb: AudioCallback?, urgent: Boolean = false) =
         extractAudioInternal(videoId, cb, false, false, false, true)
 
     private fun extractAudioInternal(videoId: String?, cb: AudioCallback?,

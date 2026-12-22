@@ -11,9 +11,19 @@ import android.graphics.BitmapFactory;
  *
  * Aura's recipe (Reminders.kt / Alarm.kt): small icon =
  * ic_launcher_foreground, large icon = the same bitmap decoded.
- * Flute follows it exactly, from the one icon file every surface
- * shares (drawable-nodpi/ic_launcher_foreground — also the launcher
- * art and the native splash), so icon surfaces cannot drift apart.
+ * Flute followed it exactly — and the phone showed a solid WHITE
+ * SQUARE instead of the logo (2026-12-22 screenshot, user: "Ise bhi
+ * fix flute logo laga"). Root cause: Android renders a small icon
+ * from its alpha channel only and tints it; Flute's launcher art is
+ * fully opaque RGB (white bansuri on black, alpha 255 everywhere),
+ * so the mask was the whole square. Aura's art has transparency,
+ * which is why the same recipe worked there.
+ *
+ * Fix: small icon is now ic_stat_flute — the same logo as a white
+ * silhouette on transparency (density PNGs with alpha from the
+ * logo's luminance + a vector fallback in drawable/, same resource
+ * name). Large icon stays the full-colour logo bitmap decoded from
+ * drawable-nodpi/ic_launcher_foreground (launcher + splash art).
  *
  * Scope fence: this is ONLY the icon. Notification timing, caps,
  * cooldowns and the taste/broadcast algorithm are untouched — the
@@ -24,8 +34,10 @@ import android.graphics.BitmapFactory;
  */
 final class FluteNotificationIcon {
 
-    /** Small icon for every Flute notification surface. */
-    static final int SMALL_ICON = R.mipmap.ic_launcher_foreground;
+    /** Small icon for every Flute notification surface. Must stay a
+     *  transparent-background silhouette (ic_stat_flute) — never the
+     *  opaque launcher art, or Android tints the whole square white. */
+    static final int SMALL_ICON = R.drawable.ic_stat_flute;
 
     // Decoded once, reused: notifications re-post often (media card),
     // decoding a 432px PNG per post would be waste on the hot path.

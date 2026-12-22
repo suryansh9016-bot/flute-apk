@@ -5812,6 +5812,39 @@ public class FlutePlaybackService extends MediaSessionService {
                 stallStage++;
                 stallLastProgressAtMs = now;
                 String vid = videoIdOf(mediaId);
+                // Dead-link-at-start (403 log 2026-12-22, Malang
+                // Sajna 20s): zero bytes ever buffered + position
+                // 0 means the URL never served — a seek-kick on
+                // the same dead URL only burns another
+                // STALL_NO_PROGRESS_MS before the 2004 path.
+                // Skip straight to stage>=2 for stream items;
+                // local/downloaded keep the kick (stage>=2 stands
+                // down for them below).
+                boolean nothingBuffered = false;
+                try {
+                    nothingBuffered = player.getTotalBufferedDuration() <= 0
+                            && player.getCurrentPosition() <= 0;
+                } catch (Throwable ignored) {}
+                if (stallStage == 1 && nothingBuffered) {
+                    MediaItem nbItem = player.getCurrentMediaItem();
+                    String nbUri = nbItem != null
+                            && nbItem.localConfiguration != null
+                            && nbItem.localConfiguration.uri != null
+                            ? nbItem.localConfiguration.uri.toString() : "";
+                    boolean nbLocal = nbUri.startsWith("file:")
+                            || nbUri.startsWith("content:")
+                            || downloadedUrl(vid) != null;
+                    if (!nbLocal && sPendingAdvanceIndex < 0
+                            && !errorRetryInFlightFor(mediaId)) {
+                        DiagnosticsLog.log("RECONNECT",
+                                "stall watchdog: BUFFERING "
+                                + (STALL_NO_PROGRESS_MS / 1000)
+                                + "s, zero bytes ever for \"" + vid
+                                + "\" — dead link, seek-kick skip, "
+                                + "seedha 2004 path");
+                        stallStage = 2;
+                    }
+                }
                 if (stallStage == 1) {
                     long pos = Math.max(0, player.getCurrentPosition());
                     DiagnosticsLog.log("RECONNECT", "stall watchdog: BUFFERING "
@@ -7453,8 +7486,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 //    resumes (shouldStartPlayback), and 5s after any
                 //    rebuffer.
                 // New values (all asserts in setBufferDurationsMs
-                // pass: 15000 >= 1000, 15000 >= 2000, 180000 >=
-                // 15000): maxBuffer 180s fetches the whole current
+                // pass: 50000 >= 1000, 50000 >= 2000, 180000 >=
+                // 50000): maxBuffer 180s fetches the whole current
                 // track early and the loader moves on to the next
                 // item(s) — audio is ~145kbps, so 180s is ~3MB;
                 // resume thresholds of 1s/2s mean a seek resumes as
@@ -7474,8 +7507,18 @@ public class FlutePlaybackService extends MediaSessionService {
                 // or cutting maxBuffer to 50s would make Next
                 // SLOWER (50s max stops the loader reaching the
                 // next item early — see above). Verified, kept.
+                // Buffer-flap fix 2026-12-22 (log 20:58 Humraah:
+                // PAUSED/PLAYING flap x6 in 13s on 4G): minBuffer
+                // 15s->50s keeps the loader pulling ahead through
+                // a network dip instead of easing off at 15s, and
+                // after-rebuffer 700ms->2500ms stops the resume-
+                // with-0.7s-then-stall-again cycle. Start stays
+                // instant (bufferForPlayback 300ms) and maxBuffer
+                // stays 180s (next-item preload, see above) — an
+                // outside 30-50s maxBuffer suggestion would have
+                // SLOWED Next; only the min was below it.
                 .setLoadControl(new DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(15_000, 180_000, 300, 700)
+                        .setBufferDurationsMs(50_000, 180_000, 300, 2_500)
                         .setBackBuffer(30_000, true)
                         .build())
                 .setAudioAttributes(

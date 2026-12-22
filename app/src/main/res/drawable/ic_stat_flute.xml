@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Flute notification SMALL icon (2026-12-22, user screenshot: white
+     square where the logo should be, "Ise bhi fix flute logo laga").
+
+     Why not the launcher art: Android renders a small icon from its
+     ALPHA channel only and tints it. ic_launcher_foreground.png is a
+     fully opaque RGB image (white bansuri on black, alpha 255
+     everywhere), so the alpha mask was the whole square -> solid
+     white square covering the "F" of Flute. Aura's recipe only
+     worked there because its foreground art has transparency.
+
+     This is the same logo as a silhouette: diagonal bansuri with
+     holes (evenOdd cut-outs) + the smoke swoosh, white on
+     transparent. Density PNGs (drawable-mdpi..xxxhdpi/
+     ic_stat_flute.png, alpha derived from the logo's luminance)
+     carry the exact art; this vector is the fallback in plain
+     drawable/ so the icon still ships if a binary PNG ever fails
+     to reach the repo (that has bitten a push before). Same
+     resource name, density qualifier wins where present.
+
+     Large icon stays the full-colour logo bitmap; media-card song
+     artwork still wins the right side. Buttons/order/heart and
+     notification timing/algorithm untouched. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- smoke, lower swoosh -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.15"
+        android:strokeAlpha="0.55"
+        android:strokeLineCap="round"
+        android:pathData="M10.2,21.6 C7.6,19.8 8.2,16.9 10.6,15.2 C12.4,13.9 13.4,12.6 13.2,10.9" />
+    <!-- smoke, upper wisp -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.0"
+        android:strokeAlpha="0.45"
+        android:strokeLineCap="round"
+        android:pathData="M15.4,8.6 C16.9,7.2 16.6,5.2 18.1,3.6" />
+    <!-- bansuri body with finger holes cut out -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M5.46,19.64 L19.66,7.94 A1.35,1.35 0 0,0 17.94,5.86 L3.74,17.56 A1.35,1.35 0 0,0 5.46,19.64 Z
+            M7.3,16.03 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0
+            M9.58,14.15 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0
+            M11.85,12.28 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0
+            M14.12,10.41 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0" />
+</vector>
