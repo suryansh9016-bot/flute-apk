@@ -5142,34 +5142,23 @@ public class FlutePlaybackService extends MediaSessionService {
             if (playerCommand == Player.COMMAND_PLAY_PAUSE && player != null) {
                 DiagnosticsLog.log("NOTIF", "session play/pause click (headphone/system) "
                         + DiagnosticsLog.clickSurface(FlutePlaybackService.this));
-                // ENDED / IDLE / nothing loaded first: playWhenReady
-                // stays TRUE at ENDED and after an error, so the
-                // pause-intent check below would misread the tap
-                // (the card shows Play) as a pause. The toggle
-                // owns restart/reload/retry-pause for these states.
-                int pbState = player.getPlaybackState();
-                if (pbState == Player.STATE_ENDED
-                        || pbState == Player.STATE_IDLE
-                        || player.getCurrentMediaItem() == null) {
-                    onNotificationToggle();
-                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
-                }
-                // playWhenReady, not isPlaying: a headset pause
-                // while BUFFERING (isPlaying false) or while a
-                // native advance is still extracting must still
-                // cancel the pending load, or its callback calls
-                // play() and overrides the pause.
-                if (player.getPlayWhenReady()
-                        || sPendingAdvanceIndex >= 0) {
-                    // O4: manual advance paused the old audio, so
-                    // playWhenReady is false while a resolve is
-                    // pending — a headphone tap then meant "pause
-                    // the incoming song", not resume the old one
-                    // under the new title.
-                    cancelPendingLoad("session pause/stop");
-                    try { player.pause(); } catch (Throwable ignored) {}
-                }
-                return SessionResult.RESULT_SUCCESS;
+                // Exactly ONE toggle, owned here, command denied.
+                // The old shape manually paused (playWhenReady /
+                // pending advance) and then returned RESULT_SUCCESS,
+                // which let Media3 execute COMMAND_PLAY_PAUSE on
+                // top — evaluated AFTER the manual pause, so it
+                // played again: PAUSED->PLAYING flap, pause never
+                // stuck, log read "click kaam nahi kiya"
+                // (2026-12-22 13:54/13:56). onNotificationToggle
+                // already owns every state this branch used to
+                // special-case: ENDED restart, IDLE/nothing-loaded
+                // reload, error-retry flip, pending-advance pause,
+                // buffering pause (playWhenReady), resume +
+                // neighbour prefetch. Denying the command after
+                // handling it is the same exactly-one pattern as
+                // session Next/Prev/Stop above.
+                onNotificationToggle();
+                return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
             }
             if (playerCommand == Player.COMMAND_SEEK_TO_NEXT
                     || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
