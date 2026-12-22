@@ -335,6 +335,21 @@ public class MainActivity extends Activity {
      * the worker is network-first for navigations, so once the HTTP
      * cache is gone the next load fetches fresh and re-caches that.
      */
+    /** #35: memory pressure — drop the WebView RAM cache
+     *  (clearCache(false): disk cache stays, page/playback
+     *  untouched). UI thread only. */
+    void dropWebViewCacheForTrim() {
+        try {
+            runOnUiThread(() -> {
+                try {
+                    if (webView != null) webView.clearCache(false);
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void clearCacheOnUpdate() {
         try {
             int lastVersion = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE)

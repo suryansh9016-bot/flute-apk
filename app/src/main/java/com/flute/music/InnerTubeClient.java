@@ -1197,6 +1197,14 @@ public class InnerTubeClient {
     }
 
     private static final long TOKEN_LEG_RESERVE_MS = 1000L;
+    // Delay fix 2026-12-22: WEB_REMIX UNPLAYABLE ("page needs
+    // reload") ke baad token leg har gaane par mint wait +
+    // leg time khaati thi aur fail hoti thi (log: token minted
+    // fir UNPLAYABLE, token timeout 599ms leg skipped). Ek
+    // UNPLAYABLE ke baad 10 min token leg band — playback
+    // NewPipe race par seedha, token bekaar time nahi lega.
+    private static volatile long tokenLegBackoffUntilMs = 0L;
+    private static final long TOKEN_LEG_BACKOFF_MS = 10 * 60 * 1000L;
     private static final long TOKEN_LEG_MIN_BUDGET_MS = 500L;
 
     /** Token mint + WEB_REMIX leg, deadline budget ke andar bandha.
@@ -1208,6 +1216,30 @@ public class InnerTubeClient {
                                                  long deadlineMs,
                                                  long start,
                                                  boolean retried) {
+        return runTokenLegWithinBudget(videoId, preferClass,
+                deadlineMs, start, retried, false);
+    }
+
+    /** #17: bypassBackoff=true sirf ek fresh-visitorData retry
+     *  ke liye hai. Pehle UNPLAYABLE par backoff set karke
+     *  recursive fresh retry hota tha, aur woh retry khud
+     *  backoff check par mar jata tha — fresh attempt kabhi
+     *  chalta hi nahi tha. Ab: pehla UNPLAYABLE backoff NAHI
+     *  lagata (fresh retry ko mauka), backoff tab lagta hai
+     *  jab fresh attempt bhi UNPLAYABLE de (ya retry ka raasta
+     *  hi na bache). */
+    private StreamResult runTokenLegWithinBudget(String videoId,
+                                                 String preferClass,
+                                                 long deadlineMs,
+                                                 long start,
+                                                 boolean retried,
+                                                 boolean bypassBackoff) {
+        if (!bypassBackoff
+                && System.currentTimeMillis() < tokenLegBackoffUntilMs) {
+            DiagnosticsLog.log("POTOKEN", "token leg skipped — UNPLAYABLE"
+                    + " backoff chal raha hai videoId=\"" + videoId + "\"");
+            return null;
+        }
         long remaining = deadlineMs - (System.currentTimeMillis() - start);
         if (remaining < TOKEN_LEG_MIN_BUDGET_MS) {
             DiagnosticsLog.log("POTOKEN", "token leg skipped — budget "
@@ -1272,17 +1304,34 @@ public class InnerTubeClient {
                     + " videoId=\"" + videoId + "\" itag=" + withToken.itag);
             return withToken;
         }
+        boolean unplayable =
+                tokenErr.toString().contains("UNPLAYABLE");
+        // #17: backoff abhi nahi — pehle fresh retry ko ek
+        // mauka (neeche). Backoff wahi lagta hai jahan retry
+        // khatm hota hai aur result phir bhi UNPLAYABLE hai.
+        if (unplayable && retried) {
+            tokenLegBackoffUntilMs =
+                    System.currentTimeMillis() + TOKEN_LEG_BACKOFF_MS;
+            DiagnosticsLog.log("POTOKEN", "fresh token retry bhi "
+                    + "UNPLAYABLE — token leg backoff ON 10m");
+        }
         DiagnosticsLog.log("POTOKEN", "token rejected/unusable via WEB_REMIX"
                 + " videoId=\"" + videoId + "\" (" + tokenErr
                 + ") — NewPipe/iframe fallback bacha hai");
         // Rejected token cache me pada rahe to har retry wahi marega.
         FlutePoTokenManager.evict(videoId, usedVisitorData);
-        if (retried || Thread.currentThread().isInterrupted()) return null;
+        if (retried || Thread.currentThread().isInterrupted()) {
+            return null;
+        }
         // Ek baar: visitorData hi stale/rejected ho sakta hai —
         // invalidate + re-scrape, naya VD mile to fresh mint + leg.
         // 429/5xx par retry nahi (negative cache Manager me lag chuka).
         String errText = tokenErr.toString();
         if (errText.contains("HTTP 429") || errText.contains("HTTP 5")) {
+            if (unplayable) {
+                tokenLegBackoffUntilMs = System.currentTimeMillis()
+                        + TOKEN_LEG_BACKOFF_MS;
+            }
             return null;
         }
         invalidateVisitorData(usedVisitorData);
@@ -1292,12 +1341,23 @@ public class InnerTubeClient {
         if (visitorData.isEmpty() || visitorData.equals(usedVisitorData)) {
             DiagnosticsLog.log("POTOKEN", "visitorData re-scrape par naya "
                     + "nahi mila — token retry nahi videoId=\"" + videoId + "\"");
+            // #17: fresh retry ka raasta nahi bacha — UNPLAYABLE
+            // par backoff ab lagta hai.
+            if (unplayable) {
+                tokenLegBackoffUntilMs = System.currentTimeMillis()
+                        + TOKEN_LEG_BACKOFF_MS;
+                DiagnosticsLog.log("POTOKEN", "UNPLAYABLE + fresh "
+                        + "retry unavailable — token leg backoff ON 10m");
+            }
             return null;
         }
         DiagnosticsLog.log("POTOKEN", "visitorData refreshed after token "
                 + "rejection — ek fresh token retry videoId=\"" + videoId + "\"");
+        // #17: bypassBackoff=true — yeh ek fresh attempt backoff
+        // check par nahi marega; iske UNPLAYABLE par upar
+        // retried=true wala backoff lagega.
         return runTokenLegWithinBudget(videoId, preferClass, deadlineMs,
-                start, true);
+                start, true, true);
     }
 
     /** Stale/rejected visitorData hatao: us session ke cached token

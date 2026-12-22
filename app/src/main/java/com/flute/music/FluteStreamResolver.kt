@@ -62,6 +62,7 @@ object FluteStreamResolver {
     private class InFlight(val videoId: String, @Volatile var urgent: Boolean, val protectedJob: Boolean = false) {
         val waiters = ArrayList<AudioCallback>()
         @Volatile var future: Future<*>? = null
+        @Volatile var startedAtMs = 0L
         @Volatile var done = false
         @Volatile var result: AudioResult? = null
     }
@@ -254,6 +255,14 @@ object FluteStreamResolver {
      *  dead for this video; null otherwise (caller re-extracts,
      *  and markStreamFailed already steered that extraction to
      *  the other format). Per-video only — no global poisoning. */
+    /** #35: memory pressure — drop the alternate-format stash
+     *  (rebuildable: next extraction re-stashes). Playback and
+     *  the stream-URL cache are untouched. */
+    @JvmStatic
+    fun dropAlternateStash() {
+        try { alternateStash.clear() } catch (_: Throwable) {}
+    }
+
     @JvmStatic
     fun takeFreshAlternate(videoId: String?, failedClass: String?): AudioResult? {
         try {
@@ -304,6 +313,24 @@ object FluteStreamResolver {
             synchronized(existing) {
                 if (existing.done) {
                     doneResult = existing.result
+                } else if (urgent && !existing.urgent &&
+                    existing.startedAtMs > 0 &&
+                    System.currentTimeMillis() - existing.startedAtMs >= 700) {
+                    // Delay fix 2026-12-22 (log: prefetch chal raha tha,
+                    // Next tap par cancel + shuru se extraction, gaana
+                    // 3.4-5.2s me ready): jo background extraction
+                    // 700ms se zyada chal chuki hai use cancel karke
+                    // restart karna hamesha dheema hai — usi ko join
+                    // karo, waiter ko wahi result milega. Degraded
+                    // haal me background bhi race chalata hai (neeche),
+                    // isliye join urgent race se peeche nahi hai.
+                    existing.urgent = true
+                    existing.waiters.add(cb)
+                    DiagnosticsLog.log("ENGINE",
+                        "urgent joined in-flight prefetch \"" + videoId +
+                        "\" age=" +
+                        (System.currentTimeMillis() - existing.startedAtMs) +
+                        "ms — restart nahi kiya")
                 } else if (urgent && !existing.urgent) {
                     // A user tapped Next while this song was only being
                     // prefetched. Replace the background job with an urgent
@@ -345,6 +372,7 @@ object FluteStreamResolver {
         val task = Runnable {
             if (holder.done) return@Runnable
             val started = System.currentTimeMillis()
+            holder.startedAtMs = started
             val out = try {
                 resolve(holder.videoId, holder.urgent, started, holder)
             } catch (t: Throwable) {
@@ -359,13 +387,15 @@ object FluteStreamResolver {
         if (holder.done) future.cancel(true)
     }
 
-    private fun innerTubeDeadlineMs(): Long {
+    private fun innerTubeDegraded(): Boolean {
         val failedAt = innerTubeBothFailedAtMs
         val okAt = innerTubeOkAtMs
-        val degraded = failedAt > 0 && failedAt > okAt &&
+        return failedAt > 0 && failedAt > okAt &&
             System.currentTimeMillis() - failedAt < DEGRADED_WINDOW_MS
-        return if (degraded) DEGRADED_DEADLINE_MS else DEADLINE_MS
     }
+
+    private fun innerTubeDeadlineMs(): Long =
+        if (innerTubeDegraded()) DEGRADED_DEADLINE_MS else DEADLINE_MS
 
     /** InnerTube leg. Success par AudioResult, fail par null
      *  (health stamp lag jata hai taaki agli baar probe budget
@@ -452,12 +482,15 @@ object FluteStreamResolver {
             !urgent -> FORMAT_M4A
             else -> ""
         }
-        if (!urgent) {
-            // Background/prefetch: sequential hi rakho — gaana baj
-            // raha hota hai, samay hai, double extraction ka data
-            // kharch mat karo. Degraded probe budget yahan bhi
-            // lagta hai, isliye prefetch bhi jaldi NewPipe par
-            // pahunchta hai jab InnerTube bimaar ho.
+        if (!urgent && !innerTubeDegraded()) {
+            // Background/prefetch healthy InnerTube par sequential:
+            // gaana baj raha hota hai, double extraction ka data
+            // kharch mat karo. Lekin degraded haal me (log
+            // 2026-12-22: VR/IOS cooldown, NewPipe hi jeet raha
+            // 2.1-3.0s me) sequential matlab pehle 1.2s bimaar
+            // InnerTube ka intezaar, fir NewPipe — neighbour
+            // Next se pehle ready hi nahi hota tha. Degraded me
+            // background bhi urgent jaisi race chalata hai.
             val fast = innerTubeAudio(videoId, prefer, false, started, holder)
             if (isPlayableResult(fast)) {
                 if (jobStillLive(holder)) {

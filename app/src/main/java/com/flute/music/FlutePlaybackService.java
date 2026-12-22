@@ -4,10 +4,14 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -2949,6 +2953,8 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void advanceToQueueIndex(int targetIndex, int step) {
+        clearParkedForNetwork(step > 0 ? "manual next"
+                : "manual prev");
         // Explicit Next/Prev supersedes a 2004 retry extraction
         // still running for the old item (its landing must not
         // hijack the advance, even back to the same mediaId).
@@ -2969,6 +2975,10 @@ public class FlutePlaybackService extends MediaSessionService {
         // A queue play (advance / terminal skip / toggle reload /
         // restore) supersedes any 2004 retry still extracting.
         cancelErrorRetry("queue play");
+        // #4: a fresh queue play supersedes a parked resume
+        // (auto-resume itself clears the flag before calling
+        // here, so this is a no-op on that path).
+        clearParkedForNetwork("queue play");
         // Any native queue play makes native the active engine
         // once it lands. While resolving over web audio, web
         // mode remains authoritative until onAdvanceResolved.
@@ -3052,7 +3062,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 prefetchQueueNeighbourAt(fromIndex, step, 2, generation);
             };
             mainHandler.postDelayed(pendingQueuePrefetch,
-                    isBufferingCurrent() ? 2000L : 180L);
+                    isBufferingCurrent() ? 600L : 180L);
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "queue prefetch schedule skipped: " + t);
         }
@@ -3063,6 +3073,9 @@ public class FlutePlaybackService extends MediaSessionService {
                                           final int remaining,
                                           final long generation) {
         try {
+            // #38: offline, neighbour extraction only fails
+            // and burns radio/battery — skip until online.
+            if (isOfflineNow()) return;
             if (sInstance != this || isFinishingPlaybackService()
                     || generation != queuePrefetchGeneration || remaining <= 0) return;
             final String nextVideoId;
@@ -3106,10 +3119,16 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("ENGINE", "native queue prefetch miss for \""
                             + nextVideoId + "\"; continuing to next neighbour");
                 }
-                if (generation == queuePrefetchGeneration && remaining > 1) {
-                    prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
-                }
             }, false);
+            // Delay fix 2026-12-22: depth-2 pehle sequential tha —
+            // dusra neighbour pehle ke callback ke baad shuru hota
+            // tha (2x 2-3s), double-Next par teesra gaana ready
+            // nahi milta tha. Ab dono neighbour saath warm hote
+            // hain (background executor 2 thread); callback sirf
+            // cache/log karta hai.
+            if (generation == queuePrefetchGeneration && remaining > 1) {
+                prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
+            }
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "queue prefetch skipped: " + t);
         }
@@ -3648,11 +3667,16 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (playableIndex < 0) return false;
                 entry = copyQueueEntry(sNativeQueue.get(playableIndex));
             }
-            sNativeAdvanceGen.incrementAndGet();
+            // #5: bump the advance generation only AFTER the
+            // timeline apply succeeds. Bumping first discarded
+            // the caller's fallback resolve (playQueueEntryAt
+            // captured the pre-bump gen) as stale when apply
+            // failed — the tap then landed nowhere.
             if (!applyTimeline("seek", playableIndex,
                     startPositionMs, true)) {
                 return false;
             }
+            sNativeAdvanceGen.incrementAndGet();
             // Explicit seek even when already on the target (repeat
             // wrap to the same entry / resume position).
             if (player.getPlaybackState() == Player.STATE_IDLE) {
@@ -4946,7 +4970,7 @@ public class FlutePlaybackService extends MediaSessionService {
      * Recovery, only while BUFFERING + playWhenReady (pause and
      * the sleep timer both clear playWhenReady, so user intent
      * is never fought), progress = buffered/position advancing
-     * >=250ms between 5s checks, 20s of ZERO progress per stage:
+     * >=250ms between 2.5s checks, 8s of ZERO progress per stage (delay fix 2026-12-22):
      *   stage 1: seek-kick to the current position (restarts the
      *     loader on the same URL; no format is marked dead for
      *     what may be a plain network stall);
@@ -4959,8 +4983,13 @@ public class FlutePlaybackService extends MediaSessionService {
      * get the kick only (never replaced by a stream re-extract);
      * a pending user advance owns the next song, so stages >=2
      * stand down for it. */
-    private static final long STALL_CHECK_MS = 5_000;
-    private static final long STALL_NO_PROGRESS_MS = 20_000;
+    // Delay fix 2026-12-22 (log progress gap 13.3s/8.9s):
+    // 20s zero-progress watchdog bahut der se jagta tha.
+    // Progress (>=250ms buffered/position) reset karta hai,
+    // isliye sirf asal atka hua stream 8s par seek-kick
+    // khata hai; trickle wala slow network nahi.
+    private static final long STALL_CHECK_MS = 2_500;
+    private static final long STALL_NO_PROGRESS_MS = 8_000;
     private String stallMediaId = "";
     private int stallStage = 0;
     private long stallLastProgressAtMs = 0;
@@ -5051,7 +5080,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // was back. Stay armed: a pending advance
                     // retries this same stage once it clears; a
                     // local item resets to the seek-kick stage so
-                    // it gets kicked again after another 20s of
+                    // it gets kicked again after another 8s of
                     // zero progress instead of once ever.
                     if (local) stallStage = 0;
                     else stallStage--;
@@ -5121,6 +5150,21 @@ public class FlutePlaybackService extends MediaSessionService {
     // native can see it. Web mirror: installNetworkDiagnostics.
     private ConnectivityManager.NetworkCallback networkCallback = null;
     private String lastNetworkDesc = "";
+    // #4 (audit40): parked-for-network auto-resume flag.
+    // ON: parkForNetworkError, only when the song was actually
+    // playing (playWhenReady) at park time; parkedWasPlaying
+    // records that intent. OFF: manual pause/stop/toggle/
+    // Next/Prev (clearParkedForNetwork), on auto-resume in
+    // onAvailable, and onDestroy. Reader: onAvailable only.
+    // No expiry: the network may return hours later; any
+    // manual transport tap in between clears it, so a stale
+    // flag cannot restart a song the user paused meanwhile.
+    private volatile boolean parkedForNetwork = false;
+    private volatile boolean parkedWasPlaying = false;
+    // #37/#11: web-engine noisy receiver (see registerNoisyReceiver).
+    private BroadcastReceiver noisyReceiver = null;
+    // #35: kept so onTrimMemory can drop the artwork bitmap.
+    private FluteNotificationProvider notificationProvider = null;
 
     private String describeNetwork(NetworkCapabilities caps) {
         if (caps == null) return "no network";
@@ -5152,6 +5196,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 @Override public void onAvailable(Network network) {
                     DiagnosticsLog.log("NETWORK", "available (change #"
                             + DiagnosticsLog.count("network-change") + ")");
+                    // #4: network back — if we parked a playing
+                    // song on a network error, resume it now
+                    // instead of waiting for a manual Play.
+                    if (parkedForNetwork) {
+                        mainHandler.post(() ->
+                                resumeParkedForNetwork());
+                    }
                 }
                 @Override public void onLost(Network network) {
                     lastNetworkDesc = "no network";
@@ -6061,6 +6112,7 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void onNotificationToggle() {
+        clearParkedForNetwork("manual toggle");
         try {
             if (player == null) {
                 if (sInstance != this) return; // destroyed service
@@ -6230,7 +6282,15 @@ public class FlutePlaybackService extends MediaSessionService {
             return;
         }
         try {
-            if (player != null && player.getCurrentPosition() > 3000) {
+            // #10: during a resolve-pending advance the player
+            // still shows the OLD song's position (>3s), so the
+            // restart rule restarted the old song instead of
+            // stepping back from the pending pointer (which
+            // playQueueEntryAt already moved). Skip the rule
+            // while pending; the target below is pointer-1.
+            if (sPendingAdvanceIndex < 0
+                    && player != null
+                    && player.getCurrentPosition() > 3000) {
                 cancelPendingLoad("notification prev restart");
                 // v1.8.23: a restart must actually play — double-back
                 // with no previous song left 0:00 stuck paused.
@@ -6543,7 +6603,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // SLOWER (50s max stops the loader reaching the
                 // next item early — see above). Verified, kept.
                 .setLoadControl(new DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(15_000, 180_000, 500, 1_000)
+                        .setBufferDurationsMs(15_000, 180_000, 300, 700)
                         .setBackBuffer(30_000, true)
                         .build())
                 .setAudioAttributes(
@@ -7170,12 +7230,75 @@ public class FlutePlaybackService extends MediaSessionService {
                     + "no auto-skip: " + detail);
             sErrorMaskUntilMs = 0;
             sErrorMaskMediaId = "";
+            // #4: remember playing intent BEFORE pausing, so
+            // onAvailable can auto-resume. A song the user had
+            // already paused never auto-starts.
+            parkedWasPlaying = player != null
+                    && player.getPlayWhenReady();
+            parkedForNetwork = parkedWasPlaying;
+            DiagnosticsLog.log("NETWORK", "park flag "
+                    + (parkedForNetwork ? "ON (was playing, "
+                            + "auto-resume armed)"
+                            : "OFF (was paused, no auto-resume)"));
             if (player != null && player.getPlayWhenReady()) {
                 player.pause();
             }
             persistPlaybackIntentFromPlayer();
             schedulePausedForegroundHold(true);
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** #4: manual transport (pause/stop/toggle/Next/Prev)
+     *  supersedes the parked auto-resume. */
+    private void clearParkedForNetwork(String why) {
+        if (!parkedForNetwork && !parkedWasPlaying) return;
+        parkedForNetwork = false;
+        parkedWasPlaying = false;
+        DiagnosticsLog.log("NETWORK",
+                "park flag OFF (" + why + ")");
+    }
+
+    /** #4: network returned while parked — resume THIS song
+     *  at its parked position. Main thread (posted from the
+     *  connectivity callback). Flag clears first, success or
+     *  failure, so a flapping network cannot loop resumes;
+     *  a fresh network error re-parks and re-arms. */
+    private void resumeParkedForNetwork() {
+        try {
+            if (!parkedForNetwork || !parkedWasPlaying) return;
+            parkedForNetwork = false;
+            parkedWasPlaying = false;
+            if (sWebEngineActive || player == null) {
+                DiagnosticsLog.log("NETWORK", "park flag OFF "
+                        + "(network back, web-engine/no player "
+                        + "— no native resume)");
+                return;
+            }
+            long posMs = Math.max(0, player.getCurrentPosition());
+            int state = player.getPlaybackState();
+            DiagnosticsLog.log("NETWORK", "network back — "
+                    + "auto-resuming parked song pos=" + posMs
+                    + "ms state=" + state);
+            if (state == Player.STATE_IDLE
+                    || player.getCurrentMediaItem() == null) {
+                // Errored player: play() alone does nothing —
+                // reload the queue pointer entry at the parked
+                // position (fresh resolve, same as ACTION_RESUME).
+                int idx;
+                synchronized (sNativeQueueLock) {
+                    idx = sNativeQueueIndex;
+                }
+                playQueueEntryAt(idx, +1, posMs);
+            } else {
+                player.prepare();
+                player.play();
+                scheduleQueueNeighbourPrefetch(
+                        player.getCurrentMediaItemIndex(), +1);
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NETWORK",
+                    "parked auto-resume failed: " + t);
         }
     }
 
@@ -7505,11 +7628,89 @@ public class FlutePlaybackService extends MediaSessionService {
 
     // ---- service lifecycle ----
 
+    /** #37/#11: headphones unplugged / BT disconnect while
+     *  the WEB engine plays (YT fallback/downloaded): ExoPlayer's
+     *  setHandleAudioBecomingNoisy only covers native playback,
+     *  so web audio kept blasting on the speaker. This receiver
+     *  pauses via the same web transport toggle as the card.
+     *  Guard: native mode returns immediately — ExoPlayer
+     *  already paused itself, a second toggle would RESUME it
+     *  (routeWebTransport is web-only, but the explicit guard
+     *  keeps exactly one pauser per engine). Registered in
+     *  onCreate, unregistered in onDestroy; exactly one. */
+    private void registerNoisyReceiver() {
+        try {
+            if (noisyReceiver != null) return;
+            noisyReceiver = new BroadcastReceiver() {
+                @Override public void onReceive(Context ctx,
+                                                Intent intent) {
+                    if (!AudioManager.ACTION_AUDIO_BECOMING_NOISY
+                            .equals(intent.getAction())) return;
+                    if (!sWebEngineActive || !sWebEnginePlaying) {
+                        DiagnosticsLog.log("STATE", "noisy: "
+                                + "native/idle mode — ExoPlayer "
+                                + "handles it, no double pause");
+                        return;
+                    }
+                    DiagnosticsLog.log("STATE", "noisy: web-engine"
+                            + " playing — pausing (headphones/BT "
+                            + "disconnected)");
+                    mainHandler.post(() -> {
+                        if (sWebEngineActive && sWebEnginePlaying) {
+                            routeWebTransport("toggle");
+                        }
+                    });
+                }
+            };
+            registerReceiver(noisyReceiver, new IntentFilter(
+                    AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE",
+                    "noisy receiver register failed: " + t);
+            noisyReceiver = null;
+        }
+    }
+
+    private void unregisterNoisyReceiver() {
+        try {
+            if (noisyReceiver != null) {
+                unregisterReceiver(noisyReceiver);
+            }
+        } catch (Throwable ignored) {
+        }
+        noisyReceiver = null;
+    }
+
+    /** #35: memory pressure — drop rebuildable caches only:
+     *  notification artwork bitmap, resolver alternate stash,
+     *  WebView RAM cache. Playback, queue, session and card
+     *  are untouched; artwork/stash re-load on next use. */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level < ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            return;
+        }
+        try {
+            DiagnosticsLog.log("STATE", "onTrimMemory level="
+                    + level + " — dropping artwork/alternate/"
+                    + "WebView caches, playback untouched");
+            if (notificationProvider != null) {
+                notificationProvider.dropArtworkCache();
+            }
+            FluteStreamResolver.dropAlternateStash();
+            MainActivity a = MainActivity.getCurrent();
+            if (a != null) a.dropWebViewCacheForTrim();
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         sInstance = this;
         registerNetworkDiagnostics();
+        registerNoisyReceiver();
         // v1.8.14: restore the persisted native queue (+ repeat mode)
         // BEFORE buildPlayer, so the restored repeat mode is applied
         // when the player is built. Nothing auto-plays here — the web
@@ -7533,7 +7734,8 @@ public class FlutePlaybackService extends MediaSessionService {
         // Prev/Pause. Must be set before onCreate() returns (the manager
         // is created lazily, so any point inside onCreate works).
         try {
-            setMediaNotificationProvider(new FluteNotificationProvider(this));
+            notificationProvider = new FluteNotificationProvider(this);
+            setMediaNotificationProvider(notificationProvider);
         } catch (Throwable t) {
             DiagnosticsLog.log("SESSION", "custom notification provider failed: " + t);
         }
@@ -7707,6 +7909,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     || ACTION_WEB_ENGINE_STOP.equals(intent.getAction()))) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
+                    clearParkedForNetwork("explicit play");
                     // Explicit play supersedes a 2004 retry still
                     // extracting (even for the same song: the URL
                     // in hand is newer than the retry's landing).
@@ -7866,6 +8069,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 }
                 case ACTION_PAUSE:
+                    clearParkedForNetwork("manual pause");
                     if (sWebEngineActive) {
                         setWebEnginePlaying(false, false);
                         break;
@@ -7968,6 +8172,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             intent.getLongExtra(EXTRA_POSITION_MS, 0));
                     break;
                 case ACTION_STOP:
+                    clearParkedForNetwork("manual stop");
                     if (sWebEngineActive) {
                         setWebEnginePlaying(false, true);
                         break;
@@ -8243,6 +8448,8 @@ public class FlutePlaybackService extends MediaSessionService {
         cancelErrorRetry("onDestroy");
         disarmStallWatchdog(true);
         unregisterNetworkDiagnostics();
+        unregisterNoisyReceiver();
+        clearParkedForNetwork("onDestroy");
         // Item 9: no pending load may land after teardown.
         try { cancelPendingLoad("onDestroy"); } catch (Throwable ignored) {}
         try { cancelPausedForegroundHold(); } catch (Throwable ignored) {}

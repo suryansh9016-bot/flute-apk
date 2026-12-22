@@ -135,6 +135,14 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     @Nullable
     private Bitmap cachedArtwork;
 
+    /** #35: memory pressure — drop the cached artwork bitmap
+     *  (re-loads async on the next card build; the posted card
+     *  keeps its already-rendered art). Design untouched. */
+    void dropArtworkCache() {
+        cachedArtwork = null;
+        cachedArtworkUri = null;
+    }
+
     public FluteNotificationProvider(FlutePlaybackService service) {
         this.service = service;
         this.context = service.getApplicationContext();

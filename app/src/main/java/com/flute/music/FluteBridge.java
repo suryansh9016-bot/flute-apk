@@ -11,6 +11,9 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -768,6 +771,27 @@ public class FluteBridge {
         });
     }
 
+    /** #38: provably-offline check, same rule as the playback
+     *  service (no default network / no INTERNET capability;
+     *  NOT-validated alone still counts as online). Any read
+     *  failure reads as online, so prefetch runs as before. */
+    private boolean isOfflineNow() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    appContext.getSystemService(
+                            Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active == null) return true;
+            NetworkCapabilities caps =
+                    cm.getNetworkCapabilities(active);
+            return caps == null || !caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Search-tap speed (2026-12-18 report: search song ki duration
      *  dikh jati hai, awaaz der se aati hai): queue neighbours are
      *  pre-extracted so Next is instant, but a search result paid
@@ -787,6 +811,10 @@ public class FluteBridge {
     public void prefetchStreamUrl(final String videoId, final String title) {
         try {
             if (videoId == null || videoId.isEmpty()) return;
+            // #38: offline prefetch sirf fail hogi aur radio/
+            // battery khaegi — online hone par web dobara
+            // maangega / tap urgent resolve karega.
+            if (isOfflineNow()) return;
             // refreshStaleForPrefetch: an already-cached but aged
             // link is refreshed now, or the tap re-extracts and
             // this prefetch was a no-op (see resolveAudio).
