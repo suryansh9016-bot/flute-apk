@@ -985,7 +985,7 @@ final class FluteDhunNative {
 
     // ================= minimal JSON parser =================
     // Known schema only: objects, arrays, strings (full escape
-    // set incl. \uXXXX surrogate pairs, which pass through as
+    // set incl. unicode-escape surrogate pairs, which pass through as
     // UTF-16 chars exactly like JS), numbers, true/false/null.
 
     private static final class JsonParser {
