@@ -785,7 +785,7 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {
                         }
                     }, 1000L * attempt);
-                } else if (FluteWebBundle.hasLocalShell(this)) {
+                } else if (FluteWebBundle.hasLocalShell(MainActivity.this)) {
                     // Retries exhausted and a latest copy is on the
                     // phone: open it instead of parking the user on
                     // the offline screen (2026-12-22). It is the
