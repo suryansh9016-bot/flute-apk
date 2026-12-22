@@ -243,7 +243,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                             this,
                             artworkUri,
                             metadata.title != null
-                                    ? metadata.title.toString() : "");
+                                    ? metadata.title.toString() : "",
+                            service.currentCardVideoId());
                     Futures.addCallback(bitmapFuture, pendingBitmapCallback,
                             command -> mainHandler.post(command));
                 }
@@ -383,6 +384,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         @Nullable
         private final String artworkUri;
         private final String expectedTitle;
+        private final String expectedVideoId;
 
         private boolean discarded;
 
@@ -394,7 +396,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 FlutePlaybackService service,
                 FluteNotificationProvider provider,
                 @Nullable String artworkUri,
-                String expectedTitle) {
+                String expectedTitle,
+                String expectedVideoId) {
             this.notificationId = notificationId;
             this.builder = builder;
             this.onNotificationChangedCallback = onNotificationChangedCallback;
@@ -403,6 +406,7 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             this.provider = provider;
             this.artworkUri = artworkUri;
             this.expectedTitle = expectedTitle == null ? "" : expectedTitle;
+            this.expectedVideoId = expectedVideoId == null ? "" : expectedVideoId;
         }
 
         void discardIfPending() {
@@ -433,9 +437,14 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             // O2: artwork for a discarded/expired optimistic
             // card must not re-post its stale builder over the
             // real song's card.
-            if (service != null && !expectedTitle.isEmpty()
-                    && !expectedTitle.equals(service.currentCardTitle())) {
-                return;
+            if (service != null) {
+                String currentVideoId = service.currentCardVideoId();
+                if (!expectedVideoId.isEmpty()) {
+                    if (!expectedVideoId.equals(currentVideoId)) return;
+                } else if (!expectedTitle.isEmpty()
+                        && !expectedTitle.equals(service.currentCardTitle())) {
+                    return;
+                }
             }
             if (!discarded) {
                 if (result != null && artworkUri != null

@@ -39,8 +39,8 @@ android {
         // v1.6: native Kotlin playback engine +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 86
-        versionName "1.8.68"
+        versionCode 87
+        versionName "1.8.69"
     }
 
     signingConfigs {
@@ -123,4 +123,9 @@ dependencies {
     // add google-services.json + plugin when the Android app is
     // registered in Firebase console (checklist).
     implementation 'com.google.firebase:firebase-messaging:24.0.3'
+    // PoToken BotGuard module (2026-12-22, GPL-3.0 adapted — see
+    // THIRD_PARTY_NOTICES.md): WebView generator coroutines + OkHttp
+    // Create/GenerateIT requests.
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 }

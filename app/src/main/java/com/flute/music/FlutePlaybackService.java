@@ -2679,19 +2679,42 @@ public class FlutePlaybackService extends MediaSessionService {
      *  optimistic card cannot re-post the wrong builder (O2). */
     String currentCardTitle() {
         try {
-            MediaMetadata opt = optimisticCardMetadata();
-            if (opt != null && opt.title != null) return opt.title.toString();
-            if (sWebEngineActive && !webEngineTitle.isEmpty()) {
-                return webEngineTitle;
-            }
-            if (player != null) {
-                MediaMetadata real = player.getMediaMetadata();
-                if (real != null && real.title != null) {
-                    return real.title.toString();
-                }
-            }
+            MediaMetadata current = currentCardMetadata();
+            return current != null && current.title != null
+                    ? current.title.toString() : "";
         } catch (Throwable ignored) {}
         return "";
+    }
+
+    /** Stable identity for async notification artwork callbacks. Unlike an
+     *  artwork URL, videoId survives thumbnail resizing and CDN redirects. */
+    String currentCardVideoId() {
+        try {
+            if (sPendingAdvanceIndex >= 0 && !sPendingAdvanceVideoId.isEmpty()
+                    && sPendingAdvanceAtMs > 0
+                    && System.currentTimeMillis() - sPendingAdvanceAtMs <= 15_000L) {
+                return sPendingAdvanceVideoId;
+            }
+            if (player != null) {
+                MediaItem item = player.getCurrentMediaItem();
+                if (item != null && item.mediaId != null && !item.mediaId.isEmpty()) {
+                    String id = videoIdOf(item.mediaId);
+                    if (!id.isEmpty()) return id;
+                }
+            }
+            return sCurrentVideoId == null ? "" : sCurrentVideoId;
+        } catch (Throwable ignored) {
+            return sCurrentVideoId == null ? "" : sCurrentVideoId;
+        }
+    }
+
+    private MediaMetadata currentCardMetadata() {
+        MediaMetadata opt = optimisticCardMetadata();
+        if (opt != null) return opt;
+        if (sWebEngineActive && webEngineMetadata != null) {
+            return webEngineMetadata;
+        }
+        return player != null ? player.getMediaMetadata() : null;
     }
 
     /** Card metadata to display right now, or null for the real
@@ -2799,6 +2822,9 @@ public class FlutePlaybackService extends MediaSessionService {
         // target), never stop/clear.
         try { updateCustomLayout(showPauseIcon()); }
         catch (Throwable ignored) {}
+        // Prefetch is scheduled AFTER this track actually lands. Doing it
+        // here would warm the song after the target, not the target that the
+        // user's next tap needs.
         // Timeline: ENDED / radio / restart landings seek the
         // timeline directly; resolve path remains the fallback.
         if (seekTimelineToQueueIndex(playableIndex, step,
@@ -2808,6 +2834,79 @@ public class FlutePlaybackService extends MediaSessionService {
         resolveQueueStream(videoId, result -> onAdvanceResolved(
                 entry, playableIndex, step, skipsLeft, false, gen, result,
                 startPositionMs));
+    }
+
+    // Coalesce rapid queue transitions. The service, not the WebView,
+    // owns neighbour extraction once the native timeline has landed.
+    private Runnable pendingQueuePrefetch;
+    private long queuePrefetchGeneration;
+
+    private void scheduleQueueNeighbourPrefetch(final int fromIndex, final int step) {
+        try {
+            final long generation = ++queuePrefetchGeneration;
+            if (pendingQueuePrefetch != null) {
+                mainHandler.removeCallbacks(pendingQueuePrefetch);
+            }
+            pendingQueuePrefetch = () -> {
+                pendingQueuePrefetch = null;
+                if (generation != queuePrefetchGeneration) return;
+                // Warm only the immediate neighbour's stream URL. This does
+                // NOT download audio bytes and does not try to prepare a long
+                // run of skipped songs; any other selected song uses the same
+                // fast native resolver on demand.
+                prefetchQueueNeighbourAt(fromIndex, step, 1, generation);
+            };
+            mainHandler.postDelayed(pendingQueuePrefetch,
+                    isBufferingCurrent() ? 2000L : 180L);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE", "queue prefetch schedule skipped: " + t);
+        }
+    }
+
+    /** Native stream-URL prefetch. At most one neighbour URL; never audio bytes. */
+    private void prefetchQueueNeighbourAt(final int fromIndex, final int step,
+                                          final int remaining,
+                                          final long generation) {
+        try {
+            if (sInstance != this || isFinishingPlaybackService()
+                    || generation != queuePrefetchGeneration || remaining <= 0) return;
+            final String nextVideoId;
+            final int nextIndex;
+            final int direction = step < 0 ? -1 : 1;
+            synchronized (sNativeQueueLock) {
+                nextIndex = findPlayableIndexLocked(fromIndex + direction, direction);
+                if (nextIndex < 0 || nextIndex >= sNativeQueue.size()) return;
+                nextVideoId = sNativeQueue.get(nextIndex).optString("videoId", "");
+            }
+            if (nextVideoId.isEmpty()) return;
+            if (downloadedUrl(nextVideoId) != null
+                    || FluteStreamResolver.Cache.get(nextVideoId) != null) {
+                prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
+                return;
+            }
+            DiagnosticsLog.log("ENGINE", "native queue prefetch started depth=1 id=\""
+                    + nextVideoId + "\"");
+            FluteStreamResolver.extractAudio(nextVideoId, result -> {
+                if (sInstance != this) return;
+                if (result != null && result.url != null && !result.url.isEmpty()) {
+                    FluteStreamResolver.Cache.putResult(nextVideoId, result);
+                    DiagnosticsLog.log("ENGINE", "native queue prefetch cached \""
+                            + nextVideoId + "\" via " + result.source);
+                } else {
+                    DiagnosticsLog.log("ENGINE", "native queue prefetch miss for \""
+                            + nextVideoId + "\"; continuing to next neighbour");
+                }
+                if (generation == queuePrefetchGeneration && remaining > 1) {
+                    prefetchQueueNeighbourAt(nextIndex, step, remaining - 1, generation);
+                }
+            }, false);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE", "queue prefetch skipped: " + t);
+        }
+    }
+
+    private boolean isFinishingPlaybackService() {
+        return player == null;
     }
 
     /** Resolve callback for playQueueEntryAt (main thread).
@@ -2946,6 +3045,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 restoreUa(item.mediaId, prevUaAdvance);
                 player.play();
                 reconcileTimeline("native advance");
+                scheduleQueueNeighbourPrefetch(playableIndex, step);
                 return;
             }
             // Timeline landing: full timeline at the playable
@@ -2963,6 +3063,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         + entry.optString("title", "") + "\" (" + videoId
                         + ") index=" + playableIndex);
                 notifyTrackChangedIfNoController(entry, playableIndex);
+                scheduleQueueNeighbourPrefetch(playableIndex, step);
                 return;
             }
             // Strict Stage 1: no singleton fallback. Timeline
@@ -3308,6 +3409,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     + " \"" + entry.optString("title", "")
                     + "\" index=" + playableIndex);
             notifyTrackChangedIfNoController(entry, playableIndex);
+            scheduleQueueNeighbourPrefetch(playableIndex, step);
             return true;
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "timeline seek failed: " + t);
@@ -3327,8 +3429,50 @@ public class FlutePlaybackService extends MediaSessionService {
             throw new IOException(
                     "timeline resolver called on main thread");
         }
-        FluteStreamResolver.AudioResult result = resolveQueueStreamOnce(
-                videoId, false);
+
+        // V5 cache-first fast path (GPT V5, integrated 2026-12-21):
+        // the timeline resolver runs on a Media3 loader thread. Do not
+        // route a cache hit through resolveQueueStream() because that
+        // method posts its callback to the Android main thread; waiting
+        // on that callback adds an avoidable loader-thread round trip.
+        // A fully downloaded entry is checked first, then the fresh
+        // in-memory URL entry (Cache.get is expiry-guarded). Both
+        // retain the same videoId cache key used below. Cache misses
+        // keep the existing async resolver + force-fresh retry.
+        FluteStreamResolver.AudioResult result = null;
+        String offlineUrl = downloadedUrl(videoId);
+        if (offlineUrl != null && !offlineUrl.isEmpty()) {
+            result = new FluteStreamResolver.AudioResult();
+            result.url = offlineUrl;
+            result.userAgent = currentUserAgent;
+            result.source = "download-cache";
+            DiagnosticsLog.log("ENGINE",
+                    "timeline direct download-cache hit for \""
+                            + videoId + "\"");
+        } else {
+            FluteStreamResolver.Cache.Entry cached =
+                    FluteStreamResolver.Cache.get(videoId);
+            if (cached != null) {
+                result = new FluteStreamResolver.AudioResult();
+                result.url = cached.url;
+                result.bitrate = cached.bitrate;
+                result.mimeType = cached.mimeType;
+                result.formatName = cached.formatName;
+                result.formatClass = cached.formatClass;
+                result.itag = cached.itag;
+                result.durationSec = cached.durationSec;
+                result.mintedAtMs = cached.fetchedAtMs;
+                result.userAgent = cached.userAgent;
+                result.source = cached.source;
+                DiagnosticsLog.log("ENGINE",
+                        "timeline direct URL-cache hit for \""
+                                + videoId + "\"");
+            }
+        }
+        if (result == null || result.url == null
+                || result.url.isEmpty()) {
+            result = resolveQueueStreamOnce(videoId, false);
+        }
         if (result == null || result.url == null
                 || result.url.isEmpty()) {
             result = resolveQueueStreamOnce(videoId, true);
@@ -3477,47 +3621,50 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
-    /** Gapless manual Next/Prev from the web: seek the timeline
-     *  to the exact queue index (instance-verified, duplicate-safe).
-     *  False when the timeline does not hold that entry — web
-     *  falls back to resolve-and-play. Main thread only. */
+    /** Manual Next/Prev bridge into the native queue. Validate the exact
+     *  queue instance, then let the native timeline/resolver handle both
+     *  already-buffered items and unresolved placeholders. Main thread only. */
     public static boolean seekToQueueIndexIfQueued(int queueIndex,
-                                                   String instanceId) {
+                                                   String instanceId,
+                                                   int step) {
         try {
             FlutePlaybackService s = sInstance;
-            if (s == null || s.player == null) return false;
-            if (queueIndex < 0
-                    || queueIndex >= s.player.getMediaItemCount()) {
-                DiagnosticsLog.log("ENGINE", "advance miss: index "
-                        + queueIndex + " outside timeline count="
-                        + s.player.getMediaItemCount());
-                return false;
-            }
-            MediaItem target = s.player.getMediaItemAt(queueIndex);
-            String targetInst = target == null ? ""
-                    : instanceIdOf(target.mediaId);
-            if (target == null
-                    || FluteQueueTimeline.isPlaceholderMediaId(target.mediaId)
-                    || (instanceId != null && !instanceId.isEmpty()
-                            && !instanceId.equals(targetInst))) {
-                DiagnosticsLog.log("ENGINE", "advance miss: index "
-                        + queueIndex + " holds "
-                        + (target == null ? "(null)" : target.mediaId)
-                        + " expected instance " + instanceId);
-                return false;
-            }
-            s.cancelPendingLoad("timeline advance");
-            s.clearWebEngineMode("native timeline advance");
-            sNativePlaying = true;
+            if (s == null) return false;
+            // The native queue is authoritative. Do not require the target
+            // to already be a resolved MediaItem in ExoPlayer's current
+            // window: timeline entries may intentionally be flute-queue://
+            // placeholders, and rejecting those forced WebView to resolve
+            // and replay the song. Validate identity against the native queue,
+            // then let the service's native resolver prepare the target.
             synchronized (sNativeQueueLock) {
-                sNativeQueueIndex = queueIndex;
-                s.persistNativeQueueLocked(s.getApplicationContext());
+                if (queueIndex < 0 || queueIndex >= sNativeQueue.size()) {
+                    DiagnosticsLog.log("ENGINE", "native bridge advance miss: queue index "
+                            + queueIndex + " outside native queue count="
+                            + sNativeQueue.size());
+                    return false;
+                }
+                JSONObject entry = sNativeQueue.get(queueIndex);
+                if (entry == null || entry.optString("videoId", "").isEmpty()) {
+                    DiagnosticsLog.log("ENGINE", "native bridge advance miss: empty queue entry "
+                            + queueIndex);
+                    return false;
+                }
+                String actualInstance = entry.optString("instanceId", "");
+                if (instanceId != null && !instanceId.isEmpty()
+                        && !instanceId.equals(actualInstance)) {
+                    DiagnosticsLog.log("ENGINE", "native bridge advance miss: instance mismatch at "
+                            + queueIndex);
+                    return false;
+                }
             }
-            s.player.seekTo(queueIndex, 0);
-            s.player.play();
-            s.updateCustomLayout(true);
+            // Main-thread caller (FluteBridge). This path resolves through
+            // FluteStreamResolver/Media3 inside the native service if the
+            // target is not already buffered; no JS resolve-and-play fallback
+            // is needed merely because the timeline item is a placeholder.
+            s.advanceToQueueIndex(queueIndex, step < 0 ? -1 : +1);
             return true;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE", "native bridge advance failed: " + t);
             return false;
         }
     }
@@ -4957,6 +5104,25 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (isNotificationHeartRed() != heartBefore) {
                     refreshHeartNotifications(getApplicationContext());
                 }
+            }
+            // Every native track landing (first play, auto-advance, and seek)
+            // arms the same native prefetch path. The coalescer collapses
+            // duplicate callbacks from the explicit Next and player transition.
+            if (timelineIndex >= 0 && sNativeQueueSynced) {
+                int prefetchFromIndex = timelineIndex;
+                String landedVideoId = mediaItem != null
+                        ? videoIdOf(mediaItem.mediaId) : "";
+                String landedInstanceId = mediaItem != null
+                        ? instanceIdOf(mediaItem.mediaId) : "";
+                synchronized (sNativeQueueLock) {
+                    // ACTION_PLAY can temporarily use a singleton timeline while
+                    // the authoritative queue still has the full playlist. Match
+                    // the landed item to the native queue before choosing neighbours.
+                    int queueMatch = indexOfQueueEntryLocked(
+                            landedVideoId, landedInstanceId);
+                    if (queueMatch >= 0) prefetchFromIndex = queueMatch;
+                }
+                scheduleQueueNeighbourPrefetch(prefetchFromIndex, +1);
             }
             // v1.8.13 (BUG 1): TrackChanged backstop — the service's own
             // transition is the one event that ALWAYS fires when the
@@ -7475,6 +7641,15 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        queuePrefetchGeneration++;
+        if (pendingQueuePrefetch != null) {
+            mainHandler.removeCallbacks(pendingQueuePrefetch);
+            pendingQueuePrefetch = null;
+        }
+        if (sInstance == this) {
+            try { FluteStreamResolver.cancelAllJobs(); }
+            catch (Throwable ignored) {}
+        }
         // Second Mix song has no card/session of its own: with
         // this service gone it would play on unstoppable.
         MixSongPlayer.stopIfActive("playback service destroy");

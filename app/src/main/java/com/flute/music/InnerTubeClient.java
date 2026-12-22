@@ -22,9 +22,12 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -141,6 +144,18 @@ public class InnerTubeClient {
     public void setVisitorData(String v) { visitorData = v == null ? "" : v; }
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    // Prevent every rapid song request from launching another homepage
+    // visitorData fetch when the first fetch is still running/failing.
+    private final AtomicBoolean visitorRefreshInFlight = new AtomicBoolean(false);
+    private volatile long visitorRefreshAttemptAtMs = 0L;
+    private static final long VISITOR_REFRESH_RETRY_MS = 30_000L;
+
+    // Keep handles for direct /player HTTP calls so a superseded Next
+    // request can disconnect its actual socket, not merely interrupt its
+    // waiting Future. Search/artist requests are deliberately not tracked.
+    private final Object playerCallsLock = new Object();
+    private final Map<String, Set<HttpURLConnection>> activePlayerCalls = new HashMap<>();
+
     // Typing cancellation: a newer search/artist/browse request
     // supersedes older in-flight ones; stale results never callback.
     private final AtomicInteger searchGen = new AtomicInteger();
@@ -433,17 +448,76 @@ public class InnerTubeClient {
     private static final ClientDef[] PLAYER_CLIENTS = {ANDROID_VR, IOS};
     private static final ClientDef[] NEXT_CLIENTS = {WEB_REMIX, ANDROID_MUSIC};
 
-    // One-place engine (2026-12-21): NO client cooldown machinery.
-    // RiMusic shape — every resolve tries the player clients in
-    // order, a failure is logged with its exact reason and the
-    // next client (then the engine reports failure) runs in
-    // the same request. A client is never benched for later songs.
+    // Only hard, repeatable rejection states are cooled down. A transient
+    // timeout is NOT cached as a client failure. This avoids spending the
+    // same 2.2s + remaining budget on profiles already returning 400/403 or
+    // LOGIN_REQUIRED for every song on the current network.
+    private static final long PLAYER_CLIENT_COOLDOWN_MS = 120_000L;
+    private static final Map<String, Long> PLAYER_CLIENT_COOLDOWN_UNTIL =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, String> PLAYER_CLIENT_LAST_HARD_VIDEO =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, String> PLAYER_CLIENT_LAST_HARD_CATEGORY =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Long> PLAYER_CLIENT_LAST_HARD_AT =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static boolean isPlayerClientCoolingDown(ClientDef c, long nowMs) {
+        Long until = PLAYER_CLIENT_COOLDOWN_UNTIL.get(c.name);
+        if (until == null) return false;
+        if (until <= nowMs) {
+            PLAYER_CLIENT_COOLDOWN_UNTIL.remove(c.name, until);
+            return false;
+        }
+        return true;
+    }
+
+    private static void noteClientSuccess(ClientDef c) {
+        PLAYER_CLIENT_COOLDOWN_UNTIL.remove(c.name);
+        PLAYER_CLIENT_LAST_HARD_VIDEO.remove(c.name);
+        PLAYER_CLIENT_LAST_HARD_CATEGORY.remove(c.name);
+        PLAYER_CLIENT_LAST_HARD_AT.remove(c.name);
+    }
+
     private static void noteClientFailure(ClientDef c,
                                           String videoId,
                                           String reason) {
-        DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
-                + " failed for \"" + videoId + "\" (" + reason
-                + ") — next client/fallback, no cooldown");
+        String upper = reason == null ? "" : reason.toUpperCase(Locale.ROOT);
+        String category = null;
+        if (upper.contains("LOGIN_REQUIRED") || upper.contains("SIGN IN TO CONFIRM")
+                || upper.contains("BOT")) category = "AUTH_BLOCK";
+        else if (upper.contains("HTTP 400")) category = "HTTP_400";
+        else if (upper.contains("HTTP 403")) category = "HTTP_403";
+
+        if (category != null) {
+            long now = System.currentTimeMillis();
+            String previousVideo = PLAYER_CLIENT_LAST_HARD_VIDEO.get(c.name);
+            String previousCategory = PLAYER_CLIENT_LAST_HARD_CATEGORY.get(c.name);
+            Long previousAt = PLAYER_CLIENT_LAST_HARD_AT.get(c.name);
+            boolean repeatedAcrossSongs = previousVideo != null
+                    && !previousVideo.equals(videoId)
+                    && category.equals(previousCategory)
+                    && previousAt != null
+                    && now - previousAt <= PLAYER_CLIENT_COOLDOWN_MS;
+            PLAYER_CLIENT_LAST_HARD_VIDEO.put(c.name, videoId);
+            PLAYER_CLIENT_LAST_HARD_CATEGORY.put(c.name, category);
+            PLAYER_CLIENT_LAST_HARD_AT.put(c.name, now);
+            if (repeatedAcrossSongs) {
+                PLAYER_CLIENT_COOLDOWN_UNTIL.put(c.name,
+                        now + PLAYER_CLIENT_COOLDOWN_MS);
+                DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                        + " cooldown 120s after repeated " + category
+                        + " across songs (latest=\"" + videoId + "\")");
+            } else {
+                DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                        + " hard rejection on \"" + videoId
+                        + "\" (" + category + "); confirming on another song before cooldown");
+            }
+        } else {
+            DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                    + " failed for \"" + videoId + "\" (" + reason
+                    + ") — transient; no cooldown");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1091,15 +1165,86 @@ public class InnerTubeClient {
                                           String preferClass,
                                           long deadlineMs) {
         long start = System.currentTimeMillis();
-        if (visitorData.isEmpty()) refreshVisitorData();
+        if (visitorData.isEmpty()) {
+            refreshVisitorData();
+            awaitVisitorData(350L);
+        }
+        // PoToken (2026-12-22): web-minted token, bounded 650ms wait.
+        // Ready na ho to bina token aage — token baad ke liye cache.
+        long tokenStart = System.currentTimeMillis();
+        FlutePoTokenResult tokens = visitorData.isEmpty() ? null
+                : FlutePoTokenManager.getTokens(videoId, visitorData, 650L);
+        if (tokens != null) {
+            DiagnosticsLog.log("POTOKEN", "token ready videoId=\"" + videoId
+                    + "\" wait=" + (System.currentTimeMillis() - tokenStart)
+                    + "ms playerLen=" + tokens.getPlayerRequestPoToken().length()
+                    + " streamingLen=" + tokens.getStreamingDataPoToken().length());
+            StringBuilder tokenErr = new StringBuilder();
+            StreamResult withToken = runPlayerLadder(videoId, preferClass,
+                    deadlineMs, start,
+                    tokens.getPlayerRequestPoToken(),
+                    tokens.getStreamingDataPoToken(), true, tokenErr);
+            if (withToken != null) {
+                DiagnosticsLog.log("POTOKEN", "token ACCEPTED via "
+                        + withToken.clientUsed + " videoId=\"" + videoId + "\"");
+                return withToken;
+            }
+            if (Thread.currentThread().isInterrupted()) return null;
+            // Token reject/fail: bina-token retry, fresh bounded budget.
+            // Token wali hard failure par client cooldown NAHI laga
+            // (runPlayerLadder token pass me noteClientFailure nahi
+            // bulata), taaki bimaar legs aur na bigdein. Race me
+            // NewPipe parallel chal raha hai, ye retry use rokta nahi.
+            DiagnosticsLog.log("POTOKEN", "token rejected/failed videoId=\""
+                    + videoId + "\" (" + tokenErr + ") — bina-token retry");
+            StringBuilder retryErr = new StringBuilder();
+            StreamResult retry = runPlayerLadder(videoId, preferClass,
+                    4000L, System.currentTimeMillis(),
+                    poToken, "", false, retryErr);
+            if (retry != null) {
+                DiagnosticsLog.log("POTOKEN", "bina-token retry OK via "
+                        + retry.clientUsed + " videoId=\"" + videoId + "\"");
+                return retry;
+            }
+            DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
+                    + videoId + "\" token: " + tokenErr
+                    + " | bina-token: " + retryErr + " in "
+                    + (System.currentTimeMillis() - start) + "ms");
+            return null;
+        }
+        StringBuilder err = new StringBuilder();
+        StreamResult r = runPlayerLadder(videoId, preferClass, deadlineMs,
+                start, poToken, "", false, err);
+        if (r == null) {
+            DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
+                    + videoId + "\" (" + err + ") in "
+                    + (System.currentTimeMillis() - start) + "ms");
+        }
+        return r;
+    }
+
+    /** ANDROID_VR -> IOS ladder, ek pass. tokenPass=true par cooldown
+     *  bypass hota hai (token hi ilaaj hai, bench client ko bhi mauka
+     *  mile) aur hard failure cooldown me nahi gina jaata. */
+    private StreamResult runPlayerLadder(String videoId, String preferClass,
+                                         long deadlineMs, long start,
+                                         String requestPoToken,
+                                         String streamPoToken,
+                                         boolean tokenPass,
+                                         StringBuilder lastErrOut) {
         ClientDef[] ladder = {ANDROID_VR, IOS};
         String lastErr = "";
         for (int i = 0; i < ladder.length; i++) {
+            if (Thread.currentThread().isInterrupted()) return null;
             ClientDef c = ladder[i];
+            if (!tokenPass && isPlayerClientCoolingDown(c, System.currentTimeMillis())) {
+                lastErr = c.name + ": cooling down after recent hard rejection";
+                DiagnosticsLog.log("ENGINE", "InnerTube " + c.name
+                        + " skipped for \"" + videoId + "\" — client cooldown");
+                continue;
+            }
             long remaining = deadlineMs - (System.currentTimeMillis() - start);
             if (remaining < 250) break;
-            // Reserve a usable slice for the next profile; the
-            // last profile may use all remaining urgent budget.
             long attemptBudgetMs = i < ladder.length - 1
                     ? Math.min(2200, remaining - 800)
                     : remaining;
@@ -1115,28 +1260,27 @@ public class InnerTubeClient {
                 JSONObject contentCtx = new JSONObject();
                 contentCtx.put("contentPlaybackContext", playback);
                 body.put("playbackContext", contentCtx);
-                if (!poToken.isEmpty()) {
+                if (requestPoToken != null && !requestPoToken.isEmpty()) {
                     JSONObject sid = new JSONObject();
-                    sid.put("poToken", poToken);
+                    sid.put("poToken", requestPoToken);
                     body.put("serviceIntegrityDimensions", sid);
                 }
                 JSONObject res = postOnce(HOSTS[2], "player", body, c,
-                        attemptBudgetMs);
+                        attemptBudgetMs, videoId);
                 StreamResult r = parsePlayer(res, c.name, videoId,
                         preferClass == null ? "" : preferClass);
                 r.userAgent = c.userAgent;
+                if (streamPoToken != null && !streamPoToken.isEmpty()) {
+                    appendStreamingPoToken(r, streamPoToken);
+                }
                 boolean playable = r.playabilityStatus == null
                         || r.playabilityStatus.isEmpty()
                         || "OK".equals(r.playabilityStatus);
-                // Fast path accepts only the direct audio shapes
-                // the player is tuned for. Progressive, cipher,
-                // SABR and other-itag answers fail over to the
-                // next client / NewPipe instead of landing a
-                // fragile stream.
                 boolean directAudio = r.url != null && !r.url.isEmpty()
                         && (r.itag == 251 || r.itag == 140)
                         && !r.sabrOnly && !r.cipherOnly;
                 if (playable && directAudio) {
+                    noteClientSuccess(c);
                     return r;
                 }
                 lastErr = c.name + ": " + r.playabilityStatus
@@ -1150,17 +1294,49 @@ public class InnerTubeClient {
                                 ? " unsupported itag " + r.itag : "")
                         + (r.error != null && !r.error.isEmpty()
                                 ? " " + r.error : "");
-                noteClientFailure(c, videoId, lastErr);
+                if (!tokenPass) {
+                    noteClientFailure(c, videoId, lastErr);
+                } else {
+                    DiagnosticsLog.log("POTOKEN", "token leg fail " + lastErr);
+                }
             } catch (Exception e) {
                 lastErr = c.name + ": " + e.getMessage();
-                noteClientFailure(c, videoId, lastErr);
+                if (!tokenPass) {
+                    noteClientFailure(c, videoId, lastErr);
+                } else {
+                    DiagnosticsLog.log("POTOKEN", "token leg fail " + lastErr);
+                }
             }
         }
-        DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
-                + videoId + "\" (" + lastErr + ") in "
-                + (System.currentTimeMillis() - start)
-                + "ms");
+        lastErrOut.append(lastErr);
         return null;
+    }
+
+    /** Streaming-data PoToken direct audio URLs par pot= jodta hai. */
+    private static void appendStreamingPoToken(StreamResult result, String token) {
+        if (result == null || token == null || token.isEmpty()) return;
+        try {
+            String enc = java.net.URLEncoder.encode(token, "UTF-8");
+            if (result.url != null && !result.url.isEmpty() && !result.url.contains("pot="))
+                result.url += (result.url.contains("?") ? "&" : "?") + "pot=" + enc;
+            if (result.alternateUrl != null && !result.alternateUrl.isEmpty()
+                    && !result.alternateUrl.contains("pot="))
+                result.alternateUrl += (result.alternateUrl.contains("?") ? "&" : "?") + "pot=" + enc;
+        } catch (Throwable ignored) {}
+    }
+
+    /** Already-scheduled visitorData refresh ko thoda wait karo. */
+    private void awaitVisitorData(long maxWaitMs) {
+        long until = System.currentTimeMillis() + Math.max(0L, maxWaitMs);
+        while (visitorData.isEmpty() && visitorRefreshInFlight.get()
+                && System.currentTimeMillis() < until) {
+            if (Thread.currentThread().isInterrupted()) return;
+            try { Thread.sleep(20L); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     /** v2.4 RDAMVM Song Radio (RiMusic/Kreate method): POST /next with
@@ -1258,26 +1434,79 @@ public class InnerTubeClient {
         });
     }
 
-    /** Best-effort visitorData fetch (GET music.youtube.com, scrape it). */
+    /** Best-effort visitorData fetch (GET music.youtube.com, scrape it).
+     *  A single guarded refresh is shared by all song requests; otherwise
+     *  every empty visitorData check can create another homepage request. */
     public void refreshVisitorData() {
-        executor.execute(() -> {
-            try {
-                HttpURLConnection conn = (HttpURLConnection)
-                        new URL("https://music.youtube.com/").openConnection();
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setRequestProperty("User-Agent", WEB_REMIX.userAgent);
-                if (conn.getResponseCode() == 200) {
-                    String html = readAll(conn.getInputStream());
-                    Matcher m = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
-                            .matcher(html);
-                    if (m.find()) visitorData = m.group(1);
+        if (!visitorData.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (now - visitorRefreshAttemptAtMs < VISITOR_REFRESH_RETRY_MS) return;
+        if (!visitorRefreshInFlight.compareAndSet(false, true)) return;
+        visitorRefreshAttemptAtMs = now;
+        try {
+            executor.execute(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection)
+                            new URL("https://music.youtube.com/").openConnection();
+                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(READ_TIMEOUT_MS);
+                    conn.setRequestProperty("User-Agent", WEB_REMIX.userAgent);
+                    if (conn.getResponseCode() == 200) {
+                        String html = readAll(conn.getInputStream());
+                        Matcher m = Pattern.compile("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
+                                .matcher(html);
+                        if (m.find()) visitorData = m.group(1);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "visitorData refresh failed", e);
+                } finally {
+                    if (conn != null) conn.disconnect();
+                    visitorRefreshInFlight.set(false);
                 }
-                conn.disconnect();
-            } catch (Exception e) {
-                Log.w(TAG, "visitorData refresh failed", e);
+            });
+        } catch (Throwable t) {
+            visitorRefreshInFlight.set(false);
+            Log.w(TAG, "visitorData refresh could not be scheduled", t);
+        }
+    }
+
+    /** Cancel active /player sockets for a superseded song. */
+    public void cancelPlayerRequests(String videoId) {
+        if (videoId == null || videoId.isEmpty()) return;
+        Set<HttpURLConnection> calls;
+        synchronized (playerCallsLock) {
+            Set<HttpURLConnection> found = activePlayerCalls.remove(videoId);
+            calls = found == null ? null : new HashSet<>(found);
+        }
+        if (calls != null) {
+            for (HttpURLConnection call : calls) {
+                try { call.disconnect(); } catch (Throwable ignored) {}
             }
-        });
+        }
+    }
+
+    private void registerPlayerCall(String videoId, HttpURLConnection call) {
+        if (videoId == null || videoId.isEmpty()) return;
+        synchronized (playerCallsLock) {
+            Set<HttpURLConnection> calls = activePlayerCalls.get(videoId);
+            if (calls == null) {
+                calls = new HashSet<>();
+                activePlayerCalls.put(videoId, calls);
+            }
+            calls.add(call);
+        }
+    }
+
+    private void unregisterPlayerCall(String videoId, HttpURLConnection call) {
+        if (videoId == null || videoId.isEmpty()) return;
+        synchronized (playerCallsLock) {
+            Set<HttpURLConnection> calls = activePlayerCalls.get(videoId);
+            if (calls != null) {
+                calls.remove(call);
+                if (calls.isEmpty()) activePlayerCalls.remove(videoId);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1325,6 +1554,12 @@ public class InnerTubeClient {
      *  return a 200 with an unusable payload and hide the real host). */
     private JSONObject postOnce(String host, String endpoint, JSONObject body,
                                 ClientDef c, long deadlineMs) throws Exception {
+        return postOnce(host, endpoint, body, c, deadlineMs, null);
+    }
+
+    private JSONObject postOnce(String host, String endpoint, JSONObject body,
+                                ClientDef c, long deadlineMs,
+                                String playerVideoId) throws Exception {
         long remaining = deadlineMs;
         if (remaining <= 0) throw new Exception("deadline " + deadlineMs + "ms exceeded");
         final long deadlineAbsMs = System.currentTimeMillis() + remaining;
@@ -1333,6 +1568,12 @@ public class InnerTubeClient {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            if (playerVideoId != null) {
+                registerPlayerCall(playerVideoId, conn);
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("player request superseded");
+                }
+            }
             conn.setConnectTimeout((int) Math.min(CONNECT_TIMEOUT_MS, remaining));
             conn.setReadTimeout((int) Math.min(READ_TIMEOUT_MS, remaining));
             conn.setRequestMethod("POST");
@@ -1378,7 +1619,10 @@ public class InnerTubeClient {
             return new JSONObject(readAll(conn.getInputStream(),
                     deadlineAbsMs));
         } finally {
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
+                conn.disconnect();
+            }
         }
     }
 

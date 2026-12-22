@@ -75,6 +75,9 @@ public class FluteBridge {
     FluteBridge(MainActivity activity) {
         this.activityRef = new WeakReference<>(activity);
         this.appContext = activity.getApplicationContext();
+        // PoToken (2026-12-22): sirf context save hota hai, hidden
+        // WebView pehli player request par banta hai.
+        FlutePoTokenManager.initialize(this.appContext);
         // v1.8.15 (BUG 3): a download that outlived the process left
         // no receiver behind — recover it (see
         // recoverPendingUpdateDownload).
@@ -1560,7 +1563,7 @@ public class FluteBridge {
             boolean ok = false;
             try {
                 if (System.currentTimeMillis() - advanceRequestedAtMs <= 1100) {
-                    ok = FlutePlaybackService.seekToQueueIndexIfQueued(queueIndex, instanceId);
+                    ok = FlutePlaybackService.seekToQueueIndexIfQueued(queueIndex, instanceId, +1);
                 } else {
                     DiagnosticsLog.log("ENGINE", "advanceNativeNext answer too late (>1.1s main-thread queue) — not seeking, web fallback owns it");
                 }
@@ -1608,7 +1611,7 @@ public class FluteBridge {
             boolean ok = false;
             try {
                 if (System.currentTimeMillis() - advanceRequestedAtMs <= 1100) {
-                    ok = FlutePlaybackService.seekToQueueIndexIfQueued(queueIndex, instanceId);
+                    ok = FlutePlaybackService.seekToQueueIndexIfQueued(queueIndex, instanceId, -1);
                 } else {
                     DiagnosticsLog.log("ENGINE", "advanceNativePrev answer too late (>1.1s main-thread queue) — not seeking, web fallback owns it");
                 }

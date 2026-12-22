@@ -457,7 +457,7 @@ public final class MixSongPlayer {
             return;
         }
         final FluteStreamResolver.Cache.Entry agedFallback = FluteStreamResolver.Cache.peek(videoId);
-        FluteStreamResolver.extractAudio(videoId, result -> {
+        FluteStreamResolver.extractAudioProtected(videoId, result -> {
             // Cache a good URL even if this mix was stopped or
             // replaced meanwhile — the main queue may use it. Only
             // playback is generation-guarded.
@@ -485,7 +485,7 @@ public final class MixSongPlayer {
                     && !result.error.isEmpty()
                     ? result.error : "could not extract stream";
             failLocked(gen, err);
-        }, true);
+        });
     }
 
     /** UA the current second-song URL was fetched with; read by
@@ -582,7 +582,7 @@ public final class MixSongPlayer {
             return true;
         }
         stopItemLocked();
-        FluteStreamResolver.extractAudio(videoId, result -> {
+        FluteStreamResolver.extractAudioProtected(videoId, result -> {
             if (gen != generation.get() || !active) return;
             if (result != null && result.url != null && !result.url.isEmpty()) {
                 FluteStreamResolver.Cache.putResult(videoId, result);
@@ -595,7 +595,7 @@ public final class MixSongPlayer {
             }
             failLocked(gen, "mix stream error " + error.errorCode
                     + ": retry extraction failed");
-        }, true);
+        });
         return true;
     }
 

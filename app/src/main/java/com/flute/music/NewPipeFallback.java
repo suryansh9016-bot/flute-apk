@@ -15,6 +15,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -23,8 +24,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Real NewPipeExtractor v0.27.1 fallback (restored 2026-12-21).
@@ -39,8 +42,49 @@ final class NewPipeFallback {
     static final String USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
     private static volatile boolean initialized = false;
+    private static final ThreadLocal<String> ACTIVE_VIDEO_ID = new ThreadLocal<>();
+    private static final Object ACTIVE_LOCK = new Object();
+    private static final Map<String, Set<HttpURLConnection>> ACTIVE_CALLS = new HashMap<>();
 
     private NewPipeFallback() {}
+
+    /** Disconnect active NewPipe downloader sockets for a superseded song. */
+    static void cancel(String videoId) {
+        if (videoId == null || videoId.isEmpty()) return;
+        Set<HttpURLConnection> calls;
+        synchronized (ACTIVE_LOCK) {
+            Set<HttpURLConnection> found = ACTIVE_CALLS.remove(videoId);
+            calls = found == null ? null : new HashSet<>(found);
+        }
+        if (calls != null) {
+            for (HttpURLConnection call : calls) {
+                try { call.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void register(String videoId, HttpURLConnection conn) {
+        if (videoId == null || videoId.isEmpty()) return;
+        synchronized (ACTIVE_LOCK) {
+            Set<HttpURLConnection> calls = ACTIVE_CALLS.get(videoId);
+            if (calls == null) {
+                calls = new HashSet<>();
+                ACTIVE_CALLS.put(videoId, calls);
+            }
+            calls.add(conn);
+        }
+    }
+
+    private static void unregister(String videoId, HttpURLConnection conn) {
+        if (videoId == null || videoId.isEmpty()) return;
+        synchronized (ACTIVE_LOCK) {
+            Set<HttpURLConnection> calls = ACTIVE_CALLS.get(videoId);
+            if (calls != null) {
+                calls.remove(conn);
+                if (calls.isEmpty()) ACTIVE_CALLS.remove(videoId);
+            }
+        }
+    }
 
     private static synchronized boolean init() {
         if (initialized) return true;
@@ -58,6 +102,7 @@ final class NewPipeFallback {
     static FluteStreamResolver.AudioResult extract(String videoId, String preferClass) {
         FluteStreamResolver.AudioResult out = new FluteStreamResolver.AudioResult();
         long started = System.currentTimeMillis();
+        ACTIVE_VIDEO_ID.set(videoId);
         try {
             if (!init()) {
                 out.error = "NewPipeExtractor not initialized";
@@ -151,6 +196,8 @@ final class NewPipeFallback {
                     + videoId + "\": " + out.error);
             Log.w(TAG, "extract " + videoId + " failed", e);
             return out;
+        } finally {
+            ACTIVE_VIDEO_ID.remove();
         }
     }
 
@@ -185,12 +232,20 @@ final class NewPipeFallback {
 
     private static class FluteDownloader extends Downloader {
         @Override public Response execute(Request request) throws IOException {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("NewPipe request superseded");
+            }
+            final String videoId = ACTIVE_VIDEO_ID.get();
             String method = "GET";
             try { if (request.httpMethod() != null) method = request.httpMethod(); }
             catch (Throwable ignored) {}
             HttpURLConnection conn = null;
             try {
                 conn = (HttpURLConnection) new URL(request.url()).openConnection();
+                register(videoId, conn);
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("NewPipe request superseded");
+                }
                 conn.setConnectTimeout(6000);
                 conn.setReadTimeout(8000);
                 conn.setRequestMethod(method);
@@ -219,7 +274,10 @@ final class NewPipeFallback {
                 return new Response(code, message == null ? "" : message, respHeaders, body,
                         conn.getURL().toString());
             } finally {
-                if (conn != null) conn.disconnect();
+                if (conn != null) {
+                    unregister(videoId, conn);
+                    conn.disconnect();
+                }
             }
         }
 

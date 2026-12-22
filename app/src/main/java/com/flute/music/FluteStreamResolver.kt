@@ -1,5 +1,6 @@
 package com.flute.music
 
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
@@ -58,7 +59,7 @@ object FluteStreamResolver {
     @Volatile private var innerTubeBothFailedAtMs = 0L
     @Volatile private var innerTubeOkAtMs = 0L
 
-    private class InFlight(val videoId: String, val urgent: Boolean) {
+    private class InFlight(val videoId: String, @Volatile var urgent: Boolean, val protectedJob: Boolean = false) {
         val waiters = ArrayList<AudioCallback>()
         @Volatile var future: Future<*>? = null
         @Volatile var done = false
@@ -253,8 +254,17 @@ object FluteStreamResolver {
     fun extractAudio(videoId: String?, cb: AudioCallback?) =
         extractAudio(videoId, cb, true)
 
+    /** Mix second-song extraction: a main-track tap must not cancel it. */
     @JvmStatic
-    fun extractAudio(videoId: String?, cb: AudioCallback?, urgent: Boolean) {
+    fun extractAudioProtected(videoId: String?, cb: AudioCallback?) =
+        extractAudioInternal(videoId, cb, true, true)
+
+    @JvmStatic
+    fun extractAudio(videoId: String?, cb: AudioCallback?, urgent: Boolean) =
+        extractAudioInternal(videoId, cb, urgent, false)
+
+    private fun extractAudioInternal(videoId: String?, cb: AudioCallback?,
+                                     urgent: Boolean, protectedJob: Boolean) {
         if (cb == null) return
         if (videoId.isNullOrEmpty()) {
             val failed = AudioResult().apply { error = "no video id" }
@@ -262,33 +272,70 @@ object FluteStreamResolver {
             return
         }
         init()
-        if (urgent) cancelQueuedBackgroundExcept(videoId)
+        if (urgent) cancelStaleRequestsExcept(videoId)
 
-        val mine = InFlight(videoId, urgent)
+        val mine = InFlight(videoId, urgent, protectedJob)
         synchronized(mine) { mine.waiters.add(cb) }
         val existing = inFlight.putIfAbsent(videoId, mine)
         if (existing != null) {
-            val doneResult: AudioResult?
+            var doneResult: AudioResult? = null
+            var promoted: InFlight? = null
             synchronized(existing) {
-                doneResult = if (existing.done) existing.result else null
-                if (!existing.done) existing.waiters.add(cb)
+                if (existing.done) {
+                    doneResult = existing.result
+                } else if (urgent && !existing.urgent) {
+                    // A user tapped Next while this song was only being
+                    // prefetched. Replace the background job with an urgent
+                    // InnerTube/NewPipe race and carry every waiter forward.
+                    val urgentHolder = InFlight(videoId, true, existing.protectedJob || protectedJob)
+                    urgentHolder.waiters.addAll(existing.waiters)
+                    urgentHolder.waiters.add(cb)
+                    if (inFlight.replace(videoId, existing, urgentHolder)) {
+                        existing.done = true
+                        existing.result = AudioResult().apply {
+                            error = "background extraction promoted to urgent"
+                        }
+                        existing.waiters.clear()
+                        existing.future?.cancel(true)
+                        // The old background InnerTube call may be inside a
+                        // blocking socket read; close that socket before the
+                        // urgent replacement starts.
+                        try { client.cancelPlayerRequests(videoId) } catch (_: Throwable) {}
+                        try { NewPipeFallback.cancel(videoId) } catch (_: Throwable) {}
+                        promoted = urgentHolder
+                    } else {
+                        existing.waiters.add(cb)
+                    }
+                } else {
+                    existing.waiters.add(cb)
+                }
             }
-            if (doneResult != null) {
-                mainHandler.post { try { cb.onResult(doneResult) } catch (_: Throwable) {} }
+            if (promoted != null) {
+                startHolder(promoted!!)
+            } else if (doneResult != null) {
+                mainHandler.post { try { cb.onResult(doneResult!!) } catch (_: Throwable) {} }
             }
             return
         }
+        startHolder(mine)
+    }
 
+    private fun startHolder(holder: InFlight) {
         val task = Runnable {
+            if (holder.done) return@Runnable
             val started = System.currentTimeMillis()
             val out = try {
-                resolve(videoId, urgent, started)
+                resolve(holder.videoId, holder.urgent, started)
             } catch (t: Throwable) {
                 AudioResult().apply { error = t.message ?: "resolve failed" }
             }
-            finish(mine, out)
+            finish(holder, out)
         }
-        mine.future = (if (urgent) urgentExecutor else backgroundExecutor).submit(task)
+        val future = (if (holder.urgent) urgentExecutor else backgroundExecutor)
+            .submit(task)
+        holder.future = future
+        // Promotion can race the first submit before `future` is stored.
+        if (holder.done) future.cancel(true)
     }
 
     private fun innerTubeDeadlineMs(): Long {
@@ -305,13 +352,13 @@ object FluteStreamResolver {
     private fun innerTubeAudio(videoId: String, prefer: String,
                                urgent: Boolean, started: Long): AudioResult? {
         val fast = client.getStreamFastSync(videoId, prefer, innerTubeDeadlineMs())
-        if (fast == null || fast.url.isNullOrEmpty()) {
+        if (fast == null || !isPlayableUrl(fast.url)) {
             innerTubeBothFailedAtMs = System.currentTimeMillis()
             return null
         }
         innerTubeOkAtMs = System.currentTimeMillis()
         val out = AudioResult()
-        out.url = fast.url
+        out.url = fast.url ?: ""
         out.bitrate = fast.bitrate
         out.mimeType = fast.mimeType ?: ""
         out.formatName = if (out.mimeType.contains("opus")) "WebM Opus" else "M4A"
@@ -339,6 +386,21 @@ object FluteStreamResolver {
         return out
     }
 
+    /** Reject fast-but-unusable results before they can win the race/cache. */
+    private fun isPlayableUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            val uri = Uri.parse(url)
+            (uri.scheme == "https" || uri.scheme == "http") &&
+                !uri.host.isNullOrBlank()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isPlayableResult(result: AudioResult?): Boolean =
+        result != null && isPlayableUrl(result.url)
+
     private fun resolve(videoId: String, urgent: Boolean, started: Long): AudioResult {
         val opusFailed = isFormatDeadForVideo(videoId, FORMAT_OPUS)
         val m4aFailed = isFormatDeadForVideo(videoId, FORMAT_M4A)
@@ -355,13 +417,13 @@ object FluteStreamResolver {
             // lagta hai, isliye prefetch bhi jaldi NewPipe par
             // pahunchta hai jab InnerTube bimaar ho.
             val fast = innerTubeAudio(videoId, prefer, false, started)
-            if (fast != null) {
-                noteChosenFormat(videoId, fast.formatClass)
+            if (isPlayableResult(fast)) {
+                noteChosenFormat(videoId, fast!!.formatClass)
                 stashAlternate(videoId, fast)
                 return fast
             }
             val np = NewPipeFallback.extract(videoId, prefer)
-            if (np.url.isNotEmpty()) {
+            if (isPlayableResult(np)) {
                 noteChosenFormat(videoId, np.formatClass)
                 stashAlternate(videoId, np)
                 return np
@@ -370,48 +432,58 @@ object FluteStreamResolver {
                 error = np.error.ifEmpty { "InnerTube + NewPipeExtractor failed" }
             }
         }
-        // Urgent (tap/Next/retry) RACE (2026-12-21): pehle
-        // InnerTube ke poore fail hone ka intezaar hota tha
-        // (deadline 4s tak), tab NewPipe shuru hota tha — yahi
-        // der thi. Ab dono saath daudte hain, pehla success
-        // jeet-ta hai. Lifecycle: winner milte hi wait khatam;
-        // loser ka HTTP apne aap khatam hota hai aur result
-        // phenk diya jata hai (stash/format sirf winner ka);
-        // dono fail to NewPipe ka asli error surface hota hai;
-        // RACE_WAIT_MS ke baad wait chhod kar error (iframe).
+        // Urgent (tap/Next/retry): start InnerTube and NewPipe together;
+        // the first successful stream wins. Stop waiting immediately on
+        // success and cancel the unfinished leg. If neither succeeds within
+        // RACE_WAIT_MS, return an extraction error for the caller to handle.
         val service = ExecutorCompletionService<AudioResult?>(raceExecutor)
-        service.submit(Callable<AudioResult?> {
+        val legs = ArrayList<Future<AudioResult?>>(2)
+        legs.add(service.submit(Callable<AudioResult?> {
             try { innerTubeAudio(videoId, prefer, true, started) }
             catch (_: Throwable) { null }
-        })
-        service.submit(Callable<AudioResult?> {
+        }))
+        legs.add(service.submit(Callable<AudioResult?> {
             try { NewPipeFallback.extract(videoId, prefer) }
             catch (_: Throwable) { null }
-        })
+        }))
         var lastError = ""
-        var remainingLegs = 2
+        var remainingLegs = legs.size
         val waitDeadline = System.currentTimeMillis() + RACE_WAIT_MS
-        while (remainingLegs > 0) {
-            val waitMs = waitDeadline - System.currentTimeMillis()
-            if (waitMs <= 0) break
-            val done = try {
-                service.poll(waitMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                break
-            } ?: break
-            remainingLegs--
-            val result = try { done.get() } catch (_: Throwable) { null }
-            if (result != null && result.url.isNotEmpty()) {
-                noteChosenFormat(videoId, result.formatClass)
-                stashAlternate(videoId, result)
-                DiagnosticsLog.log("ENGINE",
-                    "race winner ${result.source} \"$videoId\" in " +
-                    "${System.currentTimeMillis() - started}ms")
-                return result
+        try {
+            while (remainingLegs > 0) {
+                val waitMs = waitDeadline - System.currentTimeMillis()
+                if (waitMs <= 0) break
+                val done = try {
+                    service.poll(waitMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                } ?: break
+                remainingLegs--
+                val result = try { done.get() } catch (_: Throwable) { null }
+                if (isPlayableResult(result)) {
+                    noteChosenFormat(videoId, result!!.formatClass)
+                    stashAlternate(videoId, result)
+                    DiagnosticsLog.log("ENGINE",
+                        "race winner ${result.source} \"$videoId\" in " +
+                        "${System.currentTimeMillis() - started}ms")
+                    return result
+                }
+                if (result != null && result.error.isNotEmpty()) {
+                    lastError = result.error
+                }
             }
-            if (result != null && result.error.isNotEmpty()) {
-                lastError = result.error
+        } finally {
+            // The losing leg must not keep doing extraction after a winner
+            // (or the deadline) has decided this request. Interrupt the worker
+            // and disconnect the tracked backend socket where available.
+            if (!legs[0].isDone) {
+                legs[0].cancel(true)
+                try { client.cancelPlayerRequests(videoId) } catch (_: Throwable) {}
+            }
+            if (!legs[1].isDone) {
+                legs[1].cancel(true)
+                try { NewPipeFallback.cancel(videoId) } catch (_: Throwable) {}
             }
         }
         return AudioResult().apply {
@@ -434,17 +506,85 @@ object FluteStreamResolver {
         }
     }
 
-    /** Latest-track-wins for queued work. Running HTTP calls are
-     *  short direct /player requests and finish on their own lane;
-     *  queued skipped songs are cancelled before they start. */
-    private fun cancelQueuedBackgroundExcept(activeVideoId: String) {
+    /** Service teardown: cancel all extraction jobs owned by the old service.
+     *  The resolver singleton remains reusable after Android recreates service. */
+    @JvmStatic
+    fun cancelAllJobs() {
+        cancelJobs(includeUrgent = true)
+    }
+
+    /** Compatibility helper for callers that only want to stop prefetch work. */
+    @JvmStatic
+    fun cancelBackgroundJobs() {
+        cancelJobs(includeUrgent = false)
+    }
+
+    private fun cancelJobs(includeUrgent: Boolean) {
         for ((id, holder) in inFlight) {
-            if (id == activeVideoId || holder.urgent || holder.done) continue
-            val f = holder.future ?: continue
-            if (f.cancel(false)) {
+            if (!includeUrgent && holder.urgent) continue
+            var future: Future<*>? = null
+            var shouldCancel = false
+            var waiters: List<AudioCallback> = emptyList()
+            synchronized(holder) {
+                if (!holder.done && (includeUrgent || !holder.urgent)) {
+                    holder.done = true
+                    holder.result = AudioResult().apply { error = "service destroyed" }
+                    waiters = ArrayList(holder.waiters)
+                    holder.waiters.clear()
+                    future = holder.future
+                    shouldCancel = true
+                }
+            }
+            if (shouldCancel) {
+                inFlight.remove(id, holder)
+                try { future?.cancel(true) } catch (_: Throwable) {}
+                try { client.cancelPlayerRequests(id) } catch (_: Throwable) {}
+                try { NewPipeFallback.cancel(id) } catch (_: Throwable) {}
+                val canceled = AudioResult().apply { error = "service destroyed" }
+                mainHandler.post {
+                    for (waiter in waiters) {
+                        try { waiter.onResult(canceled) } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+    }
+
+    /** Latest user selection wins. Cancel stale prefetch AND stale urgent
+     *  extraction jobs, then disconnect their active InnerTube sockets. This
+     *  keeps a 5-skip burst from leaving old /player requests ahead of the
+     *  final selected song. NewPipe interruption is best-effort; its worker
+     *  runs on the independent race executor and cannot block the urgent lane. */
+    private fun cancelStaleRequestsExcept(activeVideoId: String) {
+        for ((id, holder) in inFlight) {
+            if (id == activeVideoId || holder.protectedJob) continue
+            var shouldCancel = false
+            var future: Future<*>? = null
+            var waiters: List<AudioCallback> = emptyList()
+            synchronized(holder) {
+                if (!holder.done) {
+                    holder.done = true
+                    val canceled = AudioResult().apply { error = "superseded by newer selection" }
+                    holder.result = canceled
+                    waiters = ArrayList(holder.waiters)
+                    holder.waiters.clear()
+                    future = holder.future
+                    shouldCancel = true
+                }
+            }
+            if (shouldCancel) {
+                inFlight.remove(id, holder)
+                try { future?.cancel(true) } catch (_: Throwable) {}
+                try { client.cancelPlayerRequests(id) } catch (_: Throwable) {}
+                try { NewPipeFallback.cancel(id) } catch (_: Throwable) {}
+                val canceled = AudioResult().apply { error = "superseded by newer selection" }
+                mainHandler.post {
+                    for (waiter in waiters) {
+                        try { waiter.onResult(canceled) } catch (_: Throwable) {}
+                    }
+                }
                 DiagnosticsLog.log("ENGINE",
-                    "canceled stale extraction for $id (active=$activeVideoId)")
-                finish(holder, AudioResult().apply { error = "stale skip" })
+                    "canceled stale extraction for $id (active=$activeVideoId, urgent=${holder.urgent})")
             }
         }
     }
@@ -488,8 +628,8 @@ object FluteStreamResolver {
                 ageMs(nowMs) > PREFETCH_M4A_STALE_MS
         }
 
-        private val entries = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>) =
+        private val entries = object : LinkedHashMap<String, FluteStreamResolver.Cache.Entry>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FluteStreamResolver.Cache.Entry>) =
                 size > MAX_ENTRIES
         }
 
