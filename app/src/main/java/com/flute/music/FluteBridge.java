@@ -155,6 +155,23 @@ public class FluteBridge {
      * log. Called from JS on a background thread — the ring buffer is
      * synchronized, so this is safe there.
      */
+    /** Splash overlay (2026-12-23): web calls this after its
+     *  first painted frame (double rAF post-mount) so the native
+     *  logo overlay hides the instant Home/skeleton is on
+     *  screen — no black gap, no artificial hold. Capability-
+     *  checked web-side; old APKs simply don't have the method,
+     *  old web never calls it (native fallbacks cover both). */
+    @JavascriptInterface
+    public void splashDone() {
+        try {
+            MainActivity a = activityRef.get();
+            if (a != null) {
+                mainHandler.post(() -> a.hideSplash("web-first-paint"));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     @JavascriptInterface
     public String getNativeDiagnostics() {
         try {

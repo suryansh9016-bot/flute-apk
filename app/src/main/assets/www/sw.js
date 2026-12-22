@@ -41,20 +41,36 @@ self.addEventListener('fetch', (e) => {
     e.request.destination === 'image' ||
     /\.(png|jpe?g|webp|avif|gif|svg|ico)$/i.test(url.pathname);
 
-  // Navigations: network first so a new deploy shows up, cache as fallback.
+  // Navigations: network first so a new deploy shows up, cache as
+  // fallback — but bounded (2026-12-23, "splash ke bad black screen
+  // long time"): unbounded network-first meant every cold launch
+  // sat on black for the full Pages round-trip even with the whole
+  // shell already cached, and on slow 4G that wait was seconds.
+  // Now the network gets 1800ms; if it has not answered and a
+  // cached shell exists, the cached shell paints immediately and
+  // the network copy still updates the cache in the background
+  // (next launch gets the new deploy; version.json updater check
+  // is network-fresh either way). No cache (first launch) waits
+  // for the network exactly as before.
   if (e.request.mode === 'navigate') {
-    e.respondWith(
-      fetch(e.request).then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put('./index.html', copy)).catch(() => {});
-        }
-        return res;
-      }).catch(async () =>
-        (await caches.match('./index.html', { ignoreSearch: true }))
-        || (await caches.match('./', { ignoreSearch: true }))
-        || new Response('<!doctype html><title>Flute</title><body style="background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h1>You\'re offline</h1><p style="color:#9ca3af">Connect to the internet and reopen Flute.</p></div></body>', { headers: { 'Content-Type': 'text/html' } }))
-    );
+    const network = fetch(e.request).then((res) => {
+      if (res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE_NAME).then((c) => c.put('./index.html', copy)).catch(() => {});
+      }
+      return res;
+    });
+    e.waitUntil(network.catch(() => {}));
+    e.respondWith((async () => {
+      const cached = (await caches.match('./index.html', { ignoreSearch: true }))
+        || (await caches.match('./', { ignoreSearch: true }));
+      if (!cached) {
+        return network.catch(() =>
+          new Response('<!doctype html><title>Flute</title><body style="background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h1>You\'re offline</h1><p style="color:#9ca3af">Connect to the internet and reopen Flute.</p></div></body>', { headers: { 'Content-Type': 'text/html' } }));
+      }
+      const timeout = new Promise((resolve) => setTimeout(() => resolve(cached), 1800));
+      return Promise.race([network.catch(() => cached), timeout]);
+    })());
     return;
   }
 

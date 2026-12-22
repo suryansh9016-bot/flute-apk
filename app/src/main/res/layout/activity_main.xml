@@ -11,4 +11,22 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Splash overlay (2026-12-23): same art as the window-background
+         splash, as a real view over the WebView. The window splash
+         dies at the first frame (this black layout), leaving a long
+         empty black screen while the web shell loads; this overlay
+         keeps the logo up until the web signals first paint
+         (FluteNative.splashDone), then MainActivity hides it.
+         Bounded fallbacks in MainActivity (onPageFinished+600ms,
+         offline/error, 8s hard cap) so it can never stick.
+         clickable=true so taps during load don't fall through to a
+         half-painted page. -->
+    <View
+        android:id="@+id/splash_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/splash_background"
+        android:clickable="true"
+        android:focusable="true" />
+
 </FrameLayout>

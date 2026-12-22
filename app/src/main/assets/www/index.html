@@ -25,14 +25,25 @@
     <link rel="icon" type="image/svg+xml" href="/flute/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Boot fix (2026-12-23): font CSS was render-blocking — on slow
+         4G the whole first paint waited for fonts.googleapis.com.
+         Load it async; system font shows first, Inter swaps in. -->
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"></noscript>
+    <!-- Boot splash (2026-12-23): inline, zero extra requests. #root
+         used to be empty, so until the 1.6MB JS bundle parsed and
+         React mounted the screen was plain black ("splash ke bad
+         black screen long time"). This paints with the HTML itself;
+         React's first render replaces it. Same white-note art as
+         favicon.svg. -->
+    <style>html,body{background:#000;margin:0}#flute-boot{position:fixed;inset:0;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}#flute-boot span{color:#fff;font:600 22px system-ui,sans-serif;letter-spacing:.5px}</style>
     
     <!-- Google Identity Services for Sign-In -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>
-    <script type="module" crossorigin src="/flute/assets/index-aQWqwYA1.js"></script>
-    <link rel="stylesheet" crossorigin href="/flute/assets/index-BA_Dervw.css">
+    <script type="module" crossorigin src="/flute/assets/index-Dwci4DxR.js"></script>
+    <link rel="stylesheet" crossorigin href="/flute/assets/index-BV323_dM.css">
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div id="flute-boot"><svg width="96" height="96" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg"><g fill="#FFFFFF"><ellipse cx="62" cy="130" rx="13" ry="10" transform="rotate(-15 62 130)"/><ellipse cx="118" cy="120" rx="13" ry="10" transform="rotate(-15 118 120)"/><rect x="71" y="58" width="5" height="74"/><rect x="127" y="48" width="5" height="74"/><polygon points="71,58 132,48 132,62 71,72"/></g></svg><span>Flute</span></div></div>
   </body>
 </html>

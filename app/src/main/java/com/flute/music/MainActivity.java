@@ -104,6 +104,33 @@ public class MainActivity extends Activity {
     private View offlineView;
     private boolean offlineShown = false;
 
+    /** Splash overlay (2026-12-23, user: "splash screen ke bad ek
+     *  aur black screen ati h jo long time Tak rahti h"): the
+     *  window-background splash only lives until the first frame,
+     *  and the first frame is this activity's opaque black layout
+     *  + an empty WebView — so the logo vanished instantly and
+     *  pure black sat there until the web shell downloaded,
+     *  parsed (1.6MB JS) and React painted Home. The overlay is
+     *  the same splash_background drawable as a real view over
+     *  the WebView, so splash -> logo -> Home is one continuous
+     *  screen with no black gap and NO artificial hold: it hides
+     *  the moment the web signals first paint (bridge
+     *  splashDone), with bounded fallbacks so it can never stick:
+     *  ON at cold launch (layout default visible) and on
+     *  renderer-gone reload; clear-on-success = web splashDone;
+     *  clear-on-failure = offline screen shown / main-frame
+     *  error; expiry = onPageFinished+600ms (old web without the
+     *  signal) and a hard 8s cap from arming; reader =
+     *  hideSplash() only, idempotent; proof-clear = Diagnostics
+     *  "splash hide reason=... after Xms" line. In-app reloads
+     *  (reconnect, retry) do NOT reshow it — a painted page is
+     *  already on screen then. */
+    private View splashOverlay;
+    private long splashArmedAtMs = 0;
+    private final Handler splashHandler = new Handler(Looper.getMainLooper());
+    private final Runnable splashHardCap =
+            () -> hideSplash("hard-cap-8s");
+
     /** v1.7: Spotify imports queued until the web page is ready.
      *  A share / CSV intent can arrive before the site has loaded (or
      *  while it is still loading after a cold start); the web app's
@@ -473,8 +500,51 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Arm the splash overlay hard cap. Called at cold launch
+     *  (overlay already visible from the layout) and when the
+     *  renderer dies and the site reloads from black. */
+    private void armSplashOverlay() {
+        splashArmedAtMs = System.currentTimeMillis();
+        splashHandler.removeCallbacks(splashHardCap);
+        splashHandler.postDelayed(splashHardCap, 8000);
+    }
+
+    /** Hide the splash overlay exactly once per arming. Reasons:
+     *  web-first-paint (bridge splashDone, the normal path),
+     *  page-finished (old web without the signal), offline/error
+     *  (offline screen takes over), hard-cap-8s (never stick). */
+    void hideSplash(String reason) {
+        splashHandler.removeCallbacks(splashHardCap);
+        final View overlay = splashOverlay;
+        if (overlay == null || overlay.getVisibility() != View.VISIBLE) return;
+        DiagnosticsLog.log("WEB", "splash hide reason=" + reason
+                + " after " + (System.currentTimeMillis() - splashArmedAtMs)
+                + "ms");
+        // Short fade only — no hold. GONE at the end so it can
+        // never eat a tap on the painted page.
+        overlay.animate().alpha(0f).setDuration(150)
+                .withEndAction(() -> {
+                    overlay.setVisibility(View.GONE);
+                    overlay.setAlpha(1f);
+                }).start();
+    }
+
+    /** Renderer died: the WebView is black again, so the logo
+     *  comes back while the site reloads (bounded by the cap). */
+    private void reshowSplashOverlay() {
+        if (splashOverlay != null) {
+            splashOverlay.animate().cancel();
+            splashOverlay.setAlpha(1f);
+            splashOverlay.setVisibility(View.VISIBLE);
+        }
+        armSplashOverlay();
+    }
+
     private void showOfflineView() {
         offlineShown = true;
+        // The offline screen replaces the splash — never stack
+        // the logo over its Retry buttons.
+        hideSplash("offline-screen");
         try {
             if (offlineView != null) offlineView.setVisibility(View.VISIBLE);
         } catch (Exception ignored) {
@@ -549,6 +619,11 @@ public class MainActivity extends Activity {
         ensureNotificationPermission();
 
         webView = findViewById(R.id.webview);
+        // Splash overlay is visible from the layout (cold launch);
+        // arm its 8s hard cap now. Hides on web first-paint
+        // signal, page-finished fallback, or offline screen.
+        splashOverlay = findViewById(R.id.splash_overlay);
+        armSplashOverlay();
 
         // v1.7.5: offline screen overlay (Retry / Use offline copy).
         setupOfflineView();
@@ -731,6 +806,12 @@ public class MainActivity extends Activity {
                         || url.startsWith(SITE_URL + "index.html")
                         || url.equals(FALLBACK_URL));
                 if (!appPage || mainFrameLoadFailed) return;
+                // Splash fallback for web builds without the
+                // first-paint signal: page finished + 600ms.
+                // New web hides it earlier via splashDone; this
+                // post is then a no-op (already GONE).
+                splashHandler.postDelayed(
+                        () -> hideSplash("page-finished"), 600);
                 // v1.7: a share / CSV intent that arrived while the app
                 // was cold is queued until the page — and its
                 // __fluteImport* handlers — actually exists.
@@ -875,6 +956,8 @@ public class MainActivity extends Activity {
                 DiagnosticsLog.log("WEB", "WebView renderer gone (crashed="
                         + detail.didCrash() + ") — reloading site");
                 pageReady = false;
+                // Black WebView again — logo back while it reloads.
+                reshowSplashOverlay();
                 loadSite();
                 return true;
             }
@@ -1589,6 +1672,7 @@ public class MainActivity extends Activity {
         }
         try {
             retryHandler.removeCallbacksAndMessages(null);
+            splashHandler.removeCallbacksAndMessages(null);
         } catch (Throwable ignored) {
         }
         try {
