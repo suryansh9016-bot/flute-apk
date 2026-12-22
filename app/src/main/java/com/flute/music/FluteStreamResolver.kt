@@ -464,7 +464,7 @@ object FluteStreamResolver {
                     noteChosenFormat(videoId, fast!!.formatClass)
                     stashAlternate(videoId, fast)
                 }
-                return fast
+                return fast!!
             }
             val np = NewPipeFallback.extract(videoId, prefer)
             if (isPlayableResult(np)) {
@@ -523,9 +523,9 @@ object FluteStreamResolver {
                         stashAlternate(videoId, result)
                     }
                     DiagnosticsLog.log("ENGINE",
-                        "race winner ${result.source} \"$videoId\" in " +
+                        "race winner ${result!!.source} \"$videoId\" in " +
                         "${System.currentTimeMillis() - started}ms")
-                    return result
+                    return result!!
                 }
                 if (result != null && result.error.isNotEmpty()) {
                     lastError = result.error

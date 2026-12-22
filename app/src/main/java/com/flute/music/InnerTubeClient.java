@@ -1623,7 +1623,7 @@ public class InnerTubeClient {
         }
     }
 
-    /** JSON string escapes (\uXXXX, \/, \\, \") kholo. JSONObject
+    /** JSON string escapes (\\uXXXX, \/, \\, \") kholo. JSONObject
      *  parser hi istemal karo taaki har escape sahi khule; fail ho
      *  to raw value wapas. */
     private static String unescapeJsonString(String raw) {

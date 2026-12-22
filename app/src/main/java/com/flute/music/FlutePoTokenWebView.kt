@@ -22,8 +22,6 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.tryResume
-import kotlinx.coroutines.tryResumeWithException
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
@@ -31,12 +29,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Collections
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RequiresApi(Build.VERSION_CODES.O)
 class FlutePoTokenWebView private constructor(
     context: Context,
-    // to be used exactly once only during initialization! tryResume
+    // to be used exactly once only during initialization! resumeOnce
     // guard: init success/error dono race karein to dusra resume
     // IllegalStateException nahi marega.
     private val continuation: CancellableContinuation<FlutePoTokenWebView>,
@@ -162,7 +162,7 @@ class FlutePoTokenWebView private constructor(
 
             webView.evaluateJavascript("this.integrityToken = $integrityToken") {
                 Log.d(TAG, "initialization finished, expiration=${expirationTimeInSeconds}s")
-                continuation.tryResume(this)
+                continuation.resumeOnce(this)
             }
         }
     }
@@ -207,7 +207,7 @@ class FlutePoTokenWebView private constructor(
         Log.e(TAG, "obtainPoToken error from JavaScript: $error")
 
         popPoTokenContinuation(identifier)
-            ?.tryResumeWithException(buildFlutePoTokenException(error))
+            ?.resumeOnceWithException(buildFlutePoTokenException(error))
     }
 
     /**
@@ -220,11 +220,11 @@ class FlutePoTokenWebView private constructor(
         val poToken = try {
             fluteU8ToBase64(poTokenU8)
         } catch (t: Throwable) {
-            popPoTokenContinuation(identifier)?.tryResumeWithException(t)
+            popPoTokenContinuation(identifier)?.resumeOnceWithException(t)
             return
         }
 
-        popPoTokenContinuation(identifier)?.tryResume(poToken)
+        popPoTokenContinuation(identifier)?.resumeOnce(poToken)
     }
 
     val isExpired: Boolean
@@ -250,7 +250,7 @@ class FlutePoTokenWebView private constructor(
         // hokar hamesha latka rehta tha — use saaf fail karo.
         val previous = poTokenContinuations.put(identifier, continuation)
         if (previous != null && previous !== continuation) {
-            previous.tryResumeWithException(
+            previous.resumeOnceWithException(
                 FlutePoTokenException("duplicate poToken identifier superseded"))
         }
     }
@@ -324,7 +324,7 @@ class FlutePoTokenWebView private constructor(
      */
     private fun onInitializationErrorCloseAndCancel(error: Throwable) {
         close()
-        continuation.tryResumeWithException(error)
+        continuation.resumeOnceWithException(error)
     }
 
     /**
@@ -334,7 +334,7 @@ class FlutePoTokenWebView private constructor(
         if (!closed.compareAndSet(false, true)) return
         // Pending mint waiters ko latka mat chhodo — saaf fail.
         popAllPoTokenContinuations().forEach { (_, cont) ->
-            cont.tryResumeWithException(
+            cont.resumeOnceWithException(
                 FlutePoTokenException("PoToken WebView closed"))
         }
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
@@ -358,6 +358,27 @@ class FlutePoTokenWebView private constructor(
         webView.destroy()
     }
     //endregion
+
+    /** Exactly-once resume guard. tryResume/tryResumeWithException
+     *  are @InternalCoroutinesApi members (not importable top-level
+     *  extensions) and need completeResume(token) besides — using
+     *  them broke the 1.8.70 compile. isActive + IllegalState catch
+     *  gives the same no-crash-on-double-resume behaviour on the
+     *  public API. */
+    private fun <T> CancellableContinuation<T>.resumeOnce(value: T) {
+        if (isActive) {
+            try { resume(value) } catch (_: IllegalStateException) {}
+        }
+    }
+
+    private fun <T> CancellableContinuation<T>.resumeOnceWithException(
+        error: Throwable,
+    ) {
+        if (isActive) {
+            try { resumeWithException(error) }
+            catch (_: IllegalStateException) {}
+        }
+    }
 
     companion object {
         private const val TAG = "FlutePoTokenWebView"
