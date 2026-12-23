@@ -59,6 +59,10 @@
             d.style.cssText = 'position:fixed;inset:0;background:#000;display:flex;align-items:center;justify-content:center;z-index:9999';
             d.innerHTML = '<img src="icon-192.png" alt="" style="width:180px;height:180px;border-radius:50%">';
             document.body.appendChild(d);
+            // Blank-stuck guard: main.tsx fail/rAF atke to logo
+            // hamesha screen par na rahe (z-9999 ke neeche app/
+            // error screen chhup jati thi). 5s baad khud hate.
+            setTimeout(function () { try { d.remove(); } catch (e) {} }, 5000);
           });
         }
       } catch (e) {}
@@ -66,8 +70,8 @@
     
     <!-- Google Identity Services for Sign-In -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>
-    <script type="module" crossorigin src="/flute/assets/index-CjkrixIz.js"></script>
-    <link rel="stylesheet" crossorigin href="/flute/assets/index-CKJbBTLp.css">
+    <script type="module" crossorigin src="/flute/assets/index-CXMwACzA.js"></script>
+    <link rel="stylesheet" crossorigin href="/flute/assets/index-nxs98BYc.css">
   </head>
   <body>
     <div id="root"></div>

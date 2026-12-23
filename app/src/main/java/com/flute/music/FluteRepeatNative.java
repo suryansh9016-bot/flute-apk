@@ -84,6 +84,7 @@ public final class FluteRepeatNative {
         // the first 5s after boot/process start could read as
         // a double against the zero initial value.
         boolean isDouble = lastAt != 0L
+                && nowMs - lastAt >= 0L
                 && nowMs - lastAt <= DOUBLE_MS
                 && key.equals(lastKey);
         if (isDouble) {

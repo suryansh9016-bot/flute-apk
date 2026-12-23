@@ -261,7 +261,22 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             reportProgress();
-            progressHandler.postDelayed(this, 1000);
+            // Hunt 2026-12-23: onStop keeps this loop while native
+            // plays, but it reposted unconditionally — pause/end
+            // from the notification while backgrounded left a 1s
+            // main-thread timer running until the next onStart.
+            // Stop when backgrounded and nothing is sounding;
+            // onStart reposts, and the service heartbeat owns the
+            // persisted position meanwhile.
+            boolean sounding = false;
+            try {
+                sounding = FlutePlaybackService.isNativePlaying()
+                        || FlutePlaybackService.isWebEnginePlaying();
+            } catch (Throwable ignored) {
+            }
+            if (sForeground || sounding) {
+                progressHandler.postDelayed(this, 1000);
+            }
         }
     };
 

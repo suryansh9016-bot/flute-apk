@@ -78,8 +78,14 @@ self.addEventListener('fetch', (e) => {
           // ONCE so the new UI shows this session, not next
           // launch. main.tsx guards the reload.
           if (newText && oldText && newText !== oldText) {
+            // Hash saath bhejo: page ka reload guard boolean tha,
+            // ek session me dusra deploy kabhi reload nahi hota
+            // tha (SW stuck purane shell par). Hash badla = naya
+            // deploy = ek aur reload allowed, wahi hash = loop band.
+            let h = 0;
+            for (let i = 0; i < newText.length; i++) h = ((h << 5) - h + newText.charCodeAt(i)) | 0;
             const clients = await self.clients.matchAll({ type: 'window' });
-            for (const c of clients) c.postMessage({ type: 'flute-new-shell' });
+            for (const c of clients) c.postMessage({ type: 'flute-new-shell', hash: String(h) });
           }
         } catch { /* cache best-effort */ }
       }

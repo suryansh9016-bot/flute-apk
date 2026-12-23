@@ -99,7 +99,12 @@ final class BroadcastNotifications {
             // stacks. Wide range: % 500 collided different broadcasts
             // into each other (unread one silently replaced) far too
             // often; media card id 1001 stays far away either way.
-            int id = 9200 + Math.abs((t + "|" + b).hashCode() % 100000);
+            // Hunt 2026-12-23: widened from %100000 — the old range
+            // also overlapped engagement ids (200000+) never, but
+            // two different broadcasts collided far too easily and
+            // the unread one was silently replaced. 4M range in a
+            // band clear of media (1001) and engagement (200k-1.25M).
+            int id = 2_000_000 + ((t + "|" + b).hashCode() & 0x3FFFFF);
             nm.notify(id, builder.build());
             DiagnosticsLog.log("BROADCAST", "notification shown: \"" + t + "\"");
         } catch (Throwable e) {

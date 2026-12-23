@@ -23,6 +23,7 @@ import android.webkit.JavascriptInterface;
 
 import androidx.core.content.FileProvider;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheWriter;
 
@@ -1766,6 +1767,32 @@ public class FluteBridge {
                     return;
                 }
             }
+            // Hunt 2026-12-23: download-writer 403/404/410/416 is
+            // a dead link like precache/preload (Synergy) — evict
+            // it (value-conditional) + dead-mark its format, or
+            // the next play/download reopens the same corpse.
+            for (Throwable t = e; t != null; t = t.getCause()) {
+                if (t instanceof HttpDataSource
+                        .InvalidResponseCodeException) {
+                    int code = ((HttpDataSource
+                            .InvalidResponseCodeException) t).responseCode;
+                    if (code == 403 || code == 404
+                            || code == 410 || code == 416) {
+                        boolean wasCached = FluteStreamResolver.Cache
+                                .invalidateIfUrl(videoId, url);
+                        if (wasCached || FluteStreamResolver.Cache
+                                .peek(videoId) == null) {
+                            FluteStreamResolver.markStreamFailed(videoId,
+                                    FluteStreamResolver
+                                            .formatClassOfUrl(url));
+                        }
+                        DiagnosticsLog.log("CACHE", "download HTTP "
+                                + code + " — dead link cache se hataya \""
+                                + videoId + "\"");
+                    }
+                    break;
+                }
+            }
             String err = e.getMessage() == null ? "download failed" : e.getMessage();
             DiagnosticsLog.log("CACHE", "download FAILED for " + videoId + " ("
                     + e.getClass().getSimpleName() + ": " + err + ")");
@@ -3184,7 +3211,17 @@ public class FluteBridge {
         try {
             DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
             if (dm == null) {
+                // Hunt 2026-12-23: this exit (and the catch below)
+                // left the pending record in prefs while
+                // sHandledDownloadId already claimed the id — the
+                // progress poll could never re-handle it, and
+                // getDownloadedApkVersionCode returns 0 while a
+                // pending record exists, wedging the update card.
+                // Clear the record like the terminal-failure path.
                 releaseUpdateDownload();
+                ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_PENDING_DOWNLOAD_ID)
+                        .remove(KEY_PENDING_VERSION).apply();
                 sendUpdateResult("failed", "Downloads are unavailable on this device.");
                 return;
             }
@@ -3219,7 +3256,15 @@ public class FluteBridge {
             final long total = totalBytes;
             sUpdateExecutor.execute(() -> finishDownloadValidation(ctx, total));
         } catch (Exception e) {
+            // Same wedge as the dm==null exit above: never leave a
+            // pending record behind a claimed handled-id.
             releaseUpdateDownload();
+            try {
+                ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_PENDING_DOWNLOAD_ID)
+                        .remove(KEY_PENDING_VERSION).apply();
+            } catch (Exception ignored) {
+            }
             sendUpdateResult("failed", e.getMessage() == null ? "Download failed." : e.getMessage());
         }
     }
@@ -3396,7 +3441,14 @@ public class FluteBridge {
             Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id));
             if (cursor == null) return "{\"status\":\"failed\"}";
             try {
-                if (!cursor.moveToFirst()) return "{\"status\":\"failed\"}";
+                if (!cursor.moveToFirst()) {
+                    // Hunt 2026-12-23: DownloadManager has no row
+                    // for the pending id (removed/cleared) — route
+                    // through terminal handling so the pending
+                    // record clears instead of wedging every poll.
+                    handleDownloadComplete(appContext, id);
+                    return "{\"status\":\"failed\"}";
+                }
                 int status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
                 if (status == DownloadManager.STATUS_FAILED) {
                     // Audit: if the completion receiver was lost,
@@ -3578,6 +3630,18 @@ public class FluteBridge {
         MainActivity a = activityRef.get();
         if (a == null) return;
         a.runOnUiThread(() -> a.playNative(url, title, artist, artworkUrl, durationMs, videoId));
+    }
+
+    /** Native sleep timer (hunt 2026-12-23): the web hands its
+     *  deadline here so the fire survives the activity/WebView
+     *  being destroyed while native playback + card live on
+     *  (recents-swipe). 0 / past / absurd = clear. Old web never
+     *  calls this; old APK lacks it and the web call is optional. */
+    @JavascriptInterface
+    public void setSleepTimerDeadline(double deadlineMsRaw) {
+        long deadline = Double.isFinite(deadlineMsRaw)
+                ? Math.round(deadlineMsRaw) : 0;
+        FlutePlaybackService.setSleepTimerDeadline(appContext, deadline);
     }
 
     @JavascriptInterface

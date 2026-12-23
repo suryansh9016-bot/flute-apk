@@ -390,8 +390,15 @@ final class FluteWebBundle {
             Network net = cm.getActiveNetwork();
             if (net == null) return false;
             NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            // Hunt 2026-12-23: INTERNET capability alone is true on
+            // a captive-portal Wi-Fi (hotel/airport login page), so
+            // the intercept stayed out and the shell load failed
+            // into retries instead of serving the offline copy.
+            // A captive portal is not usable internet for the site.
             return caps != null
-                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && !caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
         } catch (Throwable t) {
             return true;
         }

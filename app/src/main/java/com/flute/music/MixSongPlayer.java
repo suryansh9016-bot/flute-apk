@@ -573,8 +573,23 @@ public final class MixSongPlayer {
             // Infer from cache entry format if known via URL class
             failedClass = "";
         }
-        String marked = FluteStreamResolver.markStreamFailed(videoId, failedClass);
-        FluteStreamResolver.Cache.invalidate(videoId);
+        // Hunt 2026-12-23: only a real HTTP 403/410 dead-marks
+        // the format (30m) + evicts the cached link, exactly like
+        // the main engine. A network/parser 2000/2004 used to
+        // poison a healthy format and throw away a good link.
+        int httpCode = 0;
+        for (Throwable t = error.getCause(); t != null; t = t.getCause()) {
+            if (t instanceof HttpDataSource.InvalidResponseCodeException) {
+                httpCode = ((HttpDataSource.InvalidResponseCodeException) t)
+                        .responseCode;
+                break;
+            }
+        }
+        boolean deadLink = httpCode == 403 || httpCode == 410;
+        String marked = deadLink
+                ? FluteStreamResolver.markStreamFailed(videoId, failedClass)
+                : failedClass;
+        if (deadLink) FluteStreamResolver.Cache.invalidate(videoId);
         DiagnosticsLog.log("MIX", "second song stream error " + error.errorCode
                 + " at " + resumeSec + "s — retry " + streamRetryAttempts
                 + "/2 alternate format (failed=" + marked + ")");

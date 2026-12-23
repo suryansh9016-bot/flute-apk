@@ -278,6 +278,16 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     void clearSession() {
         lastMediaSession = null;
         artworkPrefetchInFlight.clear();
+        // Hunt 2026-12-23: the 4s artwork-retry timer was never
+        // cancelled — after service destroy it fired into the dead
+        // service (forceCardRefreshForArtwork on a released
+        // session) and kept the provider+service reachable.
+        if (artRetryRunnable != null) {
+            mainHandler.removeCallbacks(artRetryRunnable);
+            artRetryRunnable = null;
+        }
+        artRetryArmedVideoId = "";
+        lastFailedArtVideoId = "";
         // 40-audit: a pending artwork callback must not re-post
         // after service destroy (web-engine mode fell through the
         // IDLE guard and could resurrect the card).
@@ -293,18 +303,24 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     // per song + one on network return; design/buttons untouched.
     private String lastFailedArtVideoId = "";
     private String artRetryArmedVideoId = "";
+    private Runnable artRetryRunnable;
 
     void noteArtworkFailed(String videoId) {
         if (videoId == null || videoId.isEmpty()) return;
         lastFailedArtVideoId = videoId;
         if (videoId.equals(artRetryArmedVideoId)) return;
         artRetryArmedVideoId = videoId;
-        mainHandler.postDelayed(() -> {
+        if (artRetryRunnable != null) {
+            mainHandler.removeCallbacks(artRetryRunnable);
+        }
+        artRetryRunnable = () -> {
+            artRetryRunnable = null;
             if (videoId.equals(artRetryArmedVideoId)) {
                 artRetryArmedVideoId = "";
             }
             retryArtworkIfMissing(videoId);
-        }, 4000L);
+        };
+        mainHandler.postDelayed(artRetryRunnable, 4000L);
     }
 
     void retryArtworkIfMissing() {

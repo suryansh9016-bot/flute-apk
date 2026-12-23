@@ -793,7 +793,7 @@ object FluteStreamResolver {
 
     private fun cancelJobs(includeUrgent: Boolean) {
         for ((id, holder) in inFlight) {
-            if (!includeUrgent && holder.urgent) continue
+            if (!includeUrgent && (holder.urgent || holder.protectedJob)) continue
             var future: Future<*>? = null
             var shouldCancel = false
             var waiters: List<AudioCallback> = emptyList()
@@ -826,12 +826,14 @@ object FluteStreamResolver {
      *  (skip/landing reschedule). ON: extractAudioNeighbour.
      *  Clear: finish(), this prune, cancelAllJobs. Expiry: the
      *  service calls this on every schedule with the live
-     *  depth-4 keep-set, so a neighbour job lives at most one
+     *  depth-2 keep-set, so a neighbour job lives at most one
      *  window generation past its usefulness. */
     @JvmStatic
     fun cancelNeighbourExcept(keepVideoIds: Set<String>?) {
         for ((id, holder) in inFlight) {
-            if (!holder.neighbourJob || holder.urgent) continue
+            // Protected (Mix) waiter joined this neighbour holder:
+            // pruning it killed the mix extraction it protected.
+            if (!holder.neighbourJob || holder.urgent || holder.protectedJob) continue
             if (keepVideoIds != null && keepVideoIds.contains(id)) continue
             var future: Future<*>? = null
             var shouldCancel = false
@@ -1075,6 +1077,20 @@ object FluteStreamResolver {
         @JvmStatic @Synchronized
         fun invalidate(videoId: String?) {
             if (videoId != null) entries.remove(videoId)
+        }
+
+        /** Value-conditional invalidate (hunt 2026-12-23): a dead
+         *  link reported late (precache/preload 403) must not evict
+         *  a FRESHER URL cached after it was minted. True only
+         *  when the cached entry was exactly this URL (range=
+         *  normalised both sides) and was removed. */
+        @JvmStatic @Synchronized
+        fun invalidateIfUrl(videoId: String?, url: String?): Boolean {
+            if (videoId == null || url.isNullOrEmpty()) return false
+            val e = entries[videoId] ?: return false
+            if (e.url != withRangeParam(url)) return false
+            entries.remove(videoId)
+            return true
         }
 
         @JvmStatic @Synchronized

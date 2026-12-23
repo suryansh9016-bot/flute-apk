@@ -432,7 +432,10 @@ public final class FluteAudioCache {
             // — no SimpleCache index query needed. If spans were
             // evicted the writer simply rewrites the same format.
             if (cls.equals(recordedHeadFormat(ctx, videoId))) return true;
-            long head = cachedHeadBytes(ctx, videoId, 512L * 1024L);
+            // Hunt 2026-12-23: head-only check missed tail spans
+            // left after LRU evicted the head — writing the other
+            // format over them mixed formats under one key.
+            long head = getCachedBytes(ctx, videoId);
             if (head <= 0) {
                 noteHeadFormat(ctx, videoId, url, cls);
                 return true;

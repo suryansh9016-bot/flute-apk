@@ -569,11 +569,39 @@ final class EngagementNotifications {
             conn.setReadTimeout(3000);
             conn.setInstanceFollowRedirects(true);
             if (conn.getResponseCode() != 200) return null;
+            // Hunt 2026-12-23: decodeStream on an unbounded body —
+            // artworkUrl comes from the web plan, and one huge /
+            // hostile image decoded at full size could OOM the
+            // process from a background alarm. Bounded read (2MB)
+            // + sampled decode to <=1024px, same shape as
+            // KeepAliveService's artwork loader.
+            byte[] bytes;
             try (InputStream in = conn.getInputStream()) {
-                Bitmap bmp = BitmapFactory.decodeStream(in);
-                if (bmp == null || bmp.getWidth() < 32) return null;
-                return bmp;
+                java.io.ByteArrayOutputStream out =
+                        new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 2 * 1024 * 1024) return null;
+                }
+                bytes = out.toByteArray();
             }
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            if (bounds.outWidth < 32 || bounds.outHeight < 32) return null;
+            int sample = 1;
+            while (bounds.outWidth / sample > 1024
+                    || bounds.outHeight / sample > 1024) {
+                sample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.length, opts);
+            if (bmp == null || bmp.getWidth() < 32) return null;
+            return bmp;
         } catch (Throwable ignored) {
             return null;
         } finally {
@@ -651,7 +679,12 @@ final class EngagementNotifications {
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             open.putExtra(EXTRA_PAYLOAD, payload.toString());
-            int requestCode = 9400 + (entry.optString("id", "").hashCode() & 0x3FFF);
+            // Hunt 2026-12-23: 14-bit request codes collided across
+            // songs; PendingIntent identity ignores extras, so a
+            // collision overwrote the older notification's tap
+            // payload (tap played the newer song). 18-bit, and the
+            // Play-Now code lives in its own band below.
+            int requestCode = 9400 + (entry.optString("id", "").hashCode() & 0x3FFFF);
             PendingIntent pi = PendingIntent.getActivity(
                     ctx, requestCode, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -677,7 +710,7 @@ final class EngagementNotifications {
                 // empty home screen. Distinct request code so the
                 // two intents never overwrite each other.
                 PendingIntent playPi = PendingIntent.getActivity(
-                        ctx, requestCode + 20000, open,
+                        ctx, requestCode + 300000, open,
                         PendingIntent.FLAG_UPDATE_CURRENT
                                 | PendingIntent.FLAG_IMMUTABLE);
                 builder.addAction(android.R.drawable.ic_media_play,
