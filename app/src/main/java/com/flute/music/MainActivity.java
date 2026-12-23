@@ -250,8 +250,11 @@ public class MainActivity extends Activity {
         });
     }
 
-    private ListenableFuture<MediaController> controllerFuture;
-    private MediaController mediaController;
+    // Volatile: isControllerConnected() may read these off the
+    // main thread; every WRITE happens on the main thread only
+    // (connect/disconnect are main-confined, 2026-12-23).
+    private volatile ListenableFuture<MediaController> controllerFuture;
+    private volatile MediaController mediaController;
 
     private final Handler progressHandler = new Handler(Looper.getMainLooper());
     private final Runnable progressRunnable = new Runnable() {
@@ -1224,9 +1227,28 @@ public class MainActivity extends Activity {
      *  bind replaced it) must release itself instead of attaching
      *  a listener to a dead activity and leaking the connection —
      *  the leaked unbind is the "Service not registered" crash. */
-    private int controllerGeneration = 0;
+    private volatile int controllerGeneration = 0;
 
+    /** Main-thread confinement (2026-12-23, outside crash trace
+     *  verified in code): warmNativePlayer() is called straight
+     *  from @JavascriptInterface playNativeTrack/prefetchStreamUrl,
+     *  i.e. the WebView JavaBridge thread, and connectController's
+     *  stale path calls disconnectController -> releaseFuture ->
+     *  MediaControllerImplBase.release -> unbindService. Media3
+     *  expects release on the main thread; off-thread (or after
+     *  the service already disconnected) unbind throws
+     *  IllegalArgumentException "Service not registered" and the
+     *  process dies mid-song with the card. Every connect and
+     *  disconnect now hops to the main thread first. */
     private void connectController() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            progressHandler.post(this::connectController);
+            return;
+        }
+        connectControllerOnMain();
+    }
+
+    private void connectControllerOnMain() {
         // Audit: a completed-but-disconnected controller (service
         // hard-stopped for an engine switch, then restarted) used
         // to block reconnect forever (controllerFuture != null),
@@ -1299,8 +1321,28 @@ public class MainActivity extends Activity {
      *  refs. Playback service is NOT stopped: background audio and
      *  its notification outlive the activity, as before. */
     private void disconnectController() {
-        // Invalidate any bind still in flight: its completion
-        // listener releases itself (see connectController).
+        // Invalidate any bind still in flight FIRST, on whatever
+        // thread asked: its completion listener (main thread)
+        // then releases itself instead of attaching (see
+        // connectController). The actual release below is
+        // main-thread only (2026-12-23 JavaBridge crash).
+        controllerGeneration++;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            progressHandler.post(this::disconnectControllerOnMain);
+            return;
+        }
+        disconnectControllerOnMain();
+    }
+
+    /** Main thread only. Idempotent: both refs are nulled before
+     *  release, so a second call (double disconnect, destroy
+     *  after stale-rebind) finds nothing and unbinds nothing —
+     *  release happens exactly once per obtained controller. */
+    private void disconnectControllerOnMain() {
+        // Invalidate again here: a connect posted before this
+        // disconnect may have run (and bumped the generation)
+        // after the off-thread increment above; its completion
+        // must still see a stale generation and release itself.
         controllerGeneration++;
         MediaController controller = mediaController;
         mediaController = null;
