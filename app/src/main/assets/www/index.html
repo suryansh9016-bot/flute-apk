@@ -44,11 +44,30 @@
          got revealed. Only the black page background stays, so
          nothing flashes white behind the overlay. -->
     <style>html,body{background:#000;margin:0}</style>
+    <!-- Boot guard for OLD APKs (<=1.8.77, no native splash
+         overlay / splashDone): web-first updates must not
+         leave a black gap on them. Inline script shows the
+         bansuri boot logo ONLY when the native overlay is
+         absent; on 1.8.78+ the overlay covers this and React
+         removes it at first paint, so no second splash. -->
+    <script>
+      try {
+        if (!(window.FluteNative && typeof window.FluteNative.splashDone === 'function')) {
+          document.addEventListener('DOMContentLoaded', function () {
+            var d = document.createElement('div');
+            d.id = 'flute-boot-logo';
+            d.style.cssText = 'position:fixed;inset:0;background:#000;display:flex;align-items:center;justify-content:center;z-index:9999';
+            d.innerHTML = '<img src="icon-192.png" alt="" style="width:180px;height:180px;border-radius:50%">';
+            document.body.appendChild(d);
+          });
+        }
+      } catch (e) {}
+    </script>
     
     <!-- Google Identity Services for Sign-In -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>
-    <script type="module" crossorigin src="/flute/assets/index-C_iCdraB.js"></script>
-    <link rel="stylesheet" crossorigin href="/flute/assets/index-DJPUnwcT.css">
+    <script type="module" crossorigin src="/flute/assets/index-D_lctxzU.js"></script>
+    <link rel="stylesheet" crossorigin href="/flute/assets/index-BqluUgxm.css">
   </head>
   <body>
     <div id="root"></div>

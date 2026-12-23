@@ -39,8 +39,8 @@ android {
         // v1.6: native Kotlin playback engine +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 96
-        versionName "1.8.78"
+        versionCode 97
+        versionName "1.8.79"
     }
 
     signingConfigs {

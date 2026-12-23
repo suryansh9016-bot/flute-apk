@@ -11,7 +11,12 @@
    too. Limits: search and streaming still need the network, and
    only songs already downloaded play offline — the SW never caches
    search/stream APIs, so it can never serve stale results. */
-const CACHE_NAME = 'flute-msc-v3'; // v3: flush shells that predate the updater gone-fix
+// v4 (2026-12-23 phone: "kuch change nahi dikha"): flush the
+// v3 shell cache — the 1800ms navigation race kept painting
+// the OLD index on the first launch after an update, and the
+// new UI only appeared next launch (or never, if he killed
+// the app before the background cache put landed).
+const CACHE_NAME = 'flute-msc-v4';
 const SHELL_URLS = ['./', './index.html', './manifest.json'];
 
 self.addEventListener('install', (e) => {
@@ -19,7 +24,8 @@ self.addEventListener('install', (e) => {
   // as a whole if ONE url fails, leaving NO shell cached, so an
   // offline open fell through to the raw Android error page.
   e.waitUntil(caches.open(CACHE_NAME).then((cache) =>
-    Promise.all(SHELL_URLS.map((u) => cache.add(u).catch(() => {})))
+    Promise.all(SHELL_URLS.map((u) =>
+      cache.add(new Request(u, { cache: 'reload' })).catch(() => {})))
   ).catch(() => {}));
   self.skipWaiting();
 });
@@ -53,10 +59,29 @@ self.addEventListener('fetch', (e) => {
   // is network-fresh either way). No cache (first launch) waits
   // for the network exactly as before.
   if (e.request.mode === 'navigate') {
-    const network = fetch(e.request).then((res) => {
+    // cache:'no-store': GitHub Pages sends max-age=600, so a
+    // plain fetch could return the 10-minute-old index from
+    // HTTP cache and re-cache it as "new" (web-first rule:
+    // live web always beats seed/cache).
+    const network = fetch(e.request, { cache: 'no-store' }).then(async (res) => {
       if (res.ok) {
-        const copy = res.clone();
-        caches.open(CACHE_NAME).then((c) => c.put('./index.html', copy)).catch(() => {});
+        try {
+          const cache = await caches.open(CACHE_NAME);
+          const old = await cache.match('./index.html', { ignoreSearch: true });
+          const [newText, oldText] = await Promise.all([
+            res.clone().text().catch(() => ''),
+            old ? old.clone().text().catch(() => '') : Promise.resolve(''),
+          ]);
+          await cache.put('./index.html', res.clone());
+          // Background copy differs from the shell that just
+          // painted (race lost): tell open pages to reload
+          // ONCE so the new UI shows this session, not next
+          // launch. main.tsx guards the reload.
+          if (newText && oldText && newText !== oldText) {
+            const clients = await self.clients.matchAll({ type: 'window' });
+            for (const c of clients) c.postMessage({ type: 'flute-new-shell' });
+          }
+        } catch { /* cache best-effort */ }
       }
       return res;
     });

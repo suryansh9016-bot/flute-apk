@@ -1058,11 +1058,11 @@ public class FlutePlaybackService extends MediaSessionService {
             String artist = entry != null ? entry.optString("artist", "")
                     : (sWebEngineActive ? webEngineArtist : "");
             Notification notification = builder
-                    // Same Flute icon as the real media card
-                    // (2026-12-22) — resurrection card must not flash
-                    // a different face before the real card lands.
+                    // Same no-cover placeholder as the real media
+                    // card (2026-12-23) — resurrection card must not
+                    // flash the app logo before the real card lands.
                     .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
-                    .setLargeIcon(FluteNotificationIcon.largeIcon(this))
+                    .setLargeIcon(FluteNotificationIcon.coverPlaceholder())
                     .setContentTitle(title.isEmpty() ? "Flute" : title)
                     .setContentText(artist)
                     .setContentIntent(sessionActivityPendingIntent())
@@ -8729,6 +8729,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     + level + " — dropping alternate/"
                     + "WebView caches, playback+card art untouched");
             FluteStreamResolver.dropAlternateStash();
+            if (notificationProvider != null) {
+                notificationProvider.dropNeighbourArtwork();
+            }
             MainActivity a = MainActivity.getCurrent();
             if (a != null) a.dropWebViewCacheForTrim();
         } catch (Throwable ignored) {
@@ -9577,6 +9580,20 @@ public class FlutePlaybackService extends MediaSessionService {
      */
     @Override
     public void onTaskRemoved(@Nullable Intent rootIntent) {
+        // 2026-12-23 user: recents swipe par gaana+card bane rahen.
+        // Loaded song (native queue / web engine / mix) ho to kuch
+        // band nahi — service, player, card sab zinda. Sirf khaali
+        // service teardown hota hai. Playback engine untouched.
+        boolean loaded = sWebEngineActive
+                || (MixSongPlayer.peek() != null
+                    && MixSongPlayer.peek().isActive())
+                || (player != null && player.getMediaItemCount() > 0);
+        if (loaded) {
+            try { flushNativeQueuePersist(); } catch (Throwable ignored) {}
+            DiagnosticsLog.log("TASK",
+                "task removed from recents — song loaded, keeping playback+card");
+            return;
+        }
         try {
             cancelAllPrecache("task removed");
             flushNativeQueuePersist();

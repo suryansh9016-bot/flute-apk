@@ -99,6 +99,7 @@
              service with lock-screen / notification controls automatically. -->
         <service
             android:name=".FlutePlaybackService"
+            android:stopWithTask="false"
             android:foregroundServiceType="mediaPlayback"
             android:exported="true">
             <intent-filter>

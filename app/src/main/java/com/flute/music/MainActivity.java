@@ -388,6 +388,11 @@ public class MainActivity extends Activity {
                     .getInt(KEY_LAST_VERSION_CODE, -1);
             if (lastVersion != -1 && lastVersion != BuildConfig.VERSION_CODE) {
                 if (webView != null) webView.clearCache(true);
+                // Downloaded web bundle purane APK ka ho sakta hai
+                // aur naye seed ko shadow karta tha (2026-12-23).
+                // SW Cache Storage web taraf v4 cache naam se
+                // flush hota hai; yahan bundle saaf karo.
+                FluteWebBundle.invalidateDownloadedBundle(this);
             }
             if (lastVersion != BuildConfig.VERSION_CODE) {
                 getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE)
@@ -1632,6 +1637,19 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         sForeground = true;
+        EngagementNotifications.noteAppOpened(this);
+        // Forced-local session-stick khatm (2026-12-23): site
+        // fail par local copy chal padi aur network wapas aane
+        // par callback fire nahi hua to online hote hue bhi
+        // purana UI poora session chalta tha. Foreground aate
+        // hi online hon to live web load karo.
+        try {
+            if (FluteWebBundle.isForceLocal()
+                    && FluteWebBundle.isOnline(this)) {
+                loadSite();
+            }
+        } catch (Throwable ignored) {
+        }
         // Reconnect after the app was stopped (e.g. screen locked and then
         // unlocked): v1.8.13 onStop no longer disconnects the controller
         // at all, but a destroyed activity still needs a fresh bind here.

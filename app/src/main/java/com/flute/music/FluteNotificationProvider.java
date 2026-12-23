@@ -338,6 +338,15 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
     /** #35: memory pressure — drop the cached artwork bitmap
      *  (re-loads async on the next card build; the posted card
      *  keeps its already-rendered art). Design untouched. */
+    /** Trim: neighbour bitmaps drop, current card cover bacha
+     *  rahe (blink nahi). LRU clear, single-slot current art rakha. */
+    void dropNeighbourArtwork() {
+        synchronized (artworkLru) {
+            artworkLru.clear();
+        }
+        artworkPrefetchInFlight.clear();
+    }
+
     void dropArtworkCache() {
         cachedArtwork = null;
         cachedArtworkUri = null;
@@ -402,13 +411,16 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             mediaStyle.setShowActionsInCompactView(0, 1, 2);
         }
 
-        // Large icon default (2026-12-22, Aura-style): Flute icon on
-        // the right when the song has no artwork yet/anymore, instead
-        // of a blank right side. Every artwork branch below overwrites
-        // it synchronously when the photo is known, and the async
-        // callback overwrites it when the photo lands — song photo
-        // always wins, this is only the no-photo face.
-        builder.setLargeIcon(FluteNotificationIcon.largeIcon(context));
+        // Large icon default (2026-12-23, user: app logo must not
+        // appear while the cover loads): plain dark music-note
+        // placeholder, never the app logo, never null (null lets
+        // Android show the app icon in the artwork slot). Every
+        // artwork branch below overwrites it synchronously when
+        // the photo is known, and the async callback overwrites
+        // it when the photo lands — song photo always wins, this
+        // is only the loading / no-cover face. Previous song's
+        // cover is never shown: cachedArt is keyed by this song.
+        builder.setLargeIcon(FluteNotificationIcon.coverPlaceholder());
 
         // Metadata (title / artist / album art), same as the default
         // provider. Artwork loads async; the callback re-posts the
@@ -719,7 +731,11 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                     provider.noteArtwork(artworkUri,
                             expectedVideoId, result);
                 }
-                builder.setLargeIcon(result);
+                // Null result = cover truly missing: keep the dark
+                // placeholder. setLargeIcon(null) would clear the
+                // slot and Android would show the app logo there.
+                builder.setLargeIcon(result != null ? result
+                        : FluteNotificationIcon.coverPlaceholder());
                 Notification withArt = builder.build();
                 // Keep the service's foreground-hold copy current
                 // (artwork included), same as createNotification.

@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -17,6 +19,9 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.List;
 
 /**
@@ -57,9 +62,10 @@ final class EngagementNotifications {
     private static final String KEY_PER_DAY = "per_day";
     private static final String KEY_PLAN = "plan_json";
     private static final String KEY_SENT = "sent_json";
+    private static final String KEY_LAST_OPEN = "last_open_at";
     static final String KEY_PENDING_TAP = "pending_tap";
     private static final int REQUEST_BASE = 9300;
-    private static final int MAX_PLAN = 15; // owner cap 5/day x 3 days
+    private static final int MAX_PLAN = 12; // owner cap max 3/day x 3 days + slack
     private static final long COOLDOWN_MS = 14L * 24 * 3600 * 1000;
     private static final int QUIET_START_HOUR = 22;
     private static final int QUIET_END_HOUR = 8;
@@ -86,6 +92,31 @@ final class EngagementNotifications {
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** MainActivity.onStart stamps every app open — smart
+     *  suppression (opened <3h ago = skip) and the inactivity
+     *  copy swap (unopened 24h+) both read this. */
+    static void noteAppOpened(Context ctx) {
+        try {
+            if (ctx != null) prefs(ctx).edit()
+                    .putLong(KEY_LAST_OPEN, System.currentTimeMillis()).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    static long lastOpenAt(Context ctx) {
+        try { return prefs(ctx).getLong(KEY_LAST_OPEN, 0); }
+        catch (Throwable ignored) { return 0; }
+    }
+
+    /** Late-night is the ONE deliberate quiet-hours exception
+     *  (22:30-23:59, owner asked for the slot 2026-12-23). */
+    private static boolean isLateNightSlot(JSONObject e, long at) {
+        if (!"late_night".equals(e.optString("slot", ""))) return false;
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(at);
+        int mins = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
+        return mins >= 22 * 60 + 30;
     }
 
     private static JSONArray loadArray(SharedPreferences p, String key) {
@@ -163,8 +194,9 @@ final class EngagementNotifications {
             // web bug and fails CLOSED (off), never a bigger cap.
             // (Web planEngagement already returns [] for invalid
             // values; native must not trust the bridge blindly.)
+            if (perDay == 5) perDay = 3; // legacy cap clamps to new max
             if (perDay != 0 && perDay != 1 && perDay != 2
-                    && perDay != 3 && perDay != 5) {
+                    && perDay != 3) {
                 DiagnosticsLog.log("ENGAGE", "invalid cap " + perDay + " — treating as off");
                 perDay = 0;
             }
@@ -185,10 +217,11 @@ final class EngagementNotifications {
                     long fireAt = e.optLong("fireAt", 0);
                     if (id.isEmpty() || title.isEmpty() || fireAt <= now) continue;
                     if (!seenIds.add(id)) continue; // one entry per candidate
-                    if (isQuiet(fireAt)) continue; // web bug must not wake anyone
+                    if (isQuiet(fireAt) && !isLateNightSlot(e, fireAt)) continue;
                     JSONObject clean = new JSONObject();
                     clean.put("id", id);
                     clean.put("kind", e.optString("kind", ""));
+                    clean.put("slot", e.optString("slot", ""));
                     clean.put("title", title);
                     clean.put("body", e.optString("body", ""));
                     clean.put("fireAt", fireAt);
@@ -356,7 +389,7 @@ final class EngagementNotifications {
                 DiagnosticsLog.log("ENGAGE", "dropped (off): " + entry.optString("title", ""));
                 return;
             }
-            if (isQuiet(now)) {
+            if (isQuiet(now) && !isLateNightSlot(entry, now)) {
                 if (clockFive) {
                     p.edit().putString(KEY_PLAN, rest.toString()).apply();
                     DiagnosticsLog.log("ENGAGE", "clock-five dropped (quiet hours): "
@@ -414,6 +447,44 @@ final class EngagementNotifications {
                 DiagnosticsLog.log("ENGAGE", "dropped (14-day cooldown): " + id);
                 return;
             }
+            // Smart suppression (2026-12-23): audio baj raha ho ya
+            // app pichhle 3 ghante me khula ho to ENGAGE mat bhejo.
+            // Playing state is READ ONLY here — playback service /
+            // ExoPlayer / media card untouched.
+            boolean playing = false;
+            try {
+                playing = FlutePlaybackService.isNativePlaying()
+                        || FlutePlaybackService.isWebEnginePlaying();
+            } catch (Throwable ignored) {}
+            long lastOpen = lastOpenAt(ctx);
+            if (playing || (lastOpen > 0 && now - lastOpen < 3L * 3600 * 1000)) {
+                p.edit().putString(KEY_PLAN, rest.toString()).apply();
+                DiagnosticsLog.log("ENGAGE", "suppressed ("
+                        + (playing ? "audio playing" : "app opened <3h ago")
+                        + "): " + entry.optString("title", ""));
+                return;
+            }
+            // Inactivity copy: app 24h+ se nahi khula to slot copy
+            // ki jagah personal/FOMO hook, gaana wahi rehta hai.
+            if (lastOpen > 0 && now - lastOpen >= 24L * 3600 * 1000
+                    && !clockFive) {
+                JSONObject trackObj = entry.optJSONObject("track");
+                String song = trackObj != null
+                        ? trackObj.optString("title", "") : "";
+                String[][] hooks = {
+                    {"Queue khali padi hai...",
+                     "\"" + song + "\" aur naye tracks aapke taste ke hisaab se ready hain."},
+                    {"Flute yaad kar raha hai 🎧",
+                     "\"" + song + "\" wahi se shuru karein jahan chhoda tha?"},
+                    {"Kuch din ho gaye...",
+                     "\"" + song + "\" aur aapke pasandeeda gaane wait kar rahe hain."},
+                };
+                int hi = (int) ((now / (24L * 3600 * 1000)) % hooks.length);
+                if (!song.isEmpty()) {
+                    entry.put("title", hooks[hi][0]);
+                    entry.put("body", hooks[hi][1]);
+                }
+            }
             if (MainActivity.isForeground()) {
                 if (clockFive) {
                     // Already listening: the nudge did its job by
@@ -450,23 +521,113 @@ final class EngagementNotifications {
                         + entry.optString("title", ""));
                 return;
             }
-            boolean shown = show(ctx, entry);
-            if (shown) {
-                JSONObject record = new JSONObject();
-                record.put("id", id);
-                record.put("at", now);
-                sent.put(record);
-                p.edit().putString(KEY_SENT, sent.toString()).apply();
-            }
-            // Shown or permission-blocked, this slot is spent: do
-            // not retry the same reminder later today.
+            // Slot spent either way; sent ledger records only on
+            // a proven show (cover fetch is async, 3s timeout).
             p.edit().putString(KEY_PLAN, rest.toString()).apply();
+            final JSONArray sentFinal = sent;
+            showAsync(ctx, entry, shown -> {
+                if (!shown) return;
+                synchronized (EngagementNotifications.class) {
+                    try {
+                        JSONObject record = new JSONObject();
+                        record.put("id", id);
+                        record.put("at", System.currentTimeMillis());
+                        sentFinal.put(record);
+                        prefs(ctx).edit()
+                                .putString(KEY_SENT, sentFinal.toString()).apply();
+                    } catch (Throwable ignored) {}
+                }
+            });
         } catch (Throwable e) {
             DiagnosticsLog.log("ENGAGE", "alarm handling failed: " + e);
         }
     }
 
-    private static boolean show(Context ctx, JSONObject entry) {
+    interface ShownCallback { void onShown(boolean shown); }
+
+    /** HD cover: googleusercontent size bump + iTunes 600px. */
+    private static String hdArtworkUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            String u = url.replaceAll("=w\\d+-h\\d+", "=w544-h544")
+                    .replaceAll("=s\\d+", "=s544")
+                    .replace("100x100bb", "600x600bb")
+                    .replace("60x60bb", "600x600bb")
+                    .replace("30x30bb", "600x600bb");
+            return u;
+        } catch (Throwable ignored) { return url; }
+    }
+
+    /** Async cover fetch, hard 3s timeout. Null on any failure —
+     *  caller falls back to the Flute icon only then. */
+    private static Bitmap fetchCover(String url) {
+        HttpURLConnection conn = null;
+        try {
+            if (url == null || url.isEmpty()) return null;
+            conn = (HttpURLConnection) new URL(hdArtworkUrl(url)).openConnection();
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setInstanceFollowRedirects(true);
+            if (conn.getResponseCode() != 200) return null;
+            try (InputStream in = conn.getInputStream()) {
+                Bitmap bmp = BitmapFactory.decodeStream(in);
+                if (bmp == null || bmp.getWidth() < 32) return null;
+                return bmp;
+            }
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void showAsync(Context ctx, JSONObject entry,
+                                  ShownCallback cb) {
+        // Permission/channel pre-checks stay synchronous so a
+        // blocked slot reports honestly without a thread.
+        try {
+            ensureChannel(ctx);
+            NotificationManager nm = (NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null
+                    || !NotificationManagerCompat.from(ctx).areNotificationsEnabled()) {
+                DiagnosticsLog.log("ENGAGE",
+                        "notification NOT shown (notifications off): \""
+                                + entry.optString("title", "") + "\"");
+                cb.onShown(false);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = nm.getNotificationChannel(CHANNEL_ID);
+                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    DiagnosticsLog.log("ENGAGE",
+                            "notification NOT shown (music channel off): \""
+                                    + entry.optString("title", "") + "\"");
+                    cb.onShown(false);
+                    return;
+                }
+            }
+        } catch (Throwable e) {
+            DiagnosticsLog.log("ENGAGE", "notification pre-check failed: " + e);
+            cb.onShown(false);
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        new Thread(() -> {
+            boolean shown = false;
+            try {
+                JSONObject track = entry.optJSONObject("track");
+                Bitmap cover = track != null
+                        ? fetchCover(track.optString("artworkUrl", "")) : null;
+                shown = post(appCtx, entry, cover);
+            } catch (Throwable e) {
+                DiagnosticsLog.log("ENGAGE", "notification failed: " + e);
+            }
+            cb.onShown(shown);
+        }, "flute-engage-cover").start();
+    }
+
+    private static boolean post(Context ctx, JSONObject entry, Bitmap cover) {
         try {
             ensureChannel(ctx);
             String title = entry.optString("title", "Flute");
@@ -474,23 +635,11 @@ final class EngagementNotifications {
             NotificationManager nm = (NotificationManager)
                     ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return false;
-            if (!NotificationManagerCompat.from(ctx).areNotificationsEnabled()) {
-                DiagnosticsLog.log("ENGAGE",
-                        "notification NOT shown (notifications off for Flute): \"" + title + "\"");
-                return false;
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel ch = nm.getNotificationChannel(CHANNEL_ID);
-                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
-                    DiagnosticsLog.log("ENGAGE",
-                            "notification NOT shown (music channel off): \"" + title + "\"");
-                    return false;
-                }
-            }
             JSONObject payload = new JSONObject();
             payload.put("tapId", entry.optString("id", "") + "|"
                     + entry.optLong("fireAt", System.currentTimeMillis()));
             payload.put("kind", entry.optString("kind", ""));
+            payload.put("slot", entry.optString("slot", ""));
             payload.put("title", title);
             payload.put("body", body);
             JSONObject track = entry.optJSONObject("track");
@@ -502,20 +651,18 @@ final class EngagementNotifications {
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             open.putExtra(EXTRA_PAYLOAD, payload.toString());
-            // Night hunt 2026-12-18: 400-bucket hash collided taps
-            // (second show overwrote the first notification's
-            // PendingIntent → wrong song opened). Mask to 16384
-            // buckets; also avoids Math.abs(Integer.MIN_VALUE).
             int requestCode = 9400 + (entry.optString("id", "").hashCode() & 0x3FFF);
             PendingIntent pi = PendingIntent.getActivity(
                     ctx, requestCode, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            // Aura-style icon (2026-12-22): small + large both the
-            // Flute icon. Timing/caps/algorithm untouched — user
-            // decides those later.
+            // Song HD cover as large icon; Flute icon ONLY when the
+            // cover fetch failed/timed out. Small icon stays the
+            // monochrome Flute silhouette. Own channel, media card
+            // untouched.
             NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
                     .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
-                    .setLargeIcon(FluteNotificationIcon.largeIcon(ctx))
+                    .setLargeIcon(cover != null ? cover
+                            : FluteNotificationIcon.largeIcon(ctx))
                     .setContentTitle(title)
                     .setContentText(body)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
@@ -523,15 +670,23 @@ final class EngagementNotifications {
                     .setContentIntent(pi)
                     .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT);
-            // Night hunt 2026-12-20: id range must not overlap the
-            // broadcast range (9200..109199) or the media card
-            // (1001) — same id + null tag REPLACES the other
-            // notification even across channels, so an engagement
-            // reminder could silently eat an unread announcement
-            // (and vice versa). 200000..1248575 is disjoint.
+            if (track != null) {
+                // Play Now: same payload PendingIntent as body tap —
+                // opens Flute and immediately plays THIS song
+                // (web manager consumes the tap payload), never an
+                // empty home screen. Distinct request code so the
+                // two intents never overwrite each other.
+                PendingIntent playPi = PendingIntent.getActivity(
+                        ctx, requestCode + 20000, open,
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                                | PendingIntent.FLAG_IMMUTABLE);
+                builder.addAction(android.R.drawable.ic_media_play,
+                        "▶ Play Now", playPi);
+            }
             int notifId = 200000 + (entry.optString("id", "").hashCode() & 0xFFFFF);
             nm.notify(notifId, builder.build());
-            DiagnosticsLog.log("ENGAGE", "notification shown: \"" + title + "\"");
+            DiagnosticsLog.log("ENGAGE", "notification shown: \"" + title
+                    + "\" cover=" + (cover != null ? "song" : "flute-icon-fallback"));
             return true;
         } catch (Throwable e) {
             DiagnosticsLog.log("ENGAGE", "notification failed: " + e);
@@ -550,7 +705,8 @@ final class EngagementNotifications {
             entry.put("body", "Test — real ones are picked from your taste, "
                     + "a few a day at most, never at night. Tap opens Flute.");
             entry.put("fireAt", System.currentTimeMillis());
-            return show(ctx, entry);
+            showAsync(ctx, entry, shown -> {});
+            return true;
         } catch (Throwable ignored) {
             return false;
         }

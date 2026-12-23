@@ -345,6 +345,26 @@ final class FluteWebBundle {
         }
     }
 
+    /** APK update par downloaded bundle invalidate (2026-12-23
+     *  "kuch change nahi dikha"): purane APK ka download kiya
+     *  web bundle naye APK ke seed ko shadow kar deta tha —
+     *  readBundleFile downloaded pehle padhta hai. Update ke
+     *  baad seed (naya web) jeete, fir maybeRefresh live web
+     *  dobara download karega. Web-first: live > seed > purana
+     *  downloaded, kabhi ulta nahi. */
+    static void invalidateDownloadedBundle(Context ctx) {
+        try {
+            deleteRecursively(bundleDir(ctx));
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_INDEX_HASH).remove(KEY_BUNDLE_NOTES)
+                    .remove(KEY_LAST_CHECK_MS).apply();
+            sLastCheckThisProcessMs = 0L;
+            DiagnosticsLog.log("WEB",
+                    "APK update — purana downloaded web bundle saaf, seed/live jeetega");
+        } catch (Throwable ignored) {
+        }
+    }
+
     static boolean hasLocalShell(Context ctx) {
         if (new File(bundleDir(ctx), "index.html").isFile()) return true;
         try (InputStream in = ctx.getAssets().open("www/index.html")) {

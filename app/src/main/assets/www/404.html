@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Flute — opening…</title>
+<script>
+  // GitHub Pages has no SPA fallback: a deep link like /flute/search
+  // serves this 404 page when the system restores the WebView at that
+  // route after the app process was killed (or the app sat unused for
+  // a long time). Remember the route the user was on, then go back to
+  // the app root — the app restores the saved route on load
+  // (main.tsx), so he lands exactly where he left off instead of a
+  // raw "404 — File not found" page.
+  (function () {
+    try {
+      var base = '/flute';
+      var path = window.location.pathname;
+      var route = path.indexOf(base) === 0 ? path.slice(base.length) : path;
+      if (!route) route = '/';
+      var target = route + window.location.search + window.location.hash;
+      sessionStorage.setItem('flute-redirect', target);
+    } catch (e) { /* storage unavailable — the plain redirect below still works */ }
+    window.location.replace('/flute/');
+  })();
+</script>
+</head>
+<body style="background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+  <p>Opening Flute…</p>
+</body>
+</html>
