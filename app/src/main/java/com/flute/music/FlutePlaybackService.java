@@ -282,6 +282,12 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    // Declared before warmupIdleStopRunnable: its lambda reads
+    // `player`, and a field initializer may not forward-reference
+    // a field declared below it (illegal forward reference,
+    // 1.8.81 build fail).
+    private ExoPlayer player;
+
     private final Runnable warmupIdleStopRunnable = () -> {
         try {
             if (sInstance != this) return;
@@ -297,7 +303,6 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     };
 
-    private ExoPlayer player;
     private MediaSession mediaSession;
     /** Session build tier: 2 = full (callback + activity + custom
      *  layout), 1 = callback + activity (custom layout failed —
@@ -7669,12 +7674,15 @@ public class FlutePlaybackService extends MediaSessionService {
                                             deadVid = info.loadEventInfo
                                                     .dataSpec.key;
                                         }
-                                        if (deadVid.isEmpty()
-                                                && info.mediaItem != null
-                                                && info.mediaItem.mediaId != null) {
-                                            deadVid = videoIdOf(
-                                                    info.mediaItem.mediaId);
-                                        }
+                                        // Media3 1.4.1 LoadErrorInfo has
+                                        // no mediaItem field (only
+                                        // loadEventInfo / mediaLoadData /
+                                        // exception / errorCount) — the
+                                        // dataSpec.key above (= videoId,
+                                        // the cache key) is the only id
+                                        // available here (1.8.81 build
+                                        // fail: cannot find symbol
+                                        // mediaItem).
                                         if (!deadVid.isEmpty()) {
                                             String deadUrl = info.loadEventInfo != null
                                                     && info.loadEventInfo.dataSpec != null
