@@ -96,6 +96,8 @@ public class MainActivity extends Activity {
      *  resets on every successful main-frame load. */
     private static final int MAX_SITE_RETRIES = 3;
     private int siteLoadAttempts = 0;
+    private int rendererGoneCount = 0;
+    private long rendererGoneWindowStartMs = 0;
     private final Handler retryHandler = new Handler(Looper.getMainLooper());
 
     /** v1.7.5: native offline screen (view_offline.xml), shown over the
@@ -1021,8 +1023,17 @@ public class MainActivity extends Activity {
                 // from localStorage by the web boot path, and the
                 // native service is re-synced, so the reload does not
                 // lose the session.
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - rendererGoneWindowStartMs > 60_000) {
+                    rendererGoneWindowStartMs = nowMs;
+                    rendererGoneCount = 0;
+                }
+                rendererGoneCount++;
                 DiagnosticsLog.log("WEB", "WebView renderer gone (crashed="
-                        + detail.didCrash() + ") — reloading site");
+                        + detail.didCrash() + ", count=" + rendererGoneCount
+                        + "/60s) — " + (rendererGoneCount > 3
+                        ? "reload roka, loop band" : "reloading site"));
+                if (rendererGoneCount > 3) return true;
                 pageReady = false;
                 // Black WebView again — logo back while it reloads.
                 reshowSplashOverlay();

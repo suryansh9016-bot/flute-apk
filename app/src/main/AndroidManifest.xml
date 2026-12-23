@@ -22,6 +22,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- Lets Flute ASK (never force) for battery-optimisation exemption
          from Settings / first-launch prompt, so OEM battery savers do
          not kill the playback service + lockscreen controls after a

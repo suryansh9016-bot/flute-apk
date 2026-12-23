@@ -319,7 +319,7 @@ public class FluteBridge {
                 }
             } catch (Exception ignored) {
             }
-            boolean battery = true;
+            boolean battery = false;
             try {
                 android.os.PowerManager pm = (android.os.PowerManager)
                         appContext.getSystemService(Context.POWER_SERVICE);

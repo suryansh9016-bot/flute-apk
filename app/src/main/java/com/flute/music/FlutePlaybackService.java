@@ -369,6 +369,18 @@ public class FlutePlaybackService extends MediaSessionService {
         return sNativePlaying;
     }
 
+    /** Asal baj raha hai ya nahi (pause par false) — ENGAGE
+     *  suppression ke liye; sNativePlaying pause par bhi true
+     *  rehta hai, usse hook hamesha dab jata tha. */
+    public static boolean isActuallyPlaying() {
+        try {
+            FlutePlaybackService svc = sInstance;
+            if (svc != null && svc.player != null
+                    && svc.player.getPlayWhenReady()) return true;
+        } catch (Throwable ignored) {}
+        return isWebEnginePlaying();
+    }
+
     // ---- Unified web-engine notification mode ----
     // ON: keepAliveStart from the web (YT fallback/downloaded).
     // OFF: a native item actually lands (ACTION_PLAY, advance,
@@ -8457,7 +8469,9 @@ public class FlutePlaybackService extends MediaSessionService {
             NetworkCapabilities caps =
                     cm.getNetworkCapabilities(active);
             return caps == null || !caps.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    || caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
         } catch (Throwable ignored) {
             return false;
         }

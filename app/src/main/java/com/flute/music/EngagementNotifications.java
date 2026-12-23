@@ -453,8 +453,7 @@ final class EngagementNotifications {
             // ExoPlayer / media card untouched.
             boolean playing = false;
             try {
-                playing = FlutePlaybackService.isNativePlaying()
-                        || FlutePlaybackService.isWebEnginePlaying();
+                playing = FlutePlaybackService.isActuallyPlaying();
             } catch (Throwable ignored) {}
             long lastOpen = lastOpenAt(ctx);
             if (playing || (lastOpen > 0 && now - lastOpen < 3L * 3600 * 1000)) {
