@@ -1,0 +1,35 @@
+name: temp-swap1880
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          RUN=51269004327
+          gh api repos/suryansh9016-bot/flute-apk/actions/runs/$RUN --jq '{status,conclusion,head_sha}'
+          test "$(gh api repos/suryansh9016-bot/flute-apk/actions/runs/$RUN --jq .conclusion)" = success
+          test "$(gh api repos/suryansh9016-bot/flute-apk/actions/runs/$RUN --jq .head_sha)" = d7f9633916017b0b8fe7df34004cf1129a4895e5
+          AID=$(gh api repos/suryansh9016-bot/flute-apk/actions/runs/$RUN/artifacts --jq '.artifacts[]|select(.name=="flute-apk")|.id')
+          echo ARTIFACT_ID=$AID
+          gh api repos/suryansh9016-bot/flute-apk/actions/artifacts/$AID/zip > /tmp/a.zip
+          cd /tmp && unzip -o a.zip && ls -l
+          APK=/tmp/app-release.apk
+          stat -c 'SIZE=%s' $APK
+          sha256sum $APK
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/aapt dump badging $APK | head -5
+          $BT/aapt dump badging $APK | grep -q "package: name='com.flute.music' versionCode='98' versionName='1.8.80'"
+          $BT/apksigner verify --print-certs $APK | tee /tmp/certs.txt
+          grep -qi 'ed9ba5a382090555155800529245cbc699f26eea068068388e30af0783e33e49' /tmp/certs.txt
+          echo VERIFY_OK
+          gh release delete temp-swap1880 --repo suryansh9016-bot/flute-apk --yes --cleanup-tag || true
+          gh release create temp-swap1880 $APK --repo suryansh9016-bot/flute-apk --title temp-swap1880 --notes temp
+          echo RELEASE_OK
