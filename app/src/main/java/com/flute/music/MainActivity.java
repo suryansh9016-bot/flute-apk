@@ -119,8 +119,8 @@ public class MainActivity extends Activity {
      *  ON at cold launch (layout default visible) and on
      *  renderer-gone reload; clear-on-success = web splashDone;
      *  clear-on-failure = offline screen shown / main-frame
-     *  error; expiry = onPageFinished+600ms (old web without the
-     *  signal) and a hard 8s cap from arming; reader =
+     *  error; expiry = #root-painted poll after onPageFinished (old
+     *  web without the signal) and a hard 20s cap from arming; reader =
      *  hideSplash() only, idempotent; proof-clear = Diagnostics
      *  "splash hide reason=... after Xms" line. In-app reloads
      *  (reconnect, retry) do NOT reshow it — a painted page is
@@ -129,7 +129,7 @@ public class MainActivity extends Activity {
     private long splashArmedAtMs = 0;
     private final Handler splashHandler = new Handler(Looper.getMainLooper());
     private final Runnable splashHardCap =
-            () -> hideSplash("hard-cap-8s");
+            () -> hideSplash("hard-cap-20s");
 
     /** v1.7: Spotify imports queued until the web page is ready.
      *  A share / CSV intent can arrive before the site has loaded (or
@@ -506,13 +506,19 @@ public class MainActivity extends Activity {
     private void armSplashOverlay() {
         splashArmedAtMs = System.currentTimeMillis();
         splashHandler.removeCallbacks(splashHardCap);
-        splashHandler.postDelayed(splashHardCap, 8000);
+        // 20s, not 8s (2026-12-23 "no black screen afterwards"):
+        // a slow first launch (no cached shell, slow network)
+        // could still be painting at 8s, and hiding then revealed
+        // an empty black WebView. The overlay stays until real
+        // paint; offline/error screens replace it sooner, and
+        // 20s is the never-stick bound.
+        splashHandler.postDelayed(splashHardCap, 20000);
     }
 
     /** Hide the splash overlay exactly once per arming. Reasons:
      *  web-first-paint (bridge splashDone, the normal path),
      *  page-finished (old web without the signal), offline/error
-     *  (offline screen takes over), hard-cap-8s (never stick). */
+     *  (offline screen takes over), hard-cap-20s (never stick). */
     void hideSplash(String reason) {
         splashHandler.removeCallbacks(splashHardCap);
         final View overlay = splashOverlay;
@@ -520,13 +526,47 @@ public class MainActivity extends Activity {
         DiagnosticsLog.log("WEB", "splash hide reason=" + reason
                 + " after " + (System.currentTimeMillis() - splashArmedAtMs)
                 + "ms");
-        // Short fade only — no hold. GONE at the end so it can
-        // never eat a tap on the painted page.
-        overlay.animate().alpha(0f).setDuration(150)
+        // Smooth handover (2026-12-23 "splash screen smooth
+        // banana" + "no black screen afterwards"): Home is
+        // already painted underneath (hide only fires on first
+        // paint), so a short alpha crossfade is logo -> Home in
+        // one motion — no snap, no black frame between. The
+        // logo itself never moves/scales. Taps pass through
+        // from the first fade frame.
+        overlay.setClickable(false);
+        overlay.setFocusable(false);
+        overlay.animate().cancel();
+        overlay.animate().alpha(0f).setDuration(200)
                 .withEndAction(() -> {
                     overlay.setVisibility(View.GONE);
                     overlay.setAlpha(1f);
+                    overlay.setClickable(true);
+                    overlay.setFocusable(true);
                 }).start();
+    }
+
+    /** Old-web splash fallback: hide only once #root has real
+     *  committed content (never onto empty black), polling every
+     *  120ms. Stops when the overlay is gone (splashDone won) or
+     *  the hard cap fires. */
+    private void checkSplashPainted() {
+        final View overlay = splashOverlay;
+        if (overlay == null || overlay.getVisibility() != View.VISIBLE) return;
+        try {
+            webView.evaluateJavascript(
+                    "(function(){var r=document.getElementById('root');"
+                            + "return !!(r&&r.childElementCount>0);})()",
+                    value -> {
+                        if ("true".equals(value)) {
+                            hideSplash("page-finished-painted");
+                        } else {
+                            splashHandler.postDelayed(
+                                    this::checkSplashPainted, 120);
+                        }
+                    });
+        } catch (Exception ignored) {
+            // WebView gone mid-check; hard cap still bounds it.
+        }
     }
 
     /** Renderer died: the WebView is black again, so the logo
@@ -535,6 +575,8 @@ public class MainActivity extends Activity {
         if (splashOverlay != null) {
             splashOverlay.animate().cancel();
             splashOverlay.setAlpha(1f);
+            splashOverlay.setClickable(true);
+            splashOverlay.setFocusable(true);
             splashOverlay.setVisibility(View.VISIBLE);
         }
         armSplashOverlay();
@@ -620,7 +662,7 @@ public class MainActivity extends Activity {
 
         webView = findViewById(R.id.webview);
         // Splash overlay is visible from the layout (cold launch);
-        // arm its 8s hard cap now. Hides on web first-paint
+        // arm its 20s hard cap now. Hides on web first-paint
         // signal, page-finished fallback, or offline screen.
         splashOverlay = findViewById(R.id.splash_overlay);
         armSplashOverlay();
@@ -807,11 +849,14 @@ public class MainActivity extends Activity {
                         || url.equals(FALLBACK_URL));
                 if (!appPage || mainFrameLoadFailed) return;
                 // Splash fallback for web builds without the
-                // first-paint signal: page finished + 600ms.
-                // New web hides it earlier via splashDone; this
-                // post is then a no-op (already GONE).
-                splashHandler.postDelayed(
-                        () -> hideSplash("page-finished"), 600);
+                // first-paint signal: poll until React has actually
+                // committed into #root, then hide. The old blind
+                // page-finished+600ms could hide onto an empty
+                // black page on a slow phone ("no black screen
+                // afterwards"). New web hides earlier via
+                // splashDone; the poll then no-ops (already GONE).
+                // Bounded by the 20s hard cap.
+                checkSplashPainted();
                 // v1.7: a share / CSV intent that arrived while the app
                 // was cold is queued until the page — and its
                 // __fluteImport* handlers — actually exists.
