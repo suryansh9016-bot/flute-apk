@@ -303,6 +303,20 @@ public final class FluteAudioCache {
         }
     }
 
+    /** Spans on disk hain? Cache abhi bana hi nahi (cold process,
+     *  warm-up se pehle pehla tap) to true — recorded format par
+     *  bharosa karo, SimpleCache/SQLite index banana extraction
+     *  (Next) ke raaste me mat ghusao; warm-up use peeche bana
+     *  deta hai aur tab se ye asal spans gin-ta hai. Reader:
+     *  resolver format-prefer + silent-refresh gate only. */
+    public static boolean hasSpansOrColdCache(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return false;
+        synchronized (LOCK) {
+            if (sCache == null) return true;
+        }
+        return getCachedBytes(ctx, videoId) > 0;
+    }
+
     /** Bytes actually on disk for this key (0 when nothing cached). */
     public static long getCachedBytes(Context ctx, String videoId) {
         if (videoId == null || videoId.isEmpty()) return 0;

@@ -110,16 +110,22 @@ self.addEventListener('fetch', (e) => {
   // fetches are opaque (no CORS), and opaque responses are
   // cacheable — a failed fetch falls back to the stored copy.
   if (isImage) {
+    // Data audit 2026-12-24: cache-first WITHOUT revalidation.
+    // Cover URLs are content-addressed (a new cover = a new URL),
+    // so the old stale-while-revalidate fetched every photo again
+    // on every app-open/tab-switch remount — up to MBs of repeat
+    // downloads for pictures already on the phone. Hit = serve
+    // from cache, zero network. Miss = fetch once and store.
     e.respondWith(
       caches.match(e.request).then((hit) => {
-        const network = fetch(e.request).then((res) => {
+        if (hit) return hit;
+        return fetch(e.request).then((res) => {
           if (res.ok || res.type === 'opaque') {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put(e.request, copy)).catch(() => {});
           }
           return res;
-        }).catch(() => hit);
-        return hit || network;
+        });
       })
     );
     return;

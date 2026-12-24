@@ -257,6 +257,9 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 public void onSuccess(Bitmap result) {
                     artworkPrefetchInFlight.remove(key);
                     if (result != null) {
+                        // Data-usage: loader bytes bahar nahi
+                        // milte, load ginti hi sachhi hai.
+                        FluteDataUsage.noteArtworkLoad();
                         noteArtwork(artworkUri, videoId, result, false);
                         DiagnosticsLog.log("NOTIF",
                                 "neighbour artwork prefetched \""
@@ -614,6 +617,13 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                         Bitmap bitmap = Futures.getDone(bitmapFuture);
                         if (bitmap != null) {
                             builder.setLargeIcon(bitmap);
+                            // Sirf pehli baar gino: cachedArt
+                            // maujood ho to ye wahi purani photo
+                            // hai, har card build par dobara
+                            // ginna jhooth hoga.
+                            if (cachedArt == null) {
+                                FluteDataUsage.noteArtworkLoad();
+                            }
                             noteArtwork(artworkUri, cardVideoId, bitmap);
                         } else if (cachedArt != null) {
                             builder.setLargeIcon(cachedArt);

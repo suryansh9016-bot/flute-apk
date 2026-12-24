@@ -54,6 +54,17 @@ object FluteStreamResolver {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = InnerTubeClient()
     @Volatile private var initialized = false
+    // Format-prefer ke liye (neeche recordedSpansFormat):
+    // FluteApplication.onCreate / warmUp / bridge constructor
+    // se milta hai. Null ho to prefer purana wala hi rehta hai.
+    @Volatile private var appContext: android.content.Context? = null
+
+    @JvmStatic
+    fun initContext(context: android.content.Context?) {
+        if (context != null && appContext == null) {
+            appContext = context.applicationContext
+        }
+    }
 
     // One urgent lane (tap/Next/retry) and one background lane
     // (neighbour/download/prefetch). An urgent request cancels
@@ -168,6 +179,7 @@ object FluteStreamResolver {
     @JvmStatic
     fun warmUp(context: android.content.Context?) {
         if (context == null) return
+        initContext(context)
         val appCtx = context.applicationContext
         Thread {
             val t0 = System.currentTimeMillis()
@@ -635,6 +647,25 @@ object FluteStreamResolver {
         holder == null || (!holder.done &&
             inFlight[holder.videoId] === holder)
 
+    /** Disk spans ka recorded format, jab spans asal me hon aur
+     *  wo format dead-marked na ho; warna "". Extraction thread
+     *  par chalta hai (main nahi): ek prefs read + cache index
+     *  query. Cache cold ho to index banane ke bajaye recorded
+     *  par bharosa (hasSpansOrColdCache) — pehla Next dheema
+     *  nahi hoga. Context na mile to "" = purana prefer. */
+    private fun recordedSpansFormat(videoId: String): String {
+        return try {
+            val ctx = appContext ?: return ""
+            val recorded = FluteAudioCache.recordedHeadFormat(ctx, videoId)
+            if (recorded != FORMAT_OPUS && recorded != FORMAT_M4A) return ""
+            if (isFormatDeadForVideo(videoId, recorded)) return ""
+            if (!FluteAudioCache.hasSpansOrColdCache(ctx, videoId)) return ""
+            recorded
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     private fun resolve(videoId: String, urgent: Boolean, started: Long,
                         holder: InFlight? = null): AudioResult {
         // Urgent-join upgrade (2026-12-22 recheck): when an urgent
@@ -647,12 +678,26 @@ object FluteStreamResolver {
         // sequential leg has already started cannot retroactively
         // parallelise that leg — it finishes/fails first, then
         // NewPipe runs exactly as before.
+        FluteDataUsage.noteExtraction()
         val urgentNow = urgent || holder?.urgent == true
         val opusFailed = isFormatDeadForVideo(videoId, FORMAT_OPUS)
         val m4aFailed = isFormatDeadForVideo(videoId, FORMAT_M4A)
+        // Format-flip evict fix (2026-12-24 data audit): disk par
+        // pehle se spans hon (maslan urgent play ke opus spans)
+        // aur background/download extraction m4a prefer karke
+        // m4a link laaye, to playback/download guard poora gaana
+        // removeResource kar deta tha — cached bytes barbaad,
+        // gaana dobara network se. Ab spans wala recorded format
+        // hi prefer hai, taaki link spans se mile. Dead-format
+        // mark iske UPAR hai: recorded format hi 403 se mara ho
+        // to use prefer nahi karenge (evict tab sahi hai, mara
+        // format bajega hi nahi). Spans na hon to purana niyam:
+        // background m4a (precache format), urgent khula ranking.
+        val recorded = recordedSpansFormat(videoId)
         val prefer = when {
             opusFailed && !m4aFailed -> FORMAT_M4A
             m4aFailed && !opusFailed -> FORMAT_OPUS
+            recorded.isNotEmpty() -> recorded
             !urgentNow -> FORMAT_M4A
             else -> ""
         }

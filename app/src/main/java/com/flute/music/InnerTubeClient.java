@@ -1,5 +1,7 @@
 package com.flute.music;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -154,6 +156,36 @@ public class InnerTubeClient {
     private volatile String visitorCookie = "";
     private static final long VISITOR_DATA_TTL_MS = 6L * 60L * 60L * 1000L;
 
+    // Visitor session persist (2026-12-24 data audit): homepage
+    // scrape 150-400KB har process start par hota tha, jabki
+    // visitorData 6h TTL ke andar waisa hi chalta hai. Poora
+    // session (VD+version+STS+cookie+fetchedAt) private prefs me
+    // rakho; naya process TTL ke andar wahi utha le, scrape sirf
+    // expiry ya token-rejection (invalidate) par. fetchedAt
+    // asal scrape ka samay hi rehta hai — load par reset kiya
+    // to TTL kabhi khatm hi nahi hota aur purana VD token
+    // rejection ki wajah banta. Context FluteApplication se
+    // ek baar; na mile to purana in-memory raasta.
+    private static final String VISITOR_PREFS = "flute_visitor_session";
+    private static volatile Context sAppContext = null;
+
+    public static void initContext(Context ctx) {
+        if (ctx != null && sAppContext == null) {
+            sAppContext = ctx.getApplicationContext();
+        }
+    }
+
+    private static SharedPreferences visitorPrefs() {
+        Context ctx = sAppContext;
+        if (ctx == null) return null;
+        try {
+            return ctx.getSharedPreferences(VISITOR_PREFS,
+                    Context.MODE_PRIVATE);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     // Session hygiene (20-audit native): VD + clientVersion + STS
     // + cookie are ONE session, committed atomically under this
     // lock only on scrape success (VD actually scraped), and
@@ -187,13 +219,68 @@ public class InnerTubeClient {
 
     private void commitVisitorSession(String vd, String version,
                                       long sts, String cookie) {
+        commitVisitorSession(vd, version, sts, cookie,
+                System.currentTimeMillis(), true);
+    }
+
+    private void commitVisitorSession(String vd, String version,
+                                      long sts, String cookie,
+                                      long fetchedAtMs, boolean persist) {
         synchronized (visitorSessionLock) {
             visitorData = vd == null ? "" : vd;
             scrapedWebClientVersion = version == null ? "" : version;
             scrapedSts = sts;
             visitorCookie = cookie == null ? "" : cookie;
-            visitorFetchedAtMs = visitorData.isEmpty()
-                    ? 0L : System.currentTimeMillis();
+            visitorFetchedAtMs = visitorData.isEmpty() ? 0L : fetchedAtMs;
+        }
+        if (!persist) return;
+        try {
+            SharedPreferences prefs = visitorPrefs();
+            if (prefs == null) return;
+            if (vd == null || vd.isEmpty()) {
+                prefs.edit().clear().apply();
+            } else {
+                prefs.edit()
+                        .putString("vd", vd)
+                        .putString("version",
+                                version == null ? "" : version)
+                        .putLong("sts", sts)
+                        .putString("cookie",
+                                cookie == null ? "" : cookie)
+                        .putLong("fetchedAtMs", fetchedAtMs)
+                        .apply();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Persisted session TTL ke andar ho aur is instance ke
+     *  session se naya ho to utha lo — homepage scrape bacha.
+     *  True = ab fresh VD haath me hai. */
+    private boolean loadPersistedVisitorSession() {
+        try {
+            SharedPreferences prefs = visitorPrefs();
+            if (prefs == null) return false;
+            String vd = prefs.getString("vd", "");
+            long fetchedAt = prefs.getLong("fetchedAtMs", 0L);
+            if (vd == null || vd.isEmpty() || fetchedAt <= 0L) return false;
+            long age = System.currentTimeMillis() - fetchedAt;
+            if (age < 0L || age >= VISITOR_DATA_TTL_MS) return false;
+            if (fetchedAt <= visitorFetchedAtMs
+                    && !visitorData.isEmpty()) {
+                return isVisitorDataFresh();
+            }
+            commitVisitorSession(vd,
+                    prefs.getString("version", ""),
+                    prefs.getLong("sts", 0L),
+                    prefs.getString("cookie", ""),
+                    fetchedAt, false);
+            DiagnosticsLog.log("POTOKEN",
+                    "visitor session prefs se utha (age "
+                            + (age / 60000L) + "m) — homepage scrape bacha");
+            return isVisitorDataFresh();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -1465,6 +1552,18 @@ public class InnerTubeClient {
     /** Stale/rejected visitorData hatao: us session ke cached token
      *  bhi evict, aur refresh throttle reset taaki re-scrape turant ho. */
     private void invalidateVisitorData(String expected) {
+        // Persisted copy bhi hatao, warna agla process (ya dusra
+        // instance) wahi rejected VD utha kar phir marega. Sirf
+        // tab jab persisted VD wahi rejected wala ho — kisi aur
+        // instance ka naya session na ude.
+        try {
+            SharedPreferences prefs = visitorPrefs();
+            if (prefs != null && expected != null
+                    && expected.equals(prefs.getString("vd", ""))) {
+                prefs.edit().clear().apply();
+            }
+        } catch (Throwable ignored) {
+        }
         synchronized (visitorSessionLock) {
             if (expected != null && expected.equals(visitorData)) {
                 // Whole session goes, not just the VD: a leftover
@@ -1837,6 +1936,10 @@ public class InnerTubeClient {
      *  every empty visitorData check can create another homepage request. */
     public void refreshVisitorData() {
         if (isVisitorDataFresh()) return;
+        // Pehle persisted session: TTL ke andar ho to scrape
+        // bilkul nahi (150-400KB homepage bacha). Scrape sirf
+        // expiry / kabhi-na-mila / rejection-invalidate par.
+        if (loadPersistedVisitorSession()) return;
         long now = System.currentTimeMillis();
         if (now - visitorRefreshAttemptAtMs < VISITOR_REFRESH_RETRY_MS) return;
         if (!visitorRefreshInFlight.compareAndSet(false, true)) return;

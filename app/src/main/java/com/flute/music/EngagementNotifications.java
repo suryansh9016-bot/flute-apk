@@ -813,6 +813,11 @@ final class EngagementNotifications {
                 }
                 bytes = out.toByteArray();
             }
+            // Data-usage: yahan download bytes asal me haath
+            // me hain, isliye artworkBytes me sachhe gine jate
+            // hain (notification loader wale sirf loads ginte).
+            FluteDataUsage.noteArtworkBytes(bytes.length);
+            FluteDataUsage.noteArtworkLoad();
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);

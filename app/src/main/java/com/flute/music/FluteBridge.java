@@ -83,6 +83,11 @@ public class FluteBridge {
         // PoToken (2026-12-22): sirf context save hota hai, hidden
         // WebView pehli player request par banta hai.
         FlutePoTokenManager.initialize(this.appContext);
+        // Data audit backup hooks (asal init FluteApplication
+        // me hai; ye idempotent hain, baseline reset nahi hota).
+        try { FluteDataUsage.init(this.appContext); } catch (Throwable ignored) {}
+        try { InnerTubeClient.initContext(this.appContext); } catch (Throwable ignored) {}
+        try { FluteStreamResolver.initContext(this.appContext); } catch (Throwable ignored) {}
         // v1.8.15 (BUG 3): a download that outlived the process left
         // no receiver behind — recover it (see
         // recoverPendingUpdateDownload).
@@ -179,6 +184,21 @@ public class FluteBridge {
             return DiagnosticsLog.toJson();
         } catch (Exception ignored) {
             return "[]";
+        }
+    }
+
+    /** Data-usage diagnostics (2026-12-24 data audit): session
+     *  TrafficStats delta + precache/download/artwork counters
+     *  + extraction/song ginti, JSON string me. Naya method hai
+     *  — purana web ise bulata hi nahi (capability-check web
+     *  side), purane APK par naya web method na milne par
+     *  andaaz par girta hai. Kabhi throw nahi karta. */
+    @JavascriptInterface
+    public String dataUsage() {
+        try {
+            return FluteDataUsage.snapshotJson(appContext);
+        } catch (Exception ignored) {
+            return "{}";
         }
     }
 
@@ -1758,6 +1778,8 @@ public class FluteBridge {
             final long[] lastReportMs = {0};
             CacheWriter writer = new CacheWriter(cds, spec, null,
                     (requestLength, bytesCached, newBytesCached) -> {
+                        // Data-usage ginti: naye aaye bytes hi.
+                        FluteDataUsage.noteDownloadBytes(newBytesCached);
                         long now = SystemClock.elapsedRealtime();
                         if (now - lastReportMs[0] >= 500) {
                             lastReportMs[0] = now;

@@ -89,9 +89,12 @@ final class FluteWebBundle {
     private static final String PREFS = "flute_web_bundle";
     private static final String KEY_LAST_CHECK_MS = "last_check_ms";
     private static final String KEY_INDEX_HASH = "index_hash";
+    private static final String KEY_INDEX_ETAG = "index_etag";
     private static final String KEY_BUNDLE_NOTES = "bundle_notes";
-    /** Re-check the live index at most this often per process run;
-     *  a fresh launch always may check once. */
+    /** Re-check the live index at most this often — throttle
+     *  persisted hai (last_check_ms), isliye fresh launch bhi
+     *  30m ke andar dobara fetch nahi karta jab bundle maujood
+     *  ho; ETag 304 uske baad body bytes bhi bacha deta hai. */
     private static final long CHECK_THROTTLE_MS = 30L * 60L * 1000L;
     private static final int MAX_FILE_BYTES = 6 * 1024 * 1024;
     private static final int MAX_TOTAL_BYTES = 10 * 1024 * 1024;
@@ -142,6 +145,25 @@ final class FluteWebBundle {
                 && bundleDir(ctx).isDirectory()) {
             return;
         }
+        // Persisted throttle (2026-12-24 data audit): pehle har
+        // process start bina shart index fetch karta tha, jabki
+        // last_check prefs me likha ja raha tha par padha nahi.
+        // Ab wahi 30m throttle process ke paar bhi lagta hai —
+        // offline bundle zyada se zyada 30m purana reh sakta
+        // hai, online raasta (network/SW) isse chhuta hi nahi.
+        // Bundle hi na ho to check hamesha chalega (pehla
+        // download late na ho). Clock peeche gaya ho (last
+        // check future me) to throttle nahi lagta.
+        try {
+            long lastCheck = ctx.getSharedPreferences(PREFS,
+                    Context.MODE_PRIVATE).getLong(KEY_LAST_CHECK_MS, 0L);
+            if (lastCheck > 0L && lastCheck <= now
+                    && now - lastCheck < CHECK_THROTTLE_MS
+                    && bundleDir(ctx).isDirectory()) {
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
         if (!isOnline(ctx)) return;
         if (!sRefreshing.compareAndSet(false, true)) return;
         final Context app = ctx.getApplicationContext();
@@ -157,15 +179,39 @@ final class FluteWebBundle {
     }
 
     private static void refreshNow(Context ctx) throws Exception {
-        byte[] index = fetch(SITE_URL + "index.html");
-        if (index == null || index.length == 0) return;
-        String hash = sha256Hex(index);
         android.content.SharedPreferences prefs =
                 ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        // ETag conditional fetch (2026-12-24 data audit): bundle
+        // maujood ho aur pichla ETag rakha ho to If-None-Match
+        // bhejo — index na badla ho to server 304 deta hai, body
+        // bytes zero. Hash check neeche backup ke roop me waisa
+        // hi hai (ETag na mile / server na de to purana raasta).
+        String knownEtag = prefs.getString(KEY_INDEX_ETAG, "");
+        boolean haveBundle = bundleDir(ctx).isDirectory()
+                && !prefs.getString(KEY_INDEX_HASH, "").isEmpty();
+        IndexFetch fetched = fetchIndex(
+                haveBundle && knownEtag != null && !knownEtag.isEmpty()
+                        ? knownEtag : null);
+        if (fetched == null) return;
         sLastCheckThisProcessMs = System.currentTimeMillis();
+        if (fetched.notModified) {
+            prefs.edit().putLong(KEY_LAST_CHECK_MS,
+                    sLastCheckThisProcessMs).apply();
+            return; // 304 — index wahi, body aaya hi nahi
+        }
+        byte[] index = fetched.body;
+        if (index == null || index.length == 0) return;
+        String hash = sha256Hex(index);
         if (hash.equals(prefs.getString(KEY_INDEX_HASH, ""))
                 && bundleDir(ctx).isDirectory()) {
-            prefs.edit().putLong(KEY_LAST_CHECK_MS, sLastCheckThisProcessMs).apply();
+            // Hash wahi: naya ETag (agar aaya) rakh lo taaki
+            // agli baar 304 mile, bundle dobara nahi utrega.
+            android.content.SharedPreferences.Editor ed = prefs.edit()
+                    .putLong(KEY_LAST_CHECK_MS, sLastCheckThisProcessMs);
+            if (fetched.etag != null && !fetched.etag.isEmpty()) {
+                ed.putString(KEY_INDEX_ETAG, fetched.etag);
+            }
+            ed.apply();
             return; // already the latest — one small fetch was the whole cost
         }
 
@@ -248,11 +294,16 @@ final class FluteWebBundle {
             }
         } catch (Throwable ignored) {
         }
-        prefs.edit()
+        android.content.SharedPreferences.Editor doneEd = prefs.edit()
                 .putString(KEY_INDEX_HASH, hash)
                 .putString(KEY_BUNDLE_NOTES, notes)
-                .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
-                .apply();
+                .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis());
+        if (fetched.etag != null && !fetched.etag.isEmpty()) {
+            doneEd.putString(KEY_INDEX_ETAG, fetched.etag);
+        } else {
+            doneEd.remove(KEY_INDEX_ETAG);
+        }
+        doneEd.apply();
         DiagnosticsLog.log("WEB", "offline bundle downloaded — latest web "
                 + (notes.isEmpty() ? "" : "(" + notes + ") ")
                 + total + " bytes, offline ab yehi chalega");
@@ -357,7 +408,7 @@ final class FluteWebBundle {
             deleteRecursively(bundleDir(ctx));
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .edit().remove(KEY_INDEX_HASH).remove(KEY_BUNDLE_NOTES)
-                    .remove(KEY_LAST_CHECK_MS).apply();
+                    .remove(KEY_LAST_CHECK_MS).remove(KEY_INDEX_ETAG).apply();
             sLastCheckThisProcessMs = 0L;
             DiagnosticsLog.log("WEB",
                     "APK update — purana downloaded web bundle saaf, seed/live jeetega");
@@ -401,6 +452,52 @@ final class FluteWebBundle {
                             NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
         } catch (Throwable t) {
             return true;
+        }
+    }
+
+    /** Index fetch ka natija: 304 (notModified, body null) ya
+     *  200 body + server ka ETag (ho to). */
+    private static final class IndexFetch {
+        final boolean notModified;
+        final byte[] body;
+        final String etag;
+        IndexFetch(boolean notModified, byte[] body, String etag) {
+            this.notModified = notModified;
+            this.body = body;
+            this.etag = etag;
+        }
+    }
+
+    /** Index ke liye conditional GET. ifNoneMatch null = aam
+     *  fetch. Fail par null (purana bundle waisa hi chalta hai,
+     *  throttle stamp nahi lagta taaki agli baar phir try ho). */
+    private static IndexFetch fetchIndex(String ifNoneMatch) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(SITE_URL + "index.html")
+                    .openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(15000);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            if (ifNoneMatch != null && !ifNoneMatch.isEmpty()) {
+                conn.setRequestProperty("If-None-Match", ifNoneMatch);
+            }
+            int code = conn.getResponseCode();
+            if (code == 304) {
+                return new IndexFetch(true, null, ifNoneMatch);
+            }
+            if (code != 200) return null;
+            String etag = conn.getHeaderField("ETag");
+            try (InputStream in = conn.getInputStream()) {
+                byte[] body = readAll(in, MAX_FILE_BYTES);
+                if (body == null) return null;
+                return new IndexFetch(false, body, etag);
+            }
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 

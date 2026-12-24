@@ -276,6 +276,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             cancelPendingLoad("sleep timer");
+            clearRecoveryIntent("sleep timer");
             if (player != null) player.pause();
             syncWifiLock("sleep timer");
             persistPlaybackIntentFromPlayer();
@@ -704,6 +705,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // audio. Cancelling the load is not a teardown: the
             // player/session/card all stay exactly where they are.
             cancelErrorRetry("web engine fallback");
+            clearRecoveryIntent("web engine fallback");
             cancelPendingLoad("web engine fallback");
             clearOptimisticCard();
             try { disarmStallWatchdog(false); } catch (Throwable ignored) {}
@@ -1001,6 +1003,24 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Runnable foregroundHoldVerifyRunnable = () -> {
         foregroundHoldVerifyArmed = false;
         runPausedForegroundHold(true, false);
+        // Doosri verify ~4s par (2026-12-24 Sweater Weather:
+        // hold log aaya par card phir gayab — Media3 ka cancel
+        // update hold+750ms verify ke BAAD bhi land ho sakta
+        // hai, fir 15/30s heartbeat tak card nahi). Ye check
+        // sirf card missing ho tab re-post karta hai
+        // (runPausedForegroundHold dedupe), blink nahi. Clear:
+        // cancelPausedForegroundHold callbacks kaat deta hai;
+        // ek hi extra run, loop nahi.
+        mainHandler.postDelayed(foregroundHoldVerify2Runnable, 4_000);
+    };
+    private final Runnable foregroundHoldVerify2Runnable = () -> {
+        if (cardShouldBePosted() && !isCardPosted()) {
+            DiagnosticsLog.log("NOTIF",
+                    "card hold verify2: card gayab mila — re-post");
+            foregroundHeldNotification = null;
+            foregroundHeldSignature = "";
+            runPausedForegroundHold(true, false);
+        }
     };
 
     /** Re-promote after Media3's pause demote. Short delay so
@@ -1038,6 +1058,7 @@ public class FlutePlaybackService extends MediaSessionService {
             foregroundHoldVerifyArmed = false;
             mainHandler.removeCallbacks(foregroundHoldRunnable);
             mainHandler.removeCallbacks(foregroundHoldVerifyRunnable);
+            mainHandler.removeCallbacks(foregroundHoldVerify2Runnable);
             mainHandler.removeCallbacks(positionHeartbeatRunnable);
             mainHandler.removeCallbacks(resurrectionCleanupRunnable);
         } catch (Throwable ignored) {
@@ -1224,9 +1245,13 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             if (player == null || player.getCurrentMediaItem() == null) return;
             int state = player.getPlaybackState();
-            boolean wasPlaying = player.getPlayWhenReady()
+            boolean wasPlaying = (player.getPlayWhenReady()
                     && state != Player.STATE_ENDED
-                    && state != Player.STATE_IDLE;
+                    && state != Player.STATE_IDLE)
+                    // Error/IDLE pal me kill ho to bhi sach
+                    // was-playing hai — restart wahi se resume.
+                    || recoveryIntentActiveFor(
+                            player.getCurrentMediaItem().mediaId);
             long position = state == Player.STATE_ENDED
                     ? 0 : player.getCurrentPosition();
             persistPlaybackIntent(sNativePlaying, wasPlaying, position);
@@ -1746,6 +1771,39 @@ public class FlutePlaybackService extends MediaSessionService {
      *  the in-place retry extracts. */
     private static volatile long sErrorMaskUntilMs = 0;
     private static volatile String sErrorMaskMediaId = "";
+    /** Never-stop recovery intent (2026-12-24, Sweater Weather
+     *  17:17: Source error 2000 mid-song -> web reconnect ->
+     *  pauseForExplicitPlay flipped playWhenReady off -> PLAY
+     *  landed -> PAUSED + card gayab, gaana band). Rule: bina
+     *  user pause ke gaana rukna hi nahi chahiye. ON: onPlayerError
+     *  / stall terminal while playWhenReady (user sun raha tha),
+     *  mediaId + position + 90s expiry ke saath. OFF: READY+playing
+     *  (watchdog khud dekhta hai), user pause/stop/toggle-pause/
+     *  sleep/noisy (clearRecoveryIntent), explicit different play,
+     *  hard stop/destroy, expiry. Readers: retry landings (play()
+     *  playWhenReady par nirbhar nahi), recovery watchdog (stale
+     *  pause / focus flap / landing-paused par play re-assert,
+     *  bounded reasserts), errorMaskActive. Focus-loss/noisy
+     *  reason par watchdog ladta nahi — ExoPlayer regain par
+     *  khud resume karta hai, noisy intent saaf kar deta hai. */
+    private static volatile String sRecoveryMediaId = "";
+    private static volatile long sRecoveryPosMs = 0;
+    private static volatile long sRecoveryUntilMs = 0;
+    private static volatile int sRecoveryReasserts = 0;
+    private static final long RECOVERY_INTENT_MS = 90_000;
+    private static final int MAX_RECOVERY_REASSERTS = 6;
+    /** Play-landing generation: har asal play landing (ACTION_PLAY,
+     *  advance landing, timeline seek) bump. pauseForExplicitPlay /
+     *  pauseForTapSilence enqueue par gen pakadte hain; runnable
+     *  chalne tak gen badal gaya matlab naya gaana land ho chuka —
+     *  purana pause stale hai, skip (warna cache-hit extraction
+     *  ke baad wala pause naye gaane ko rok deta tha). User pause
+     *  (ACTION_PAUSE/toggle) is raaste se nahi aata, kabhi skip
+     *  nahi hota. */
+    private static final AtomicLong sPlayLandingGen = new AtomicLong(0);
+    /** Last onPlayWhenReadyChanged reason (diagnostics + watchdog
+     *  focus gate). -1 = abhi koi event nahi. */
+    private volatile int lastPlayWhenReadyReason = -1;
     /** Format class the resolver last served per MEDIAID
      *  (videoId#instanceId) — with flute-queue:// URIs the
      *  failed URL carries no format, so 2004 marking / READY
@@ -1792,12 +1850,119 @@ public class FlutePlaybackService extends MediaSessionService {
             sResolvedDiagByVideoId =
             new java.util.concurrent.ConcurrentHashMap<>();
     private boolean errorMaskActive() {
-        return System.currentTimeMillis() < sErrorMaskUntilMs
-                && player != null && player.getPlayWhenReady()
-                && player.getCurrentMediaItem() != null
-                && sErrorMaskMediaId.equals(
-                        player.getCurrentMediaItem().mediaId);
+        if (player == null || player.getCurrentMediaItem() == null) {
+            return false;
+        }
+        String curId = player.getCurrentMediaItem().mediaId;
+        // Recovery intent ke dauraan playWhenReady stale-pause se
+        // gir bhi jaye to mask card ko BUFFERING dikha kar
+        // foreground rakhta hai — demote/cancel blink band.
+        return (System.currentTimeMillis() < sErrorMaskUntilMs
+                && player.getPlayWhenReady()
+                && sErrorMaskMediaId.equals(curId))
+                || recoveryIntentActiveFor(curId);
     }
+
+    private static boolean recoveryIntentActiveFor(String mediaId) {
+        return mediaId != null && !mediaId.isEmpty()
+                && mediaId.equals(sRecoveryMediaId)
+                && System.currentTimeMillis() < sRecoveryUntilMs;
+    }
+
+    /** Recovery intent ON + watchdog arm. Main thread. */
+    private void armRecoveryIntent(String mediaId, long posMs,
+                                   String why) {
+        if (mediaId == null || mediaId.isEmpty()) return;
+        boolean fresh = !mediaId.equals(sRecoveryMediaId)
+                || System.currentTimeMillis() >= sRecoveryUntilMs;
+        sRecoveryMediaId = mediaId;
+        sRecoveryPosMs = Math.max(0, posMs);
+        sRecoveryUntilMs = System.currentTimeMillis()
+                + RECOVERY_INTENT_MS;
+        if (fresh) sRecoveryReasserts = 0;
+        DiagnosticsLog.log("RECONNECT", "recovery intent ON ("
+                + why + ") \"" + mediaId + "\" pos="
+                + sRecoveryPosMs + "ms — bina user pause ke gaana"
+                + " wahi se khud bajega");
+        mainHandler.removeCallbacks(recoveryWatchdogRunnable);
+        mainHandler.postDelayed(recoveryWatchdogRunnable, 2_500);
+    }
+
+    private void clearRecoveryIntent(String why) {
+        if (sRecoveryMediaId.isEmpty()) return;
+        DiagnosticsLog.log("RECONNECT", "recovery intent OFF ("
+                + why + ") \"" + sRecoveryMediaId + "\"");
+        sRecoveryMediaId = "";
+        sRecoveryPosMs = 0;
+        sRecoveryUntilMs = 0;
+        sRecoveryReasserts = 0;
+        mainHandler.removeCallbacks(recoveryWatchdogRunnable);
+    }
+
+    /** Never-stop watchdog: recovery intent zinda hai par gaana
+     *  nahi baj raha (stale pause, landing paused, IDLE error
+     *  bina retry ke) to card pehle, fir play re-assert — wahi
+     *  position se. Bounded: 90s expiry + MAX reasserts, READY+
+     *  playing par khud OFF. Focus-loss par nahi ladta (call/
+     *  dusri app — ExoPlayer regain par resume karega); user
+     *  pause intent pehle hi saaf kar deta hai. */
+    private final Runnable recoveryWatchdogRunnable = new Runnable() {
+        @Override public void run() {
+            try {
+                if (sInstance != FlutePlaybackService.this
+                        || sWebEngineActive || player == null
+                        || sRecoveryMediaId.isEmpty()) return;
+                if (System.currentTimeMillis() >= sRecoveryUntilMs) {
+                    clearRecoveryIntent("expiry 90s");
+                    return;
+                }
+                MediaItem cur = player.getCurrentMediaItem();
+                if (cur == null
+                        || !sRecoveryMediaId.equals(cur.mediaId)) {
+                    clearRecoveryIntent("item badal gaya");
+                    return;
+                }
+                int state = player.getPlaybackState();
+                if (player.isPlaying()) {
+                    clearRecoveryIntent("gaana baj gaya");
+                    return;
+                }
+                boolean retryRunning =
+                        errorRetryInFlightFor(cur.mediaId);
+                boolean focusHeld = lastPlayWhenReadyReason
+                        == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                        && !player.getPlayWhenReady();
+                if (!retryRunning && !focusHeld
+                        && state != Player.STATE_ENDED
+                        && sRecoveryReasserts
+                                < MAX_RECOVERY_REASSERTS
+                        && (!player.getPlayWhenReady()
+                            || state == Player.STATE_IDLE)) {
+                    sRecoveryReasserts++;
+                    ensureCardPosted("recovery watchdog");
+                    if (state == Player.STATE_IDLE) {
+                        int idx = player.getCurrentMediaItemIndex();
+                        player.seekTo(idx, sRecoveryPosMs);
+                        player.prepare();
+                    }
+                    player.play();
+                    DiagnosticsLog.log("RECONNECT",
+                            "recovery watchdog: gaana ruka tha"
+                            + " (state=" + state
+                            + " playWhenReady="
+                            + player.getPlayWhenReady()
+                            + " reason=" + lastPlayWhenReadyReason
+                            + ") — card pehle, play re-assert #"
+                            + sRecoveryReasserts + " pos="
+                            + sRecoveryPosMs + "ms");
+                }
+                mainHandler.postDelayed(this, 2_500);
+            } catch (Throwable t) {
+                DiagnosticsLog.log("RECONNECT",
+                        "recovery watchdog failed: " + t);
+            }
+        }
+    };
     private static final long ERROR_RETRY_TIMEOUT_MS = 30_000;
     /** How long an exhausted/failed incident stays a tombstone:
      *  long enough that a double-fired error dedupes on a stable
@@ -2292,17 +2457,35 @@ public class FlutePlaybackService extends MediaSessionService {
     public static void pauseForExplicitPlay(String videoId) {
         FlutePlaybackService s = sInstance;
         if (s == null || videoId == null || videoId.isEmpty()) return;
+        final long genAtEnqueue = sPlayLandingGen.get();
         s.mainHandler.post(() -> {
             try {
                 if (s.player == null
                         || s.player.getCurrentMediaItem() == null) return;
+                // Stale pause guard: enqueue ke baad koi play land
+                // ho gaya to ye pause purane gaane ke liye tha —
+                // naye ko rokna hi Sweater Weather wala bug hai.
+                if (sPlayLandingGen.get() != genAtEnqueue) {
+                    DiagnosticsLog.log("ENGINE",
+                            "stale explicit-play pause skipped —"
+                            + " play land ho chuka tha");
+                    return;
+                }
+                // Same song = reconnect/replay, old audio nahi hai:
+                // pause karne se playWhenReady girta tha aur
+                // landing paused reh jati thi (Sweater Weather
+                // 17:17, pos 188s par isSameSongAlreadyStarting
+                // ka 8s guard bhi fail). ACTION_PLAY khud seek+
+                // play karega; beech me silence chahiye hi nahi.
+                if (videoId.equals(videoIdOf(
+                        s.player.getCurrentMediaItem().mediaId))) {
+                    return;
+                }
                 // Tap on a DIFFERENT song supersedes a 2004 retry
                 // still extracting for the old one — its landing
                 // must not resurrect the old song over the tap.
-                if (!videoId.equals(videoIdOf(
-                        s.player.getCurrentMediaItem().mediaId))) {
-                    s.cancelErrorRetry("explicit play tap");
-                }
+                s.cancelErrorRetry("explicit play tap");
+                s.clearRecoveryIntent("explicit different play");
                 if (s.isSameSongAlreadyStarting(videoId)) return;
                 if (s.player.getPlayWhenReady()) {
                     s.player.pause();
@@ -2349,8 +2532,18 @@ public class FlutePlaybackService extends MediaSessionService {
     public static void pauseForTapSilence() {
         FlutePlaybackService s = sInstance;
         if (s == null) return;
+        final long genAtEnqueue = sPlayLandingGen.get();
         s.mainHandler.post(() -> {
             try {
+                // Stale tap-silence: naya gaana land ho chuka to
+                // ye pause usi ko rok dega — skip (user pause
+                // ACTION_PAUSE se aata hai, ye raasta nahi).
+                if (sPlayLandingGen.get() != genAtEnqueue) {
+                    DiagnosticsLog.log("ENGINE",
+                            "stale tap-silence pause skipped —"
+                            + " play land ho chuka tha");
+                    return;
+                }
                 if (s.player != null && s.player.getPlayWhenReady()) {
                     s.player.pause();
                     s.persistPlaybackIntentFromPlayer();
@@ -4195,6 +4388,19 @@ public class FlutePlaybackService extends MediaSessionService {
             if (videoId == null || videoId.isEmpty()
                     || url == null || url.isEmpty()) return;
             if (isOfflineNow()) return;
+            // Metered data bachat (2026-12-24 data audit):
+            // remaining 2 = +2 gaana, uske 256KB head bytes aksar
+            // skip par barbaad hote hain. Metered network par +2
+            // bytes band; +1 (remaining 3, 512KB) bilkul waisa
+            // hi — instant Next ka asal kaam wahi hai. +2 link
+            // garam rehta hai, Next par buffering hi lagegi.
+            if (remaining == 2
+                    && FluteDataUsage.isMetered(getApplicationContext())) {
+                DiagnosticsLog.log("ENGINE",
+                        "metered network — +2 precache band \""
+                        + videoId + "\" (+1 waisa hi)");
+                return;
+            }
             if (player == null || !player.getPlayWhenReady()) return;
             // Current gaana buffer ho raha ho to bytes pre-cache
             // usi pipe se na lade — READY ke baad (bounded defer,
@@ -4252,6 +4458,8 @@ public class FlutePlaybackService extends MediaSessionService {
                         // cancel the job (cancelAllPrecache hooks),
                         // so job.cancelled is the authoritative gate.
                         if (job.cancelled || isOfflineNow()
+                                || (remaining == 2 && FluteDataUsage
+                                        .isMetered(getApplicationContext()))
                                 || (staleGeneration
                                     && !isStillNeighbour(videoId))) {
                             DiagnosticsLog.log("ENGINE",
@@ -4286,8 +4494,15 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (base == null) return;
                         DataSpec spec = base.buildUpon()
                                 .setLength(target).build();
-                        CacheWriter writer =
-                                new CacheWriter(cds, spec, null, null);
+                        // ProgressListener sirf data-usage ginti
+                        // ke liye: newBytesCached = disk par naye
+                        // aaye bytes (pehle se cached spans skip
+                        // hote hain, dobara nahi gine jate).
+                        CacheWriter writer = new CacheWriter(cds, spec,
+                                null, (requestLength, bytesCached,
+                                        newBytesCached) ->
+                                        FluteDataUsage.notePrecacheBytes(
+                                                newBytesCached));
                         job.writer = writer;
                         if (job.cancelled) {
                             try { writer.cancel(); }
@@ -4424,7 +4639,12 @@ public class FlutePlaybackService extends MediaSessionService {
             // next card's bitmap into the provider's 3-bitmap LRU
             // now, so Next posts with photo at 0ms. Display-only,
             // no re-post, design/buttons/heart untouched.
-            if (notificationProvider != null) {
+            // Metered par sirf +1 ki artwork (remaining 3):
+            // +2/+3 ki photo skip par barbaad, card par photo
+            // us gaane ke bajne par waise bhi load hogi.
+            if (notificationProvider != null
+                    && (remaining >= 3 || !FluteDataUsage
+                            .isMetered(getApplicationContext()))) {
                 notificationProvider.prefetchArtwork(nextVideoId,
                         nextArtworkUrl.isEmpty()
                                 ? ytThumbnailUrl(nextVideoId)
@@ -4749,6 +4969,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         DiagnosticsLog.log("ENGINE",
                                 "native advance offline — parking at index "
                                 + playableIndex + ", no skip chain");
+                        // Net wapas aate hi yahi entry khud baje
+                        // (resumeParkedForNetwork pointer entry
+                        // reload karta hai) — pehle park ke baad
+                        // manual Play hi raasta tha.
+                        parkedWasPlaying = true;
+                        parkedForNetwork = true;
+                        clearRecoveryIntent("offline advance park");
                         schedulePausedForegroundHold(true);
                         return;
                     }
@@ -4768,6 +4995,16 @@ public class FlutePlaybackService extends MediaSessionService {
                 sLastAdvanceAtMs = System.currentTimeMillis();
                 DiagnosticsLog.log("ENGINE", "native advance gave up at index "
                         + playableIndex + " — pointer left there, Next moves past it");
+                // Never-stop: give-up par silence nahi — purana
+                // loaded gaana resume, warna refill/wrap
+                // (refill-origin branch neeche apna recovery
+                // karta hai, dohra nahi).
+                if (!(sRefillOriginFirstNewIndex >= 0
+                        && playableIndex >= sRefillOriginFirstNewIndex
+                        && sRefillOriginSeedIndex >= 0)) {
+                    refillFailedRecovery(
+                            "advance extraction gave up");
+                }
                 // Audit batch B: refill-origin give-up recovers
                 // like a failed refill — pointer back to the seed
                 // song, then wrap (repeat-all) or resume it. The
@@ -4844,9 +5081,11 @@ public class FlutePlaybackService extends MediaSessionService {
             if (applyTimeline(
                     "native advance resolved", playableIndex,
                     startPositionMs, true)) {
+                ensureCardPosted("native advance landing");
                 player.seekTo(playableIndex,
                         Math.max(0, startPositionMs));
                 player.play();
+                sPlayLandingGen.incrementAndGet();
                 persistPlaybackIntent(true, true, startPositionMs);
                 updateCustomLayout(true);
                 DiagnosticsLog.log("REFILL", "target CONFIRMED playing \""
@@ -5192,8 +5431,10 @@ public class FlutePlaybackService extends MediaSessionService {
             if (player.getPlaybackState() == Player.STATE_IDLE) {
                 player.prepare();
             }
+            ensureCardPosted("timeline seek landing");
             player.seekTo(playableIndex, Math.max(0, startPositionMs));
             player.play();
+            sPlayLandingGen.incrementAndGet();
             clearPendingAdvance();
             clearOptimisticCard();
             clearWebEngineMode("timeline seek");
@@ -5248,8 +5489,30 @@ public class FlutePlaybackService extends MediaSessionService {
                     || !"m4a".equals(cached.formatClass)) return;
             long ageMs = System.currentTimeMillis()
                     - cached.fetchedAtMs;
-            if (ageMs < 75_000L) return;
+            // Data audit 2026-12-24: 75s -> 240s. m4a link 5m
+            // (urgent cap) valid rehta hai; 75s par mint karna
+            // har gaane me ek bekaar extraction tha. 240s par
+            // bhi span-boundary se pehle fresh link cache me
+            // aa jata hai, aur 403 retry chain peeche hai hi.
+            if (ageMs < 240_000L) return;
             if (isOfflineNow()) return;
+            // Format-flip jod: disk spans opus ke hon to m4a
+            // refresh link playback guard se opus spans evict
+            // karwata, aur resolver ab recorded opus prefer
+            // karta hai isliye mint opus laakar neeche m4a
+            // check par girta — dono haal me extraction barbaad.
+            // Opus-spans gaane ka link urgent extraction (opus
+            // prefer) se hi taza hoga.
+            try {
+                String recorded = FluteAudioCache.recordedHeadFormat(
+                        getApplicationContext(), videoId);
+                if ("opus".equals(recorded) && FluteAudioCache
+                        .hasSpansOrColdCache(
+                                getApplicationContext(), videoId)) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
             long now = System.currentTimeMillis();
             Long last = sSilentRefreshAtMs.get(videoId);
             if (last != null && now - last < 90_000L) return;
@@ -6035,6 +6298,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // session. Deny the command so ExoPlayer never
                 // reaches STATE_IDLE with an empty timeline.
                 cancelPendingLoad("session stop -> pause");
+                clearRecoveryIntent("session stop");
                 if (player != null) player.pause();
                 persistPlaybackIntentFromPlayer();
                 // A swipe-dismiss while already paused fires no
@@ -6441,6 +6705,21 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             syncWifiLock("isPlaying=" + isPlaying);
+            // Data-usage ginti: pehla gaana (PLAYLIST_CHANGED
+            // transition) yahan gina jata hai; wahi gaana resume
+            // dobara nahi (dedupe DataUsage me).
+            if (isPlaying && !sWebEngineActive && player != null) {
+                try {
+                    MediaItem cur = player.getCurrentMediaItem();
+                    if (cur != null && cur.mediaId != null
+                            && !cur.mediaId.isEmpty()
+                            && !FluteQueueTimeline
+                                    .isPlaceholderMediaId(cur.mediaId)) {
+                        FluteDataUsage.noteSongStarted(cur.mediaId, false);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             if (sWebEngineActive) {
                 updateCustomLayout(sWebEnginePlaying);
                 schedulePausedForegroundHold(false);
@@ -6482,6 +6761,25 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            lastPlayWhenReadyReason = reason;
+            if (!playWhenReady) {
+                // PAUSED kisne kiya — reason hamesha log me:
+                // 1=user 2=focus-loss 3=noisy 4=remote 5=ended.
+                DiagnosticsLog.log("STATE", "playWhenReady OFF"
+                        + " reason=" + reason
+                        + (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+                                ? " (user/remote pause)"
+                            : reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                                ? " (audio focus gaya)"
+                            : reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+                                ? " (headphone/BT disconnect)"
+                            : ""));
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                    // Headphone nikla = user-ish pause, recovery
+                    // speaker par nahi bajayegi.
+                    clearRecoveryIntent("audio becoming noisy");
+                }
+            }
             syncWifiLock("playWhenReady=" + playWhenReady);
             armPositionHeartbeat();
             // Recheck 2026-12-24 (batch B): paused-READY resume
@@ -6516,6 +6814,22 @@ public class FlutePlaybackService extends MediaSessionService {
             } else {
                 armStallWatchdog();
             }
+        }
+
+        @Override
+        public void onPlaybackSuppressionReasonChanged(int reason) {
+            // Focus/unsuitable-output suppression: isPlaying
+            // false par playWhenReady true — web PAUSED flap ka
+            // asal kaaran yahi log batayega. Recovery intent
+            // zinda rehta hai; suppression hate hi ExoPlayer
+            // khud bajata hai, watchdog sirf nazar rakhta hai.
+            DiagnosticsLog.log("STATE", "playback suppression"
+                    + " reason=" + reason
+                    + (reason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                            ? " (hata — bajna chahiye)"
+                        : reason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+                            ? " (transient focus loss)"
+                        : " (unsuitable output)"));
         }
 
         @Override
@@ -6566,8 +6880,9 @@ public class FlutePlaybackService extends MediaSessionService {
     // neighbour head bytes (512KB m4a) disk se bajte hain, uske
     // baad wala span usi purane link se khulta hai jo urgent cap
     // (m4a 5m) ke andar hote hue bhi 403 de sakta hai (Synergy
-    // age 3m19s). Playback open par link 75s se purana ho to
-    // peeche se fresh m4a link mint karke URL cache me daal do —
+    // age 3m19s). Playback open par link 240s se purana ho to
+    // (data audit: pehle 75s tha, link 5m valid hai) peeche se
+    // fresh m4a link mint karke URL cache me daal do —
     // span-boundary resolver wahi fresh link uthayega, gaana
     // rukega nahi. ON: resolveQueueStreamSync cache-hit.
     // Clear: 90s baad prune (maybeSilentLinkRefresh put par),
@@ -6778,6 +7093,11 @@ public class FlutePlaybackService extends MediaSessionService {
                     mainHandler.postDelayed(this, STALL_CHECK_MS);
                     return;
                 }
+                // Stall = gaana bajte-bajte ruka: recovery intent
+                // arm taaki retry landing/watchdog play pakka kare.
+                armRecoveryIntent(mediaId,
+                        Math.max(0, player.getCurrentPosition()),
+                        "stall watchdog stage " + stallStage);
                 if (stallStage <= 3 && handleStreamError2004(item, false)) {
                     DiagnosticsLog.log("RECONNECT", "stall watchdog: stage "
                             + stallStage + " for \"" + vid
@@ -7205,6 +7525,22 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
             }
             DiagnosticsLog.log("STATE", "native transition to " + id + " reason=" + reasonName);
+            // Data-usage ginti: asal naya gaana shuru (AUTO/
+            // SEEK/REPEAT, placeholder nahi). Pehla gaana
+            // PLAYLIST_CHANGED se aata hai, wo isPlaying wala
+            // hook gin-ta hai; dono ka dedupe DataUsage me hai.
+            if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                    || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+                    && mediaItem != null && mediaItem.mediaId != null
+                    && !mediaItem.mediaId.isEmpty()
+                    && !FluteQueueTimeline.isPlaceholderMediaId(
+                            mediaItem.mediaId)
+                    && player != null && player.getPlayWhenReady()) {
+                FluteDataUsage.noteSongStarted(mediaItem.mediaId,
+                        reason == Player
+                                .MEDIA_ITEM_TRANSITION_REASON_REPEAT);
+            }
             // The item now current dictates the request UA (see
             // sUserAgentByMediaId); unknown items use the default
             // their NewPipe/download URL was fetched with.
@@ -7517,13 +7853,31 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             DiagnosticsLog.log("REFILL", "refill recovery: " + why);
             if (sRepeatAll && wrapRepeatAll()) return;
-            if (player != null && !player.getPlayWhenReady()) {
+            // Purana gaana loaded hai (tap-silence se paused ya
+            // ENDED) to wahi resume/restart — silence se behtar.
+            // User pause par ye raasta aata hi nahi (advance/
+            // refill user pause se cancel ho jata hai).
+            if (player != null
+                    && player.getCurrentMediaItem() != null
+                    && !FluteQueueTimeline.isPlaceholderMediaId(
+                            player.getCurrentMediaItem().mediaId)) {
                 int state = player.getPlaybackState();
                 if (state == Player.STATE_READY
                         || state == Player.STATE_BUFFERING) {
+                    ensureCardPosted("refill recovery resume");
                     player.play();
                     DiagnosticsLog.log("REFILL",
                             "refill fail — purana gaana resume kar diya");
+                    return;
+                }
+                if (state == Player.STATE_ENDED
+                        && !sQueueIsPlaylist
+                        && wrapRepeatAll()) {
+                    // Radio session queue khatm + refill fail:
+                    // queue dobara chalana band gaane se behtar
+                    // (playlist ka asal end stop hi rahega).
+                    DiagnosticsLog.log("REFILL",
+                            "refill fail — radio queue wrap kar diya");
                     return;
                 }
             }
@@ -8529,8 +8883,15 @@ public class FlutePlaybackService extends MediaSessionService {
                 // stays 180s (next-item preload, see above) — an
                 // outside 30-50s maxBuffer suggestion would have
                 // SLOWED Next; only the min was below it.
+                // Data audit 2026-12-24: maxBuffer 180s->90s.
+                // 180s ahead meant ~3.3MB downloaded past the
+                // playhead; a skip/stop threw most of it away
+                // (user: net zyada le raha). Next stays instant:
+                // neighbour precache head (512KB ~28s) + loader
+                // still reaches the next item in the last 90s.
+                // minBuffer 50s anti-stall unchanged.
                 .setLoadControl(new DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(50_000, 180_000, 300, 2_500)
+                        .setBufferDurationsMs(50_000, 90_000, 300, 2_500)
                         .setBackBuffer(30_000, true)
                         .build())
                 .setAudioAttributes(
@@ -8932,7 +9293,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         ensureCardPosted("2004 speculative landing");
                         player.seekTo(index, resumePosMs);
                         player.prepare();
-                        if (player.getPlayWhenReady()) player.play();
+                        // Recovery intent: stale pause se
+                        // playWhenReady gira ho tab bhi baje;
+                        // user pause intent saaf kar chuka hota.
+                        if (player.getPlayWhenReady()
+                                || recoveryIntentActiveFor(failedMediaId)) {
+                            player.play();
+                        }
                         DiagnosticsLog.log("RECONNECT",
                                 "2004 speculative fresh link for \""
                                 + vid + "\" landed instantly (minted "
@@ -8968,7 +9335,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     ensureCardPosted("2004 alternate landing");
                     player.seekTo(index, resumePosMs);
                     player.prepare();
-                    if (player.getPlayWhenReady()) player.play();
+                    if (player.getPlayWhenReady()
+                            || recoveryIntentActiveFor(failedMediaId)) {
+                        player.play();
+                    }
                     DiagnosticsLog.log("RECONNECT", "2004 instant alternate for \""
                             + vid + "\": " + marked + " -> " + alt.formatClass
                             + " itag=" + alt.itag
@@ -9173,13 +9543,17 @@ public class FlutePlaybackService extends MediaSessionService {
                     ensureCardPosted("2004 retry landing");
                     player.seekTo(index, landingPosMs);
                     player.prepare();
-                    // Play only if the user still wants playback:
-                    // a pause tapped during the retry extraction
-                    // (toggle now flips playWhenReady correctly)
-                    // must not be overridden by the retry landing;
-                    // conversely a play tapped during it is honoured
-                    // even if the song was paused when it errored.
-                    if (player.getPlayWhenReady()) player.play();
+                    // Play if user still wants playback: user
+                    // pause during extraction recovery intent
+                    // saaf kar deta hai, isliye intent zinda =
+                    // bina user pause ke ruka tha (stale pause/
+                    // focus flap) — wahi position se baje.
+                    // Conversely a play tapped during it is
+                    // honoured even if paused when it errored.
+                    if (player.getPlayWhenReady()
+                            || recoveryIntentActiveFor(failedMediaId)) {
+                        player.play();
+                    }
                     DiagnosticsLog.log("RECONNECT", "2004 retry playing \""
                             + vid + "\" as " + result.formatClass
                             + " itag=" + result.itag + " at index=" + index
@@ -9272,8 +9646,16 @@ public class FlutePlaybackService extends MediaSessionService {
             // onAvailable can auto-resume. A song the user had
             // already paused never auto-starts.
             parkedWasPlaying = player != null
-                    && player.getPlayWhenReady();
+                    && (player.getPlayWhenReady()
+                        || (player.getCurrentMediaItem() != null
+                            && recoveryIntentActiveFor(
+                                    player.getCurrentMediaItem()
+                                            .mediaId)));
             parkedForNetwork = parkedWasPlaying;
+            // Park apna auto-resume rakhta hai (net wapas par);
+            // recovery watchdog offline me play re-assert karke
+            // park se na lade — intent yahin saaf.
+            clearRecoveryIntent("network park");
             DiagnosticsLog.log("NETWORK", "park flag "
                     + (parkedForNetwork ? "ON (was playing, "
                             + "auto-resume armed)"
@@ -9290,6 +9672,10 @@ public class FlutePlaybackService extends MediaSessionService {
     /** #4: manual transport (pause/stop/toggle/Next/Prev)
      *  supersedes the parked auto-resume. */
     private void clearParkedForNetwork(String why) {
+        // Manual transport (pause/stop/toggle/Next/Prev/explicit
+        // play) recovery intent bhi saaf karta hai — user ke
+        // faisle ke baad watchdog kabhi nahi ladega.
+        clearRecoveryIntent(why);
         if (!parkedForNetwork && !parkedWasPlaying) return;
         parkedForNetwork = false;
         parkedWasPlaying = false;
@@ -9328,11 +9714,13 @@ public class FlutePlaybackService extends MediaSessionService {
                     idx = sNativeQueueIndex;
                 }
                 ensureCardPosted("park-resume reload");
+                sPlayLandingGen.incrementAndGet();
                 playQueueEntryAt(idx, +1, posMs);
             } else {
                 ensureCardPosted("park-resume");
                 player.prepare();
                 player.play();
+                sPlayLandingGen.incrementAndGet();
                 scheduleQueueNeighbourPrefetch(
                         player.getCurrentMediaItemIndex(), +1);
             }
@@ -9365,24 +9753,42 @@ public class FlutePlaybackService extends MediaSessionService {
             parkForNetworkError(detail);
             return;
         }
-        if (MainActivity.getCurrent() != null) {
-            // Error par Media3 demote/card hata sakta hai aur
-            // web iframe takeover me samay lagta hai — card
-            // pehle hold karo, fir web ko bolo. Bina card ke
-            // iframe bajne wala gap band.
-            schedulePausedForegroundHold(true);
-            ensureCardPosted("terminal-web-fallback");
-            sendNativeErrorToWeb(detail);
-            return;
-        }
+        // Never-stop (2026-12-24): terminal par pehle agla
+        // gaana native khud baje — activity zinda ho tab bhi.
+        // Pehle web/YT iframe ko bhejte the; iframe fail/ad/
+        // park par gaana band reh jata tha. Web fallback sirf
+        // tab jab native ke paas agla/refill kuch na ho (neeche
+        // end-of-queue branch) ya gaana user-paused ho.
         try {
-            if (player == null || !player.getPlayWhenReady()) {
-                DiagnosticsLog.log("ERROR", "terminal error, no web + paused — staying: " + detail);
+            boolean wasPlayingIntent = player != null
+                    && (player.getPlayWhenReady()
+                        || (player.getCurrentMediaItem() != null
+                            && recoveryIntentActiveFor(
+                                    player.getCurrentMediaItem()
+                                            .mediaId)));
+            if (player == null || !wasPlayingIntent) {
+                // User-paused gaana terminal par bhi paused hi
+                // rahega; web ko sach bata do (purana raasta).
+                schedulePausedForegroundHold(true);
+                ensureCardPosted("terminal-web-fallback");
+                if (MainActivity.getCurrent() != null) {
+                    sendNativeErrorToWeb(detail);
+                }
+                DiagnosticsLog.log("ERROR", "terminal error, paused — staying: " + detail);
                 return;
             }
             if (sTerminalErrorSkips >= MAX_TERMINAL_ERROR_SKIPS) {
-                DiagnosticsLog.log("ERROR", "terminal error, no web — skip cap "
-                        + MAX_TERMINAL_ERROR_SKIPS + " reached, stopping: " + detail);
+                // Skip cap = loop band, par band gaana bhi nahi:
+                // web zinda ho to YT aakhri koshish, warna saaf
+                // stop (lagatar 5 dead gaane = net/format sab
+                // mare hue, aur skip karna queue jalana hai).
+                DiagnosticsLog.log("ERROR", "terminal error — skip cap "
+                        + MAX_TERMINAL_ERROR_SKIPS + " reached: " + detail);
+                schedulePausedForegroundHold(true);
+                ensureCardPosted("terminal-skip-cap");
+                if (MainActivity.getCurrent() != null) {
+                    sendNativeErrorToWeb(detail);
+                }
                 return;
             }
             int target;
@@ -9395,16 +9801,25 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             sTerminalErrorSkips++;
             if (target >= 0) {
-                DiagnosticsLog.log("ERROR", "terminal error, no web — skipping to index "
+                DiagnosticsLog.log("ERROR", "terminal error — agla gaana khud, skipping to index "
                         + target + " (" + sTerminalErrorSkips + "/"
                         + MAX_TERMINAL_ERROR_SKIPS + "): " + detail);
+                clearRecoveryIntent("terminal skip to next");
+                ensureCardPosted("terminal skip");
                 playQueueEntryAt(target, +1);
             } else if (tryNativeRadioRefill()) {
-                DiagnosticsLog.log("ERROR", "terminal error, no web — radio refill: " + detail);
+                DiagnosticsLog.log("ERROR", "terminal error — radio refill: " + detail);
             } else if (sRepeatAll && wrapRepeatAll()) {
-                DiagnosticsLog.log("ERROR", "terminal error, no web — repeat-all wrap: " + detail);
+                DiagnosticsLog.log("ERROR", "terminal error — repeat-all wrap: " + detail);
+            } else if (MainActivity.getCurrent() != null) {
+                // Native ke paas agla nahi — aakhri raasta web/
+                // YT, card pehle hold karke.
+                schedulePausedForegroundHold(true);
+                ensureCardPosted("terminal-web-fallback");
+                sendNativeErrorToWeb(detail);
+                DiagnosticsLog.log("ERROR", "terminal error — end of queue, web fallback: " + detail);
             } else {
-                DiagnosticsLog.log("ERROR", "terminal error, no web — end of queue, stopping: " + detail);
+                DiagnosticsLog.log("ERROR", "terminal error — end of queue, stopping: " + detail);
             }
         } catch (Throwable t) {
             DiagnosticsLog.log("ERROR", "terminal error handling failed: " + t);
@@ -9482,9 +9897,27 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             sLastErrorKey = errKey;
             sLastErrorAtMs = errNow;
-            if (error.errorCode == 2004 || error.errorCode == 3003) {
+            // Never-stop (2026-12-24): sirf 2004/3003 nahi —
+            // 2000 source, 2001/2002 network, 2003/2005, 3001/3002
+            // renderer sab in-place fresh retry ke layak hain.
+            // Pehle 2000 terminal -> web reconnect -> stale pause
+            // -> gaana band (Sweater Weather). User sun raha tha
+            // (playWhenReady) to recovery intent arm: landing +
+            // watchdog play pakka karenge, card mask foreground
+            // rakhega. Paused gaane ka error intent nahi banata.
+            boolean retryableError = error.errorCode >= 2000
+                    && error.errorCode <= 2005
+                    || error.errorCode >= 3001
+                    && error.errorCode <= 3003;
+            if (retryableError) {
                 sErrorMaskMediaId = errVid;
                 sErrorMaskUntilMs = errNow + ERROR_RETRY_TIMEOUT_MS;
+                if (player != null && player.getPlayWhenReady()
+                        && !errVid.isEmpty()) {
+                    armRecoveryIntent(errVid,
+                            Math.max(0, player.getCurrentPosition()),
+                            "player error " + error.errorCode);
+                }
             }
             // 2004: native in-place alternate-format retry first
             // (see handleStreamError2004). The web is only told
@@ -9509,7 +9942,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 }
             }
-            if ((error.errorCode == 2004 || error.errorCode == 3003)
+            if (retryableError
                     && player != null
                     && handleStreamError2004(
                             player.getCurrentMediaItem(),
@@ -9518,11 +9951,10 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             sErrorMaskUntilMs = 0;
             sErrorMaskMediaId = "";
-            // Both formats dead / budget exhausted: tell the web
-            // explicitly so it escalates straight to YT iframe
-            // instead of spending its own native-reconnect budget
-            // re-trying formats native already proved dead.
-            if (error.errorCode == 2004 || error.errorCode == 3003) {
+            // Both formats dead / budget exhausted: terminal —
+            // handleTerminalError agla gaana khud bajata hai
+            // (bounded skip), web/YT sirf aakhri raasta.
+            if (retryableError) {
                 handleTerminalError("ExoPlayer: " + msg
                         + " (code " + error.errorCode + ") yt-fallback");
                 return;
@@ -10129,8 +10561,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (queueMatch >= 0
                                 && applyTimeline("ACTION_PLAY",
                                         queueMatch, 0, true)) {
+                            // Card pehle pakka, fir play.
+                            ensureCardPosted("ACTION_PLAY timeline");
                             player.seekTo(queueMatch, 0);
                             player.play();
+                            sPlayLandingGen.incrementAndGet();
                             DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY (timeline) \""
                                     + intent.getStringExtra(EXTRA_TITLE)
                                     + "\" index=" + queueMatch);
@@ -10138,8 +10573,10 @@ public class FlutePlaybackService extends MediaSessionService {
                             player.setMediaItems(
                                     Collections.singletonList(item),
                                     /* resetPosition= */ true);
+                            ensureCardPosted("ACTION_PLAY singleton");
                             player.prepare();
                             player.play();
+                            sPlayLandingGen.incrementAndGet();
                             DiagnosticsLog.log("ENGINE", "ExoPlayer PLAY \""
                                     + intent.getStringExtra(EXTRA_TITLE) + "\"");
                             reconcileTimeline("ACTION_PLAY");
@@ -10287,6 +10724,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     MixSongPlayer.stopIfActive("hard stop");
                     clearWebEngineMode("hard stop");
                     releaseWifiLock("hard stop");
+                    clearRecoveryIntent("hard stop");
                     cancelErrorRetry("ACTION_HARD_STOP");
                     cancelPendingLoad("ACTION_HARD_STOP");
                     cancelPausedForegroundHold();
@@ -10687,6 +11125,7 @@ public class FlutePlaybackService extends MediaSessionService {
             MixSongPlayer.stopIfActive("task removed");
             clearWebEngineMode("task removed");
             releaseWifiLock("task removed, empty");
+            clearRecoveryIntent("task removed empty");
             cancelErrorRetry("task removed");
             cancelPendingLoad("task removed");
             cancelPausedForegroundHold();

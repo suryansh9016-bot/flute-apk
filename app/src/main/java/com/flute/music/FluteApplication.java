@@ -32,6 +32,14 @@ public class FluteApplication extends Application {
         // Guarded/idempotent in MainActivity; MainActivity's own
         // call becomes a no-op. Never throws.
         MainActivity.installCrashCatcher(this);
+        // Data audit (2026-12-24): session data-usage baseline
+        // process start par hi pakdo (TrafficStats delta), aur
+        // visitor-session persist + resolver format-prefer ko
+        // app context do. Teeno guarded/idempotent, koi network
+        // ya playback kaam yahan nahi hota.
+        try { FluteDataUsage.init(this); } catch (Throwable ignored) {}
+        try { InnerTubeClient.initContext(this); } catch (Throwable ignored) {}
+        try { FluteStreamResolver.initContext(this); } catch (Throwable ignored) {}
         // Announcements channel must exist before any killed-app
         // FCM notification lands (manifest default channel id).
         BroadcastNotifications.ensureChannel(this);
