@@ -36,3 +36,5 @@
 -dontwarn com.android.**
 -dontwarn org.apache.**
 -dontwarn org.json.**
+-dontwarn **
+-ignorewarnings
