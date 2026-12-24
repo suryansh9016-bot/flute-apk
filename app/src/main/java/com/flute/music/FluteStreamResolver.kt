@@ -1121,5 +1121,49 @@ object FluteStreamResolver {
 
         @JvmStatic @Synchronized
         fun clear() { entries.clear() }
+
+        /** Periodic cache saafai (2026-12-24 link native):
+         *  expired entries sirf get() par hat-te the, peek()
+         *  expired bhi deta tha aur map process bhar purane
+         *  link rakhta tha. Service ki 100s neighbour refresh
+         *  chain ise bulati hai (naya timer nahi). Sirf expired
+         *  hat-ta hai — fresh/aged-but-unexpired entry last-
+         *  resort fallback ke liye rehta hai, downloaded bytes
+         *  (SimpleCache) bilkul nahi chhede jate. */
+        @JvmStatic @Synchronized
+        fun pruneExpired(): Int {
+            val now = System.currentTimeMillis()
+            val before = entries.size
+            entries.entries.removeIf { it.value.isExpired(now) }
+            return before - entries.size
+        }
+    }
+
+    /** Ek saath saari link-cache saafai: URL cache expired,
+     *  alternate stash purana (6m se purana kabhi use nahi
+     *  hota), dead-format marks expired. Reader koi nahi —
+     *  sirf safai hai, playback state nahi badalta. ON: service
+     *  neighbour refresh chain (100s, sirf bajte gaane par).
+     *  Clear/expiry: har map apni expiry se. */
+    @JvmStatic
+    fun pruneLinkCaches() {
+        try {
+            val now = System.currentTimeMillis()
+            val urls = Cache.pruneExpired()
+            val stashBefore = alternateStash.size
+            alternateStash.entries.removeIf {
+                now - it.value.mintedAtMs > 6 * 60 * 1000L
+            }
+            val failedBefore = failedUntil.size
+            failedUntil.entries.removeIf { it.value <= now }
+            val removed = urls + (stashBefore - alternateStash.size) +
+                (failedBefore - failedUntil.size)
+            if (removed > 0) {
+                DiagnosticsLog.log("ENGINE",
+                    "link cache saafai: $removed purani entries hati " +
+                    "(url=$urls stash=${stashBefore - alternateStash.size} " +
+                    "deadmark=${failedBefore - failedUntil.size})")
+            }
+        } catch (_: Throwable) {}
     }
 }

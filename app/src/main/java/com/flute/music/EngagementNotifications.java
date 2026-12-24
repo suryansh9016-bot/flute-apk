@@ -56,6 +56,13 @@ import java.util.List;
 final class EngagementNotifications {
 
     static final String CHANNEL_ID = "flute_engagement_v1";
+    // Badi alerting shape ka alag channel (2026-12-24 user:
+    // Aura jaisi badi alerting, Snooze ki jagah Play). Purana
+    // channel IMPORTANCE_DEFAULT par freeze hai — heads-up ke
+    // liye naya HIGH channel zaroori hai. Media card channel/
+    // design/heart isse bilkul alag, untouched. Config alert
+    // off ho to purana channel + purani shape hi chalti hai.
+    static final String ALERT_CHANNEL_ID = "flute_alert_v1";
     static final String ACTION_FIRE = "com.flute.music.ENGAGEMENT_FIRE";
     static final String EXTRA_ID = "engagement_id";
     static final String EXTRA_PAYLOAD = "engagement_payload";
@@ -77,6 +84,36 @@ final class EngagementNotifications {
     // ke agle app-open sync se asar. Har value clamp hoti hai,
     // galat config par default, kabhi crash/spam nahi.
     private static final String KEY_TIMINGS = "timings_json";
+    // Alert config web se (bridge V3): enabled/headsUp/playLabel.
+    // Text (title/body) plan me hi config se aata hai. Ye prefs
+    // fire-time par padhe jate hain; na mile to fallback default
+    // (badi shape on, heads-up on, "▶ Play") — purana web bhi
+    // naye APK par badi shape dega, text uske plan wala.
+    private static final String KEY_ALERT = "alert_json";
+
+    private static JSONObject alertConfig(Context ctx) {
+        try {
+            String raw = prefs(ctx).getString(KEY_ALERT, null);
+            if (raw != null && !raw.isEmpty()) return new JSONObject(raw);
+        } catch (Throwable ignored) {}
+        return new JSONObject();
+    }
+
+    static boolean alertEnabled(Context ctx) {
+        JSONObject a = alertConfig(ctx);
+        return !a.has("enabled") || a.optBoolean("enabled", true);
+    }
+
+    static boolean alertHeadsUp(Context ctx) {
+        JSONObject a = alertConfig(ctx);
+        return !a.has("headsUp") || a.optBoolean("headsUp", true);
+    }
+
+    static String alertPlayLabel(Context ctx) {
+        String label = alertConfig(ctx).optString("playLabel", "").trim();
+        if (label.isEmpty() || label.length() > 24) return "▶ Play";
+        return label;
+    }
     private static final long DEFAULT_COOLDOWN_MS = 14L * 24 * 3600 * 1000;
     private static final int DEFAULT_QUIET_START_HOUR = 22;
     private static final int DEFAULT_QUIET_END_HOUR = 8;
@@ -186,6 +223,51 @@ final class EngagementNotifications {
         }
     }
 
+    /** Alert channel: HIGH importance = screen par heads-up
+     *  alert (Aura alarm jaisa), sound+vibration explicit.
+     *  Channel ek baar banne par freeze — user ne band/low kiya
+     *  ho to code ulta nahi karega, sirf log me sach. */
+    static void ensureAlertChannel(Context ctx) {
+        try {
+            if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            NotificationManager nm = (NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel existing =
+                    nm.getNotificationChannel(ALERT_CHANNEL_ID);
+            if (existing != null) {
+                if (existing.getSound() == null
+                        || existing.getImportance()
+                                < NotificationManager.IMPORTANCE_HIGH) {
+                    DiagnosticsLog.log("ENGAGE", "alert channel sound/"
+                            + "importance phone par band/low hai (sound="
+                            + existing.getSound() + " importance="
+                            + existing.getImportance() + ") — Settings >"
+                            + " Apps > Flute > Notifications > Music alert"
+                            + " me on karo, tab tak normal notification"
+                            + " jayegi");
+                }
+                return;
+            }
+            NotificationChannel ch = new NotificationChannel(
+                    ALERT_CHANNEL_ID, "Music alert",
+                    NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("Badi alerting notification — pasandeeda gaana, Play button ke saath");
+            ch.setSound(RingtoneManager.getDefaultUri(
+                            RingtoneManager.TYPE_NOTIFICATION),
+                    new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build());
+            ch.enableVibration(true);
+            ch.setLockscreenVisibility(
+                    android.app.Notification.VISIBILITY_PUBLIC);
+            nm.createNotificationChannel(ch);
+        } catch (Throwable e) {
+            try { DiagnosticsLog.log("ENGAGE", "alert channel create failed: " + e); } catch (Throwable ignored) {}
+        }
+    }
+
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
@@ -289,6 +371,26 @@ final class EngagementNotifications {
     static synchronized void schedule(Context ctx, String planJson,
                                       boolean enabled, int perDay,
                                       String timingsJson) {
+        schedule(ctx, planJson, enabled, perDay, timingsJson, null);
+    }
+
+    static synchronized void schedule(Context ctx, String planJson,
+                                      boolean enabled, int perDay,
+                                      String timingsJson,
+                                      String alertJson) {
+        // Alert config pehle save: is plan ki notification bhi
+        // nayi shape/label se jaye. Galat JSON = purana/default.
+        try {
+            if (ctx != null && alertJson != null && !alertJson.isEmpty()) {
+                new JSONObject(alertJson); // validate
+                prefs(ctx).edit().putString(KEY_ALERT, alertJson).apply();
+                DiagnosticsLog.log("ENGAGE",
+                        "alert config web se update: " + alertJson);
+            }
+        } catch (Throwable e) {
+            DiagnosticsLog.log("ENGAGE",
+                    "alert JSON galat, default chalega: " + e);
+        }
         // Web timings pehle save karo taaki is plan ki quiet
         // jaanch bhi naye timings se ho. Galat JSON = purane/
         // default timings, plan phir bhi banta hai.
@@ -739,6 +841,9 @@ final class EngagementNotifications {
         // blocked slot reports honestly without a thread.
         try {
             ensureChannel(ctx);
+            if (alertEnabled(ctx) && alertHeadsUp(ctx)) {
+                ensureAlertChannel(ctx);
+            }
             NotificationManager nm = (NotificationManager)
                     ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null
@@ -750,8 +855,15 @@ final class EngagementNotifications {
                 return;
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel ch = nm.getNotificationChannel(CHANNEL_ID);
-                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                // Jo channel asal me use hoga wahi check karo:
+                // alert on+headsUp = alert channel, warna purana.
+                // Alert channel band ho to notification gayab nahi
+                // hogi — post() normal channel par gir jayega.
+                boolean useAlert = alertEnabled(ctx) && alertHeadsUp(ctx);
+                NotificationChannel ch = nm.getNotificationChannel(
+                        useAlert ? ALERT_CHANNEL_ID : CHANNEL_ID);
+                if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE
+                        && !useAlert) {
                     DiagnosticsLog.log("ENGAGE",
                             "notification NOT shown (music channel off): \""
                                     + entry.optString("title", "") + "\"");
@@ -782,6 +894,9 @@ final class EngagementNotifications {
     private static boolean post(Context ctx, JSONObject entry, Bitmap cover) {
         try {
             ensureChannel(ctx);
+            boolean alert = alertEnabled(ctx);
+            boolean headsUp = alert && alertHeadsUp(ctx);
+            if (headsUp) ensureAlertChannel(ctx);
             String title = entry.optString("title", "Flute");
             String body = entry.optString("body", "");
             NotificationManager nm = (NotificationManager)
@@ -814,18 +929,48 @@ final class EngagementNotifications {
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             // Song HD cover as large icon; Flute icon ONLY when the
             // cover fetch failed/timed out. Small icon stays the
-            // monochrome Flute silhouette. Own channel, media card
-            // untouched.
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
+            // safe-zone monochrome Flute silhouette. Own channel,
+            // media card untouched.
+            // Badi alerting shape (2026-12-24 user, Aura jaisi):
+            // badi photo right (largeIcon cover, fail par Flute
+            // bold-circle logo), expanded me BigPicture wahi
+            // photo badi, neeche Play action (Snooze NAHI).
+            // Alert config off = purani shape (BigText, normal
+            // channel). Heads-up on = alert channel, lekin wo
+            // channel user ne band kiya ho to normal channel par
+            // gir jao — notification gayab kabhi nahi.
+            String channelId = CHANNEL_ID;
+            if (headsUp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel alertCh =
+                        nm.getNotificationChannel(ALERT_CHANNEL_ID);
+                if (alertCh != null && alertCh.getImportance()
+                        != NotificationManager.IMPORTANCE_NONE) {
+                    channelId = ALERT_CHANNEL_ID;
+                }
+            }
+            Bitmap large = cover != null ? cover
+                    : FluteNotificationIcon.largeIcon(ctx);
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
                     .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
-                    .setLargeIcon(cover != null ? cover
-                            : FluteNotificationIcon.largeIcon(ctx))
+                    .setLargeIcon(large)
                     .setContentTitle(title)
                     .setContentText(body)
-                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                     .setAutoCancel(true)
                     .setContentIntent(pi)
-                    .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+                    .setCategory(alert
+                            ? NotificationCompat.CATEGORY_ALARM
+                            : NotificationCompat.CATEGORY_RECOMMENDATION)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+            if (alert) {
+                builder.setStyle(new NotificationCompat.BigPictureStyle()
+                        .bigPicture(large)
+                        .bigLargeIcon((Bitmap) null)
+                        .setSummaryText(body));
+            } else {
+                builder.setStyle(new NotificationCompat.BigTextStyle()
+                        .bigText(body));
+            }
+            builder
                     // Pre-Oreo phones par channel hota hi nahi —
                     // bina defaults ke notification silent jati thi.
                     // Oreo+ par channel ki sound hi chalti hai,
@@ -833,7 +978,9 @@ final class EngagementNotifications {
                     .setDefaults(NotificationCompat.DEFAULT_SOUND
                             | NotificationCompat.DEFAULT_VIBRATE)
                     .setOnlyAlertOnce(true)
-                    .setPriority(NotificationCompat.PRIORITY_DEFAULT);
+                    .setPriority(headsUp
+                            ? NotificationCompat.PRIORITY_HIGH
+                            : NotificationCompat.PRIORITY_DEFAULT);
             if (track != null) {
                 // Play Now: same payload PendingIntent as body tap —
                 // opens Flute and immediately plays THIS song
@@ -844,13 +991,17 @@ final class EngagementNotifications {
                         ctx, requestCode + 300000, open,
                         PendingIntent.FLAG_UPDATE_CURRENT
                                 | PendingIntent.FLAG_IMMUTABLE);
+                // Play button neeche (Snooze ki jagah, user
+                // 2026-12-24). Label web-config se, default ▶ Play.
                 builder.addAction(android.R.drawable.ic_media_play,
-                        "▶ Play Now", playPi);
+                        alertPlayLabel(ctx), playPi);
             }
             int notifId = 200000 + (entry.optString("id", "").hashCode() & 0xFFFFF);
             nm.notify(notifId, builder.build());
             DiagnosticsLog.log("ENGAGE", "notification shown: \"" + title
-                    + "\" cover=" + (cover != null ? "song" : "flute-icon-fallback"));
+                    + "\" cover=" + (cover != null ? "song" : "flute-icon-fallback")
+                    + " shape=" + (alert ? "badi-alerting" : "normal")
+                    + " channel=" + channelId);
             return true;
         } catch (Throwable e) {
             DiagnosticsLog.log("ENGAGE", "notification failed: " + e);

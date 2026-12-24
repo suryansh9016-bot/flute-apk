@@ -2886,6 +2886,40 @@ public class FlutePlaybackService extends MediaSessionService {
             String incomingSession = payload.optString("queueSessionId", "");
             long incomingRevision = payload.optLong("queueRevision", 0);
             long baseNativeRevision = payload.optLong("baseNativeRevision", 0);
+            // Native neighbour id merge (2026-12-24 link native):
+            // native matcher ne jis entry ka videoId bhar diya,
+            // web ke purane snapshot ka khaali videoId use mita
+            // nahi sakta. Same instanceId + incoming khaali +
+            // native bhara = native id incoming me rakho, signature
+            // se PEHLE, taaki same-revision re-sync idempotent
+            // rahe (applyNativeNeighbourId stored signature bhi
+            // naye queue se recompute karta hai). Web ne khud id
+            // bheja ho to wahi jeet-ta hai — merge sirf khaali
+            // jagah bharta hai, kabhi overwrite nahi.
+            synchronized (sNativeQueueLock) {
+                java.util.Map<String, String> nativeFilledIds =
+                        new java.util.HashMap<>();
+                for (JSONObject e : sNativeQueue) {
+                    if (e == null) continue;
+                    String inst = e.optString("instanceId", "");
+                    String vid = e.optString("videoId", "");
+                    if (!inst.isEmpty() && !vid.isEmpty()) {
+                        nativeFilledIds.put(inst, vid);
+                    }
+                }
+                if (!nativeFilledIds.isEmpty()) {
+                    for (JSONObject e : next) {
+                        if (e == null) continue;
+                        if (!e.optString("videoId", "").isEmpty()) continue;
+                        String filled = nativeFilledIds.get(
+                                e.optString("instanceId", ""));
+                        if (filled != null) {
+                            try { e.put("videoId", filled); }
+                            catch (Exception ignored) {}
+                        }
+                    }
+                }
+            }
             int clampedForSignature = next.isEmpty() ? 0
                     : Math.max(0, Math.min(index, next.size() - 1));
             String incomingSignature = FluteQueueOwner.signature(
@@ -3967,6 +4001,17 @@ public class FlutePlaybackService extends MediaSessionService {
             };
             mainHandler.postDelayed(pendingQueuePrefetch,
                     isBufferingCurrent() ? 250L : 60L);
+            // Native id-less neighbour match (2026-12-24 link
+            // native): placeholder entries (album/playlist/
+            // Spotify, videoId "") pehle sirf web bharta tha —
+            // web soya to Next unhe skip kar deta tha. Ab native
+            // matcher window (-1..+5) bhar deta hai; match aane
+            // par id queue me lag kar warming re-arm hoti hai
+            // (applyNativeNeighbourId). Dedupe/backoff/negative
+            // park matcher ke andar hai, isliye har schedule par
+            // bulana sasta hai. Offline par matcher khud rukta
+            // hai, attempt bhi nahi ginta.
+            ensureNativeNeighbourIds(effectiveFromIndex);
             // Neighbour link refresh (2026-12-24 Next
             // regression): opus links go stale for urgent use
             // at 2m, but a song runs 3-4m and no queue sync
@@ -3997,6 +4042,10 @@ public class FlutePlaybackService extends MediaSessionService {
                                 != Player.STATE_BUFFERING)) return;
                 DiagnosticsLog.log("ENGINE",
                         "neighbour link refresh re-arm (stale guard)");
+                // Link cache saafai isi chain par (2026-12-24
+                // link native): expired URL/alternate/dead-mark
+                // prune, naya timer nahi, sirf bajte gaane par.
+                FluteStreamResolver.pruneLinkCaches();
                 scheduleQueueNeighbourPrefetch(effectiveFromIndex, step);
             };
             mainHandler.postDelayed(neighbourRefreshTimer, 100_000L);
@@ -4462,6 +4511,128 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "queue prefetch skipped: " + t);
+        }
+    }
+
+    /** Id-less neighbour window (-1..+5, repeat-all wrap — web
+     *  ensureNearbyQueueIds wala hi window) native matcher ko do.
+     *  Current entry nahi (wo tap ka raasta hai, user saamne
+     *  hai). Sirf khaali videoId + title wale entries jate hain;
+     *  bhare hue entries ko matcher kabhi nahi chhedega. */
+    private void ensureNativeNeighbourIds(final int fromIndex) {
+        try {
+            java.util.List<FluteNeighbourIdNative.Candidate> candidates =
+                    new java.util.ArrayList<>();
+            synchronized (sNativeQueueLock) {
+                int size = sNativeQueue.size();
+                if (size == 0 || fromIndex < 0 || fromIndex >= size) return;
+                for (int d = -1; d <= 5; d++) {
+                    if (d == 0) continue;
+                    int i = fromIndex + d;
+                    if (sRepeatAll && size > 1) {
+                        i = ((i % size) + size) % size;
+                    }
+                    if (i < 0 || i >= size || i == fromIndex) continue;
+                    JSONObject e = sNativeQueue.get(i);
+                    if (e == null) continue;
+                    if (!e.optString("videoId", "").isEmpty()) continue;
+                    String title = e.optString("title", "");
+                    if (title.trim().isEmpty()) continue;
+                    // Stacked copies: ek hi instanceId window me
+                    // do baar na jaye (matcher dedupe bhi karta
+                    // hai, ye sirf list chhoti rakhta hai).
+                    String inst = e.optString("instanceId", "");
+                    boolean dup = false;
+                    for (FluteNeighbourIdNative.Candidate c : candidates) {
+                        if (!inst.isEmpty() && inst.equals(c.instanceId)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    candidates.add(new FluteNeighbourIdNative.Candidate(
+                            inst, title, e.optString("artist", ""),
+                            e.optLong("durationMs", 0), i));
+                }
+            }
+            if (candidates.isEmpty()) return;
+            FluteNeighbourIdNative.ensure(candidates, isOfflineNow(),
+                    (candidate, videoId, score) ->
+                            applyNativeNeighbourId(candidate, videoId));
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE",
+                    "native neighbour id ensure skipped: " + t);
+        }
+    }
+
+    /** Matcher ka strict-match id queue entry me bharo (main
+     *  thread callback). Entry ab bhi wahi ho tabhi: instanceId
+     *  match sabse pakka; instanceId na ho to candidate index
+     *  par title+artist dono same hon. Entry pehle se bhari ho
+     *  (web ne bhar diya) to kuch nahi — pehla id jeet-ta hai,
+     *  do malik nahi. Bharne ke baad persist (kill ke baad bhi
+     *  id rahe), timeline reconcile (placeholder ab playable
+     *  item), aur warming re-arm taaki Next garam mile. Queue
+     *  se gaana gaya ho to match chup-chaap gir jata hai. */
+    private void applyNativeNeighbourId(
+            FluteNeighbourIdNative.Candidate candidate, String videoId) {
+        try {
+            if (candidate == null || videoId == null
+                    || videoId.isEmpty()) return;
+            boolean applied = false;
+            int appliedIndex = -1;
+            synchronized (sNativeQueueLock) {
+                int found = -1;
+                if (!candidate.instanceId.isEmpty()) {
+                    for (int i = 0; i < sNativeQueue.size(); i++) {
+                        JSONObject e = sNativeQueue.get(i);
+                        if (e != null && candidate.instanceId.equals(
+                                e.optString("instanceId", ""))) {
+                            found = i;
+                            break;
+                        }
+                    }
+                } else if (candidate.queueIndex >= 0
+                        && candidate.queueIndex < sNativeQueue.size()) {
+                    JSONObject e = sNativeQueue.get(candidate.queueIndex);
+                    if (e != null
+                            && candidate.title.equals(
+                                    e.optString("title", ""))
+                            && candidate.artist.equals(
+                                    e.optString("artist", ""))) {
+                        found = candidate.queueIndex;
+                    }
+                }
+                if (found < 0) return;
+                JSONObject entry = sNativeQueue.get(found);
+                if (!entry.optString("videoId", "").isEmpty()) return;
+                entry.put("videoId", videoId);
+                applied = true;
+                appliedIndex = found;
+                // Stored signature naye queue se: web ka agla
+                // same-revision sync merge ke baad bilkul yahi
+                // queue layega, idempotent rahe, stale reject na ho.
+                sQueueSignature = FluteQueueOwner.signature(
+                        queueSignatureRows(sNativeQueue),
+                        sNativeQueue.isEmpty() ? 0 : Math.max(0,
+                                Math.min(sNativeQueueIndex,
+                                        sNativeQueue.size() - 1)),
+                        sQueueIsPlaylist, sQueueNoRefillAtEnd);
+                persistNativeQueueLocked(getApplicationContext());
+            }
+            if (!applied) return;
+            DiagnosticsLog.log("ENGINE",
+                    "native neighbour id applied \"" + candidate.title
+                    + "\" -> " + videoId + " index=" + appliedIndex);
+            reconcileTimeline("native neighbour id");
+            if (player != null && player.getPlayWhenReady()
+                    && player.getPlaybackState() != Player.STATE_IDLE
+                    && player.getPlaybackState() != Player.STATE_ENDED) {
+                scheduleQueueNeighbourPrefetch(sNativeQueueIndex, +1);
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE",
+                    "native neighbour id apply skipped: " + t);
         }
     }
 
@@ -5062,6 +5233,81 @@ public class FlutePlaybackService extends MediaSessionService {
      *  lands on the main thread, so the latch cannot deadlock
      *  unless this is called FROM the main thread — guarded.
      *  One fresh retry mirrors onAdvanceResolved. */
+    /** Gemini 2026-12-24 silent refresh: sirf m4a (precache
+     *  format, non-urgent extraction bhi m4a prefer karta hai —
+     *  format mix ka khatra nahi). Opus cap 2m pehle se tight
+     *  hai aur fresh opus ki guarantee nahi, isliye opus chhoda.
+     *  Fresh result tabhi cache me jata hai jab wo maujooda
+     *  entry se naya ho aur m4a hi ho; fail par purana link
+     *  waisa hi rehta hai (403 retry chain peeche hai hi). */
+    private void maybeSilentLinkRefresh(
+            String videoId,
+            FluteStreamResolver.Cache.Entry cached) {
+        try {
+            if (cached == null
+                    || !"m4a".equals(cached.formatClass)) return;
+            long ageMs = System.currentTimeMillis()
+                    - cached.fetchedAtMs;
+            if (ageMs < 75_000L) return;
+            if (isOfflineNow()) return;
+            long now = System.currentTimeMillis();
+            Long last = sSilentRefreshAtMs.get(videoId);
+            if (last != null && now - last < 90_000L) return;
+            // Dedupe sach me 90s (2026-12-24 link native): pehle
+            // callback entry hata deta tha, fail mint har span-
+            // open par dobara daud sakta tha. Ab timestamp rehta
+            // hai; purani entries yahin prune, map capped.
+            sSilentRefreshAtMs.entrySet()
+                    .removeIf(e -> now - e.getValue() >= 90_000L);
+            while (sSilentRefreshAtMs.size() >= 64) {
+                String oldestKey = null;
+                long oldestAt = Long.MAX_VALUE;
+                for (java.util.Map.Entry<String, Long> e
+                        : sSilentRefreshAtMs.entrySet()) {
+                    if (e.getValue() < oldestAt) {
+                        oldestAt = e.getValue();
+                        oldestKey = e.getKey();
+                    }
+                }
+                if (oldestKey == null) break;
+                sSilentRefreshAtMs.remove(oldestKey);
+            }
+            sSilentRefreshAtMs.put(videoId, now);
+            DiagnosticsLog.log("RECONNECT",
+                    "silent link refresh shuru \"" + videoId
+                            + "\" linkAge=" + (ageMs / 1000) + "s");
+            FluteStreamResolver.extractAudioSpeculative(videoId,
+                    result -> {
+                        // Timestamp NAHI hat-ta: 90s dedupe success/
+                        // fail dono par lagta hai (upar prune/cap).
+                        try {
+                            if (result == null || result.url == null
+                                    || result.url.isEmpty()) return;
+                            if (!"m4a".equals(result.formatClass)) {
+                                return;
+                            }
+                            FluteStreamResolver.Cache.Entry cur =
+                                    FluteStreamResolver.Cache
+                                            .peek(videoId);
+                            if (cur != null
+                                    && cur.fetchedAtMs
+                                            >= result.mintedAtMs
+                                    && result.mintedAtMs > 0) {
+                                return;
+                            }
+                            FluteStreamResolver.Cache.putResult(
+                                    videoId, result);
+                            DiagnosticsLog.log("RECONNECT",
+                                    "silent link refresh ready \""
+                                            + videoId
+                                            + "\" fresh m4a link cache me");
+                        } catch (Throwable ignored) {
+                        }
+                    });
+        } catch (Throwable ignored) {
+        }
+    }
+
     private FluteStreamResolver.AudioResult resolveQueueStreamSync(
             String videoId) throws IOException {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -5111,6 +5357,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 DiagnosticsLog.log("ENGINE",
                         "timeline direct URL-cache hit for \""
                                 + videoId + "\"");
+                maybeSilentLinkRefresh(videoId, cached);
             }
         }
         if ((result == null || result.url == null
@@ -6314,6 +6561,22 @@ public class FlutePlaybackService extends MediaSessionService {
     // blaming slow buffering when the wait was a format swap.
     private static final long RECENT_403_WINDOW_MS = 60_000;
     private static final java.util.Map<String, Long> sRecent403AtMs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    // Silent mid-song link refresh (Gemini check 2026-12-24):
+    // neighbour head bytes (512KB m4a) disk se bajte hain, uske
+    // baad wala span usi purane link se khulta hai jo urgent cap
+    // (m4a 5m) ke andar hote hue bhi 403 de sakta hai (Synergy
+    // age 3m19s). Playback open par link 75s se purana ho to
+    // peeche se fresh m4a link mint karke URL cache me daal do —
+    // span-boundary resolver wahi fresh link uthayega, gaana
+    // rukega nahi. ON: resolveQueueStreamSync cache-hit.
+    // Clear: 90s baad prune (maybeSilentLinkRefresh put par),
+    // map capped 64. Callback entry NAHI hatata — fail mint
+    // har span-open par dobara nahi daudna chahiye.
+    // Expiry: 90s purani entry dobara refresh allow karti hai.
+    // Reader: maybeSilentLinkRefresh dedupe only.
+    private static final java.util.Map<String, Long>
+            sSilentRefreshAtMs =
             new java.util.concurrent.ConcurrentHashMap<>();
     // Speculative 403 retry (pattern fix 2026-12-22): the instant
     // alternate is the same age as the URL that just 403'd, so it

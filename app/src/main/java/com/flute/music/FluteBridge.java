@@ -265,6 +265,22 @@ public class FluteBridge {
         }
     }
 
+    /** Alert wala bridge (2026-12-24): plan + timings + alert
+     *  config (badi alerting shape/heads-up/play label, sab
+     *  web-config se — APK me hardcode sirf fallback default).
+     *  Media card/heart isse bilkul alag hai. Purana web V2/V1
+     *  par waisa hi chalega. */
+    @JavascriptInterface
+    public void scheduleEngagementNotificationsV3(String planJson,
+            boolean enabled, int perDay, String timingsJson,
+            String alertJson) {
+        try {
+            EngagementNotifications.schedule(appContext, planJson,
+                    enabled, perDay, timingsJson, alertJson);
+        } catch (Exception ignored) {
+        }
+    }
+
     @JavascriptInterface
     public void cancelEngagementNotifications() {
         try {
@@ -2758,6 +2774,19 @@ public class FluteBridge {
      *  background, so 500ms progress polls don't queue duplicates. */
     private static volatile String sValidationInFlight = null;
     private static final String KEY_VALIDATED_FINGERPRINT = "validated_fingerprint";
+
+    /** Link resolver native hai (2026-12-24): stream link
+     *  nikaalna/garam rakhna/403 silent refresh/cache saafai/m4a
+     *  preference aur id-less neighbour ka videoId match — sab
+     *  native, web so jaye to bhi chalta hai. Web is capability
+     *  ko dekh kar apna neighbour id search band kar deta hai
+     *  (ek hi malik, do search nahi); purane APK par method hi
+     *  nahi hai, web fallback waisa hi chalta hai. Dhun/UI web
+     *  me hi hai — ye sirf link hisse ki capability hai. */
+    @JavascriptInterface
+    public boolean nativeLinkResolver() {
+        return true;
+    }
 
     /** Installed APK version, from BuildConfig (buildConfig = true
      *  in build.gradle). The web compares it with version.json. */
