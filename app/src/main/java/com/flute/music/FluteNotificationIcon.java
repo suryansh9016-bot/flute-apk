@@ -2,7 +2,6 @@ package com.flute.music;
 
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 
@@ -21,11 +20,14 @@ import android.graphics.Paint;
  * so the mask was the whole square. Aura's art has transparency,
  * which is why the same recipe worked there.
  *
- * Fix: small icon is now ic_stat_flute — the same logo as a white
- * silhouette on transparency (density PNGs with alpha from the
- * logo's luminance + a vector fallback in drawable/, same resource
- * name). Large icon stays the full-colour logo bitmap decoded from
- * drawable-nodpi/ic_launcher_foreground (launcher + splash art).
+ * Fix: small icon is ic_stat_flute — a white silhouette on
+ * transparency (density PNGs, alpha from luminance + vector
+ * fallback, same resource name). 2026-12-24 user chose the
+ * safe-zone bold circle logo for the notification small icon
+ * (red area) and as the ENGAGE/broadcast large icon
+ * (drawable-nodpi/flute_logo_bold_circle.png, art at 70% so
+ * no mask crops the flute ends). Launcher/splash art is NOT
+ * changed by this — home-screen icon choice stays his.
  *
  * Scope fence: this is ONLY the icon. Notification timing, caps,
  * cooldowns and the taste/broadcast algorithm are untouched — the
@@ -67,17 +69,61 @@ final class FluteNotificationIcon {
         if (cached != null) return cached;
         if (ctx == null) return null;
         try {
-            Bitmap decoded = BitmapFactory.decodeResource(
-                    ctx.getResources(), R.mipmap.ic_launcher_foreground);
-            if (decoded != null) {
-                cachedLargeIcon = decoded;
-                return decoded;
+            // 2026-12-24: large icon = safe-zone bold circle logo
+            // (user: notification me yahi logo aaye). Media card
+            // par ye kabhi nahi jata — wahan song cover, na mile
+            // to grey-note placeholder (purana niyam waisa hi).
+            // Drawn from shapes, not a PNG resource: binary PNGs
+            // cannot ride the UTF-8 snapshot push, and a missing
+            // drawable would fail the whole APK build at resource
+            // linking. Same art as ic_stat_flute vector: white
+            // circle + diagonal flute at 70% safe zone on black.
+            Bitmap drawn = drawBoldCircleLogo();
+            if (drawn != null) {
+                cachedLargeIcon = drawn;
+                return drawn;
             }
-            logDecodeFailedOnce("decodeResource returned null");
+            logDecodeFailedOnce("drawBoldCircleLogo returned null");
         } catch (Throwable t) {
             logDecodeFailedOnce(String.valueOf(t));
         }
         return null;
+    }
+
+    /** Safe-zone bold circle logo drawn from shapes (512px):
+     *  black tile, white glowing circle, diagonal white flute
+     *  with dark finger holes, art inside the central 70% so no
+     *  mask crops the flute ends. */
+    private static Bitmap drawBoldCircleLogo() {
+        int size = 512;
+        Bitmap bmp = Bitmap.createBitmap(size, size,
+                Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        canvas.drawColor(0xFF000000);
+        float c = size / 2f;
+        float r = size * 0.325f;
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(size * 0.045f);
+        paint.setColor(0xFFFFFFFF);
+        canvas.drawCircle(c, c, r, paint);
+        // Diagonal flute: thick white line corner to corner of
+        // the safe zone, round caps.
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(size * 0.085f);
+        float inset = size * 0.15f;
+        canvas.drawLine(inset, size - inset, size - inset, inset, paint);
+        // Finger holes: dark dots along the flute.
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xFF000000);
+        for (int i = 0; i < 4; i++) {
+            float t = 0.32f + i * 0.12f;
+            float x = inset + (size - 2 * inset) * t;
+            float y = (size - inset) - (size - 2 * inset) * t;
+            canvas.drawCircle(x, y, size * 0.016f, paint);
+        }
+        return bmp;
     }
 
     /** No-cover face for the media card: plain dark tile, grey

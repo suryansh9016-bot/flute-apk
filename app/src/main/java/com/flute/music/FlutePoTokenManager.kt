@@ -53,6 +53,17 @@ object FlutePoTokenManager {
     private const val NEGATIVE_5XX_MS = 30_000L
     @Volatile private var appContext: Context? = null
     @Volatile private var generator: FlutePoTokenGenerator? = null
+    // Idle-close (audit 2026-12-24): generator ka hidden WebView
+    // ek baar ban kar hamesha zinda rehta tha — RAM bojh, aur
+    // renderer process phone ke kill-list me upar. Aakhri mint
+    // ke 10 min baad (koi mint chal na raha ho to) generator
+    // band; agla mint fresh banayega (cold mint jaisa hi,
+    // bounded wait ke baad bina token aage badhta hai).
+    // ON: har mint submit par schedule. Clear: naya mint
+    // lastMintAtMs aage badhata hai, purana check khud ruk
+    // jata hai. Reader: watchdog idle check.
+    private const val IDLE_CLOSE_MS = 10L * 60L * 1000L
+    @Volatile private var lastMintAtMs = 0L
     @Volatile private var negativeUntilMs = 0L
     @Volatile private var negativeReason = ""
 
@@ -146,6 +157,13 @@ object FlutePoTokenManager {
         val future = inFlight[key] ?: synchronized(inFlight) {
             inFlight[key] ?: run {
                 val selfRef = AtomicReference<Future<FlutePoTokenResult?>>()
+                // Recheck 2026-12-24 (batch B race): lastMint
+                // submit se PEHLE stamp karo. Pehle ye submit ke
+                // baad lagta tha — idle-close check usi pal chal
+                // jaye to executor thread purana generator use
+                // kar raha hota aur idle-close use beech-mint
+                // band kar deta (token fail, gaana bina token).
+                lastMintAtMs = System.currentTimeMillis()
                 val submitted = executor.submit<FlutePoTokenResult?> {
                     try {
                         val ctx = appContext ?: run {
@@ -211,6 +229,33 @@ object FlutePoTokenManager {
                 }
                 selfRef.set(submitted)
                 inFlight[key] = submitted
+                watchdog.schedule({
+                    val idleFor = System.currentTimeMillis() - lastMintAtMs
+                    if (inFlight.isEmpty() && idleFor >= IDLE_CLOSE_MS) {
+                        val idle = synchronized(this) {
+                            // Beech me naya mint submit hua ho to
+                            // band mat karo — wahi generator use karega.
+                            // inFlight bhi lock ke andar dobara dekho:
+                            // bahar wala isEmpty check purana ho sakta hai.
+                            if (!inFlight.isEmpty()
+                                    || System.currentTimeMillis() - lastMintAtMs
+                                    < IDLE_CLOSE_MS) {
+                                null
+                            } else {
+                                val g = generator
+                                generator = null
+                                g
+                            }
+                        }
+                        if (idle != null) {
+                            DiagnosticsLog.log("POTOKEN",
+                                "generator idle ${idleFor / 60000}min — " +
+                                    "hidden WebView band, agla mint fresh banayega")
+                            try { idle.resetWedged("idle-close") }
+                            catch (_: Throwable) {}
+                        }
+                    }
+                }, IDLE_CLOSE_MS, TimeUnit.MILLISECONDS)
                 // Overall mint timeout: BotGuard/WebView atak jaye to
                 // single mint thread hamesha ke liye band na rahe.
                 watchdog.schedule({

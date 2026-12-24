@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.MessageQueue;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.View;
@@ -129,6 +130,60 @@ public class MainActivity extends Activity {
      *  already on screen then. */
     private View splashOverlay;
     private long splashArmedAtMs = 0;
+
+    // Warm-up after first paint (2026-12-24 audit): pehle
+    // onCreate+2.5s par disk-cache + NewPipe warm-up chalta
+    // tha — slow phone par wahi samay first paint ka tha,
+    // dono compete karte the. Ab hideSplash (web-first-paint
+    // / page-finished-painted / offline / hard-cap — jo bhi
+    // pehle paint ka saboot de) ke ~800ms baad, main thread
+    // idle hone par. Idle kabhi na mile to 4s fallback —
+    // warm-up khoye nahi. Ek hi baar per activity; onDestroy
+    // callbacks + idle handler saaf karta hai. Warm-up khud
+    // background thread par hai (FluteStreamResolver.warmUp).
+    private boolean warmUpScheduled = false;
+    private boolean warmUpDone = false;
+    private final Handler warmUpHandler = new Handler(Looper.getMainLooper());
+    private MessageQueue.IdleHandler warmUpIdleHandler = null;
+
+    private void scheduleWarmUpAfterFirstPaint(String reason) {
+        if (warmUpScheduled || warmUpDone) return;
+        warmUpScheduled = true;
+        DiagnosticsLog.log("ENGINE",
+                "warm-up first-paint ke baad schedule (" + reason
+                + ") — ~800ms + idle, first paint se compete nahi");
+        warmUpHandler.postDelayed(() -> {
+            warmUpIdleHandler = () -> {
+                runWarmUpOnce("idle");
+                return false; // ek baar, phir handler hata
+            };
+            try {
+                Looper.myQueue().addIdleHandler(warmUpIdleHandler);
+            } catch (Throwable ignored) {
+                runWarmUpOnce("idle-register-fail");
+            }
+        }, 800);
+        // Idle fallback: main thread lagatar busy rahe to bhi
+        // warm-up 4s par chal jaye (first tap se pehle kaafi).
+        warmUpHandler.postDelayed(
+                () -> runWarmUpOnce("idle-fallback-4s"), 4800);
+    }
+
+    private void runWarmUpOnce(String how) {
+        if (warmUpDone) return;
+        warmUpDone = true;
+        warmUpHandler.removeCallbacksAndMessages(null);
+        if (warmUpIdleHandler != null) {
+            try { Looper.myQueue().removeIdleHandler(warmUpIdleHandler); }
+            catch (Throwable ignored) {
+            }
+            warmUpIdleHandler = null;
+        }
+        DiagnosticsLog.log("ENGINE", "warm-up chal raha hai (" + how + ")");
+        try { FluteStreamResolver.warmUp(getApplicationContext()); }
+        catch (Throwable ignored) {
+        }
+    }
     private final Handler splashHandler = new Handler(Looper.getMainLooper());
     private final Runnable splashHardCap =
             () -> hideSplash("hard-cap-20s");
@@ -455,6 +510,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Reload guard (audit 2026-12-24): automatic site reloads
+     *  (connectivity wapas, foreground par force-local chhodna,
+     *  main-frame HTTP error) bina playing-check ke chalte the.
+     *  Native gaana adopt ho jata tha, par web-engine (iframe)
+     *  gaana reload par ruk kar boot-resume se dobara extract
+     *  hota tha — beech me khamoshi + UI reset. Ab bajte/buffer
+     *  hote gaane par auto-reload SKIP: caller ke flags
+     *  (offlineShown / servedLocalShell / forceLocal) waise ke
+     *  waise rehte hain kyunki loadSite() hi unhe saaf karta
+     *  hai, to agla foreground/connectivity trigger paused par
+     *  load kar dega. User ka Retry button aur renderer-gone
+     *  recovery is guard se bahar hain (ek user ki marzi, dusre
+     *  me renderer pehle hi mar chuka hai). Fail-closed:
+     *  state padhne me gadbad = playing maano, reload nahi. */
+    private boolean loadSiteIfNotPlaying(String why) {
+        boolean playing;
+        try {
+            playing = FlutePlaybackService.isActuallyPlaying()
+                    || FlutePlaybackService.isBufferingCurrent();
+        } catch (Throwable t) {
+            playing = true;
+        }
+        if (playing) {
+            DiagnosticsLog.log("WEB", "auto site reload SKIP (" + why
+                    + ") — gaana baj/buffer raha hai, agle trigger par hoga");
+            return false;
+        }
+        loadSite();
+        return true;
+    }
+
     /** Inflate the offline overlay (view_offline.xml) on top of the
      *  WebView and wire its two buttons. Called once in onCreate. */
     private void setupOfflineView() {
@@ -505,7 +591,8 @@ public class MainActivity extends Activity {
                             // the ancient app sticks until restart.
                             if (offlineShown || triedFallback
                                     || FluteWebBundle.servedLocalShell()) {
-                                loadSite();
+                                loadSiteIfNotPlaying(
+                                        "connectivity wapas");
                             }
                         });
                     }
@@ -546,6 +633,10 @@ public class MainActivity extends Activity {
      *  (offline screen takes over), hard-cap-20s (never stick). */
     void hideSplash(String reason) {
         splashHandler.removeCallbacks(splashHardCap);
+        // First paint ka saboot yahi hai (web-first-paint /
+        // painted poll / offline screen / hard-cap): warm-up
+        // ab iske baad idle par, paint se compete kiye bina.
+        scheduleWarmUpAfterFirstPaint(reason);
         final View overlay = splashOverlay;
         if (overlay == null || overlay.getVisibility() != View.VISIBLE) return;
         DiagnosticsLog.log("WEB", "splash hide reason=" + reason
@@ -657,14 +748,13 @@ public class MainActivity extends Activity {
         // failure later and the web falls back to the YT.Player path.
         try {
             FluteStreamResolver.init();
-            // First-song cold fix (2026-12-22): idle-warm the
-            // disk cache + NewPipe init a few seconds after
-            // launch, off the launch path, so the first tap does
-            // not pay them serially. Background thread inside.
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                try { FluteStreamResolver.warmUp(getApplicationContext()); }
-                catch (Throwable ignored) {}
-            }, 2500);
+            // Warm-up yahan NAHI (2026-12-24 audit): onCreate+2.5s
+            // wala warm-up slow phone par first paint se compete
+            // karta tha. Ab hideSplash (first paint) ke baad
+            // ~800ms + idle par — scheduleWarmUpAfterFirstPaint.
+            // First tap phir bhi garam cache/NewPipe payega,
+            // kyunki paint ke baad idle aam taur par tap se
+            // pehle mil jata hai; 4s fallback bhi hai.
         } catch (Throwable ignored) {
         }
         currentInstance = new WeakReference<>(this);
@@ -1004,7 +1094,7 @@ public class MainActivity extends Activity {
                 DiagnosticsLog.log("WEB", "main-frame HTTP error "
                         + (status < 0 ? "?" : status)
                         + " on " + url + " — reloading site root");
-                loadSite();
+                loadSiteIfNotPlaying("main-frame HTTP error");
             }
 
             @Override
@@ -1714,7 +1804,7 @@ public class MainActivity extends Activity {
         try {
             if (FluteWebBundle.isForceLocal()
                     && FluteWebBundle.isOnline(this)) {
-                loadSite();
+                loadSiteIfNotPlaying("foreground, force-local chhodna");
             }
         } catch (Throwable ignored) {
         }
@@ -1804,6 +1894,11 @@ public class MainActivity extends Activity {
         try {
             retryHandler.removeCallbacksAndMessages(null);
             splashHandler.removeCallbacksAndMessages(null);
+            warmUpHandler.removeCallbacksAndMessages(null);
+            if (warmUpIdleHandler != null) {
+                Looper.myQueue().removeIdleHandler(warmUpIdleHandler);
+                warmUpIdleHandler = null;
+            }
         } catch (Throwable ignored) {
         }
         try {

@@ -23,6 +23,14 @@
     <!-- Lets ExoPlayer keep the CPU / network awake while streaming. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- WifiLock (2026-12-24 audit): playing/buffering par wifi
+         radio jagaye rakho taaki screen-off wifi-sleep stream
+         stall na kare. ACCESS_WIFI_STATE sirf padhne ke liye
+         tha; lock acquire karne ko CHANGE_WIFI_STATE chahiye.
+         Normal permission, koi runtime prompt nahi. Lock sirf
+         bajte/buffer hote gaane par, pause/stop par release
+         (FlutePlaybackService.syncWifiLock). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <!-- Lets Flute ASK (never force) for battery-optimisation exemption
          from Settings / first-launch prompt, so OEM battery savers do
          not kill the playback service + lockscreen controls after a

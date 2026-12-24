@@ -16,6 +16,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -276,6 +277,7 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             cancelPendingLoad("sleep timer");
             if (player != null) player.pause();
+            syncWifiLock("sleep timer");
             persistPlaybackIntentFromPlayer();
             schedulePausedForegroundHold(true);
         } catch (Throwable ignored) {
@@ -501,6 +503,125 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    // ---- WifiLock (2026-12-24 audit, HIGH-MED) ----
+    // Manifest me ACCESS_WIFI_STATE tha par WifiLock code zero
+    // tha: WAKE_MODE_NETWORK CPU jagata hai, wifi radio nahi —
+    // screen-off par wifi sleep me jaakar stream stall kar
+    // sakta tha (buffer khatm, gaana beech me ruka). Wahi
+    // lifecycle jo wake lock ka hai: playing/buffering
+    // (playWhenReady) par acquire, pause/stop/idle/ended par
+    // release. Extraction chal raha ho (pending advance /
+    // 2004 retry, player IDLE) tab bhi rakho — wahi network
+    // kaam hai jiske liye lock hai. Reference-counted NAHI
+    // (wake lock jaisa): desired-flag + isHeld guard se double
+    // acquire/release impossible. Clear paths: pause
+    // (onPlayWhenReadyChanged), ENDED/IDLE
+    // (onPlaybackStateChanged), web pause/stop, ACTION_STOP,
+    // sleep timer (pause listener), hard stop, task-removed
+    // empty, onDestroy, aur 15/30s heartbeat sync backstop —
+    // koi transition miss ho jaye to heartbeat sahi kar deta
+    // hai. Process kill par system khud chhod deta hai.
+    // WIFI_MODE_FULL (LOW_LATENCY nahi): low-latency mode
+    // sirf foreground+screen-on me asar karta hai, screen-off
+    // streaming ke liye FULL hi radio jagata hai.
+    private WifiManager.WifiLock wifiLock = null;
+    private boolean wifiLockDesired = false;
+
+    @SuppressWarnings("deprecation") // WIFI_MODE_FULL, compileSdk 34
+    private void syncWifiLock(String reason) {
+        try {
+            long nowMs = System.currentTimeMillis();
+            // Age cap: atka hua pending/retry flag lock ko
+            // hamesha na rakhe (extraction watchdog 25-30s hai,
+            // advance skip par atMs refresh hota hai).
+            boolean advanceInFlight = sPendingAdvanceIndex >= 0
+                    && sPendingAdvanceAtMs > 0
+                    && nowMs - sPendingAdvanceAtMs < 90_000L;
+            boolean retryInFlight = !sErrorRetryInFlightMediaId.isEmpty()
+                    && sErrorRetryStartedAtMs > 0
+                    && nowMs - sErrorRetryStartedAtMs < 60_000L;
+            boolean desired = isWebEnginePlaying()
+                    || advanceInFlight
+                    || retryInFlight
+                    || (player != null && player.getPlayWhenReady()
+                            && (player.getPlaybackState()
+                                    == Player.STATE_READY
+                                || player.getPlaybackState()
+                                    == Player.STATE_BUFFERING));
+            if (desired == wifiLockDesired
+                    && (!desired
+                        || (wifiLock != null && wifiLock.isHeld()))) {
+                return; // pehle se sahi haal — double acquire/release nahi
+            }
+            wifiLockDesired = desired;
+            if (desired) {
+                if (wifiLock == null) {
+                    WifiManager wm = (WifiManager) getApplicationContext()
+                            .getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        wifiLock = wm.createWifiLock(
+                                WifiManager.WIFI_MODE_FULL,
+                                "Flute::PlaybackWifi");
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) {
+                    wifiLock.acquire();
+                    DiagnosticsLog.log("NETWORK",
+                            "WifiLock ON (" + reason
+                            + ") — screen-off wifi sleep stall band, acquire #"
+                            + DiagnosticsLog.count("wifi-lock-acquire"));
+                }
+            } else if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+                DiagnosticsLog.log("NETWORK",
+                        "WifiLock OFF (" + reason
+                        + ") — pause/stop/idle, radio so sakta hai");
+            }
+        } catch (Throwable t) {
+            // CHANGE_WIFI_STATE manifest me hai; phir bhi OEM
+            // throw kare to playback kabhi na mare — sirf sach
+            // diagnostics me dikhe.
+            // Audit hissa-1: desired=false blindly likhne se
+            // release-throw ke baad lock held rehta tha aur
+            // agla sync "pehle se sahi" maan kar kabhi dobara
+            // release try hi nahi karta tha (leak). Asal held
+            // haal likho — heartbeat agle tick par phir try
+            // karega; acquire-throw par held=false, retry hoga.
+            try {
+                wifiLockDesired = wifiLock != null && wifiLock.isHeld();
+            } catch (Throwable ignored) {
+                wifiLockDesired = false;
+            }
+            DiagnosticsLog.log("NETWORK",
+                    "WifiLock failed (" + reason + "): " + t
+                    + " — screen-off wifi stall ka risk bana hai");
+        }
+    }
+
+    private void releaseWifiLock(String reason) {
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+                DiagnosticsLog.log("NETWORK",
+                        "WifiLock OFF (" + reason + ")");
+            }
+            wifiLockDesired = false;
+        } catch (Throwable t) {
+            // Release throw = lock abhi held hai; desired sach
+            // rakho taaki heartbeat sync dobara try kare
+            // (audit hissa-1 leak fix, syncWifiLock jaisa).
+            try {
+                wifiLockDesired = wifiLock != null && wifiLock.isHeld();
+            } catch (Throwable ignored) {
+                wifiLockDesired = false;
+            }
+            DiagnosticsLog.log("NETWORK",
+                    "WifiLock release failed (" + reason + "): " + t
+                    + " — heartbeat dobara try karega");
+        }
+    }
+
     private void persistWebEngineCard() {
         try {
             getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE).edit()
@@ -604,6 +725,7 @@ public class FlutePlaybackService extends MediaSessionService {
             }
             if (playing) acquireWebEngineWakeLock();
             else releaseWebEngineWakeLock(true);
+            syncWifiLock("web engine enter");
             // Each card step isolated (2026-12-21 NPE): one step
             // throwing must not abort the rest of the card update
             // or the success log — that abort was the missing card.
@@ -665,6 +787,7 @@ public class FlutePlaybackService extends MediaSessionService {
         }
         if (playing) acquireWebEngineWakeLock();
         else releaseWebEngineWakeLock(true);
+        syncWifiLock("web engine state");
         try { updateCustomLayout(playing); }
         catch (Throwable t) { logCardStepFailure("updateCustomLayout(state)", t); }
         schedulePausedForegroundHold(true);
@@ -682,6 +805,7 @@ public class FlutePlaybackService extends MediaSessionService {
         sWebEngineActive = false;
         sWebEnginePlaying = false;
         releaseWebEngineWakeLock(true);
+        syncWifiLock("web engine clear: " + reason);
         clearPersistedWebEngineCard();
         DiagnosticsLog.log("NOTIFY",
                 "unified media card — native engine resumed ("
@@ -750,6 +874,18 @@ public class FlutePlaybackService extends MediaSessionService {
     // still end exactly where they always did.
     private volatile Notification lastMediaNotification;
     private volatile Notification resurrectionNotification;
+    // Resurrection cutoff (2026-12-24 audit, MED-HIGH): 20s
+    // placeholder cleanup extraction chalte hue service ko
+    // stopSelf kar deta tha — load land hone se pehle hi
+    // mar gaya. Ab cleanup pehle in-flight check karta hai
+    // aur 20s re-arm karta hai, kul cap ~90s (20 + 3x20 +
+    // aakhri) — loop nahi ban sakta. ON: naya placeholder
+    // post (promoteResurrectionForeground). Clear: item land
+    // / web engine / cleanup terminal / hard stop / destroy
+    // (cancelPausedForegroundHold callbacks kaat deta hai).
+    private int resurrectionCleanupRearms = 0;
+    private long resurrectionPostedAtMs = 0;
+    private static final int MAX_RESURRECTION_REARMS = 3;
     // Blink audit (2026-12-20 night): the exact notification
     // object this service last promoted itself with. ON in
     // startForegroundWith on success; OFF in
@@ -882,6 +1018,14 @@ public class FlutePlaybackService extends MediaSessionService {
             if (repost) foregroundHoldRepost = true;
             mainHandler.removeCallbacks(foregroundHoldRunnable);
             mainHandler.postDelayed(foregroundHoldRunnable, 250);
+            // Card watchdog (2026-12-24 audit, HIGH): paused-
+            // loaded gaane me bhi heartbeat chalega taaki card
+            // gayab ho to pakda jaye. Hold schedule hona hi
+            // "card loaded hai" ka signal hai; heartbeat khud
+            // loaded-check karke ruk jata hai jab kuch loaded
+            // na ho, aur hard stop/task-removed/destroy
+            // cancelPausedForegroundHold se use kaat dete hain.
+            armPositionHeartbeat();
         } catch (Throwable ignored) {
         }
     }
@@ -1090,18 +1234,171 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    /** Card watchdog counter (diagnostics): kitni baar card
+     *  gayab mila aur wahi card dobara post karna pada. */
+    private int cardWatchdogReposts = 0;
+    // Breach fix (2026-12-24): permission/channel band ho to
+    // card kabhi dikhega nahi — har 30s notify+log bina seema
+    // ke chalta tha. Lagatar 5 fail ke baad repost har 10th
+    // heartbeat (~5 min) par, taaki permission on hote hi card
+    // wapas aa jaye par spam/battery band rahe. Card dikhte
+    // hi counter reset.
+    private int cardWatchdogConsecutiveFails = 0;
+
+    /** Loaded = card hona chahiye: native item current hai ya
+     *  web engine card active hai. Playing ho ya paused-loaded,
+     *  dono me card gayab hona bug hai (2026-12-24 audit). */
+    private boolean cardShouldBePosted() {
+        try {
+            if (sWebEngineActive) return true;
+            return sNativePlaying && player != null
+                    && player.getCurrentMediaItem() != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Card watchdog check — heartbeat ke saath, alag timer
+     *  nahi. Card missing ho to WAHI lastMediaNotification
+     *  object (design/buttons/heart bilkul same) same id 1001
+     *  par re-post + foreground re-promote. Card maujood ho to
+     *  kuch nahi — blink nahi. */
+    private void runCardWatchdog() {
+        try {
+            if (!cardShouldBePosted()) return;
+            Notification card = lastMediaNotification != null
+                    ? lastMediaNotification : resurrectionNotification;
+            if (card == null) {
+                // Breach fix: yahan hold re-arm karne se heartbeat
+                // ki do chain chalti thi aur card object bina
+                // hold kuch kar bhi nahi sakta tha. Sirf log —
+                // agla card build hi asal ilaaj hai.
+                DiagnosticsLog.log("NOTIF",
+                        "card watchdog: gaana loaded hai par card object"
+                        + " hi nahi bana — agle card build ka intezaar, count #"
+                        + DiagnosticsLog.count("card-watchdog-nocard"));
+                return;
+            }
+            if (isCardPosted()) {
+                cardWatchdogConsecutiveFails = 0;
+                return;
+            }
+            cardWatchdogConsecutiveFails++;
+            if (cardWatchdogConsecutiveFails > 5
+                    && cardWatchdogConsecutiveFails % 10 != 0) {
+                return; // backoff, upar wala comment dekho
+            }
+            cardWatchdogReposts++;
+            // Held marker saaf: dedupe skip re-promotion na roke.
+            foregroundHeldNotification = null;
+            foregroundHeldSignature = "";
+            NotificationManager nm =
+                    getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.notify(DefaultMediaNotificationProvider
+                        .DEFAULT_NOTIFICATION_ID, card);
+            }
+            boolean promoted = startForegroundWith(card);
+            DiagnosticsLog.log("NOTIF",
+                    "card watchdog #" + cardWatchdogReposts
+                    + ": card gayab tha — wahi card id=1001 dobara post"
+                    + (promoted ? " + foreground re-promote" : " (promote fail)")
+                    + " state=" + holdPlayState());
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF", "card watchdog failed: " + t);
+        }
+    }
+
+    /** Buffer check 2026-12-24: resume kabhi bina card ke na
+     *  baje. Watchdog heartbeat 15/30s par hai — buffering/
+     *  error ke pal OEM/system card hata de to gaana dobara
+     *  bajne aur card wapas aane ke beech 15s tak bina
+     *  notification baj sakta tha (user report: "fir bajte
+     *  hai without notification"). Ye synchronous guard har
+     *  resume/buffering raaste par play se PEHLE chalta hai:
+     *  card missing ho to wahi last card same id par turant
+     *  re-post + foreground, card maujood ho to kuch nahi
+     *  (blink nahi). Heartbeat bhi arm, taaki aage ka
+     *  watchdog zinda rahe. Design/buttons same object. */
+    private void ensureCardPosted(String reason) {
+        try {
+            if (!cardShouldBePosted()) return;
+            armPositionHeartbeat();
+            if (isCardPosted()) return;
+            Notification card = lastMediaNotification != null
+                    ? lastMediaNotification : resurrectionNotification;
+            if (card == null) {
+                DiagnosticsLog.log("NOTIF",
+                        "ensureCardPosted (" + reason + "): card"
+                        + " object hi nahi — agla card build hi"
+                        + " ilaaj, count #"
+                        + DiagnosticsLog.count("card-ensure-nocard"));
+                return;
+            }
+            foregroundHeldNotification = null;
+            foregroundHeldSignature = "";
+            NotificationManager nm =
+                    getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.notify(DefaultMediaNotificationProvider
+                        .DEFAULT_NOTIFICATION_ID, card);
+            }
+            boolean promoted = startForegroundWith(card);
+            DiagnosticsLog.log("NOTIF",
+                    "ensureCardPosted (" + reason + "): card gayab"
+                    + " tha — play se pehle wahi card id=1001"
+                    + " re-post" + (promoted
+                            ? " + foreground" : " (promote fail)"));
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "ensureCardPosted failed (" + reason + "): " + t);
+        }
+    }
+
+    private void armPositionHeartbeat() {
+        try {
+            mainHandler.removeCallbacks(positionHeartbeatRunnable);
+            mainHandler.postDelayed(positionHeartbeatRunnable, 15000);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** While playing, refresh the persisted position so a kill
-     *  mid-song resumes near the kill point, not at 0:00. */
+     *  mid-song resumes near the kill point, not at 0:00.
+     *  2026-12-24 audit: yahi heartbeat ab card watchdog +
+     *  WifiLock sync bhi hai, aur paused-loaded gaane me bhi
+     *  chalta hai (30s cadence — card check ke liye kaafi,
+     *  battery halki; playing me 15s jaisa tha). Kuch loaded
+     *  na ho to khud ruk jata hai — loop nahi. Clear paths:
+     *  cancelPausedForegroundHold (hard stop / task-removed
+     *  empty / onDestroy) + loaded khatm hona. */
     private final Runnable positionHeartbeatRunnable = new Runnable() {
         @Override
         public void run() {
+            boolean playing = false;
             try {
-                if (sInstance == FlutePlaybackService.this
-                        && player != null && player.isPlaying()) {
-                    persistPlaybackIntentFromPlayer();
-                    mainHandler.postDelayed(this, 15000);
+                if (sInstance != FlutePlaybackService.this) return;
+                playing = player != null && player.isPlaying();
+                if (playing) persistPlaybackIntentFromPlayer();
+                syncWifiLock("heartbeat");
+                runCardWatchdog();
+            } catch (Throwable t) {
+                // Audit hissa-1: ek throw poori heartbeat chain
+                // (card watchdog + WifiLock sync) chup-chaap
+                // maar deta tha. Log karo, chain finally me
+                // dobara arm hogi jab tak gaana loaded hai.
+                DiagnosticsLog.log("NOTIF",
+                        "heartbeat tick failed, chain jaari: " + t);
+            } finally {
+                try {
+                    if (sInstance == FlutePlaybackService.this
+                            && (playing || cardShouldBePosted())) {
+                        mainHandler.removeCallbacks(this);
+                        mainHandler.postDelayed(this,
+                                playing ? 15000 : 30000);
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
         }
     };
@@ -1205,6 +1502,16 @@ public class FlutePlaybackService extends MediaSessionService {
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
                     .build();
+            // Recheck 2026-12-24 (batch B): placeholder pehle se
+            // zinda ho to re-arm cap/posted-at reset mat karo —
+            // baar-baar promote (web state intent / headphone
+            // press) cap ko har baar 0 karke zombie placeholder
+            // ko cap se aage zinda rakh sakta tha. Naya episode
+            // (purana null) hi fresh cap leta hai.
+            if (resurrectionNotification == null) {
+                resurrectionCleanupRearms = 0;
+                resurrectionPostedAtMs = System.currentTimeMillis();
+            }
             resurrectionNotification = notification;
             boolean ok = startForegroundWith(notification);
             if (ok) {
@@ -1234,6 +1541,43 @@ public class FlutePlaybackService extends MediaSessionService {
             if (player != null && player.getCurrentMediaItem() != null) {
                 resurrectionNotification = null;
                 return;
+            }
+            // Extraction/resolve abhi chal raha hai to 20s
+            // cutoff par service mat maaro — load land hone
+            // do. Signals: pending advance, 2004 retry
+            // extraction, optimistic card (advance target
+            // resolve ho raha hai), player BUFFERING.
+            // Cap: MAX_RESURRECTION_REARMS baar 20s = kul
+            // ~80-90s, uske baad terminal cleanup hi chalega
+            // chahe flag atka ho — zombie loop nahi.
+            boolean resolveInFlight = sPendingAdvanceIndex >= 0
+                    || !sErrorRetryInFlightMediaId.isEmpty()
+                    || optimisticCardLive()
+                    || (player != null && player.getPlaybackState()
+                            == Player.STATE_BUFFERING);
+            if (resolveInFlight
+                    && resurrectionCleanupRearms < MAX_RESURRECTION_REARMS) {
+                resurrectionCleanupRearms++;
+                long ageSec = resurrectionPostedAtMs > 0
+                        ? (System.currentTimeMillis()
+                                - resurrectionPostedAtMs) / 1000 : -1;
+                DiagnosticsLog.log("NOTIF",
+                        "resurrection cleanup re-arm #"
+                        + resurrectionCleanupRearms + "/"
+                        + MAX_RESURRECTION_REARMS
+                        + " — extraction chal raha hai (pendingAdvance="
+                        + sPendingAdvanceIndex + " retry="
+                        + !sErrorRetryInFlightMediaId.isEmpty()
+                        + "), placeholder age=" + ageSec
+                        + "s, stopSelf nahi");
+                mainHandler.postDelayed(resurrectionCleanupRunnable, 20000);
+                return;
+            }
+            if (resolveInFlight) {
+                DiagnosticsLog.log("NOTIF",
+                        "resurrection re-arm cap khatm ("
+                        + MAX_RESURRECTION_REARMS
+                        + "x20s) — extraction atka mana, terminal cleanup");
             }
             DiagnosticsLog.log("NOTIF",
                     "resurrection load did not land — removing placeholder card");
@@ -3107,7 +3451,19 @@ public class FlutePlaybackService extends MediaSessionService {
             // Fresh extraction failed: aged cached link as last
             // resort beats skipping the song (a 403 on it still
             // lands in the 2004 in-place retry). Never first.
+            // Cancellation is NOT a failure (recheck hissa-C
+            // 2026-12-24): bridge extractAndCache already refused
+            // the aged link on superseded/promoted/destroyed, but
+            // this service path served it — a Next burst then
+            // opened the skipped song's aged (403-prone) link on
+            // the timeline loader, fighting the landed song, and
+            // the superseded IOException the loader relies on to
+            // abandon the stale period never fired. Same guard.
+            String resolveErr = result.error != null ? result.error : "";
             if (fallback != null
+                    && !resolveErr.contains("superseded")
+                    && !resolveErr.contains("promoted to urgent")
+                    && !resolveErr.contains("service destroyed")
                     && !fallback.isExpired(System.currentTimeMillis())
                     && !FluteStreamResolver.isFormatDead(videoId,
                             fallback.formatClass)) {
@@ -3473,6 +3829,7 @@ public class FlutePlaybackService extends MediaSessionService {
     // Coalesce rapid queue transitions. The service, not the WebView,
     // owns neighbour extraction once the native timeline has landed.
     private Runnable pendingQueuePrefetch;
+    private Runnable neighbourRefreshTimer;
     private long queuePrefetchGeneration;
 
     // Prefetch failure backoff (2026-12-22 recheck): a neighbour
@@ -3560,19 +3917,23 @@ public class FlutePlaybackService extends MediaSessionService {
             // cancelled now, not left competing with the new song.
             try {
                 java.util.Set<String> keep = new java.util.HashSet<>();
+                java.util.Set<String> keepBytes = new java.util.HashSet<>();
                 int direction = step < 0 ? -1 : 1;
                 synchronized (sNativeQueueLock) {
                     int idx = fromIndex;
-                    for (int depth = 0; depth < 2; depth++) {
+                    for (int depth = 0; depth < 3; depth++) {
                         idx = findPlayableIndexLocked(
                                 idx + direction, direction);
                         if (idx < 0 || idx >= sNativeQueue.size()) break;
                         String vid = sNativeQueue.get(idx)
                                 .optString("videoId", "");
-                        if (!vid.isEmpty()) keep.add(vid);
+                        if (!vid.isEmpty()) {
+                            keep.add(vid);
+                            if (depth < 2) keepBytes.add(vid);
+                        }
                     }
                 }
-                cancelPrecacheExcept(keep, "skip/landing reschedule");
+                cancelPrecacheExcept(keepBytes, "skip/landing reschedule");
                 // Neighbour extractions survive urgent taps now
                 // (resolver), so prune out-of-window ones here.
                 FluteStreamResolver.cancelNeighbourExcept(keep);
@@ -3588,14 +3949,49 @@ public class FlutePlaybackService extends MediaSessionService {
                 // NOT download audio bytes and does not try to prepare a long
                 // run of skipped songs; any other selected song uses the same
                 // fast native resolver on demand.
-                // Depth-2 window (user approved 2026-12-23,
-                // 4->2): +3/+4 links aged past the urgent cap
-                // before a burst reached them and 403'd; two
-                // fresh neighbours + slide-on-advance wins.
-                prefetchQueueNeighbourAt(effectiveFromIndex, step, 2, generation);
+                // Depth-3 link window (2026-12-24 Next
+                // regression: 4->2 on 2026-12-23 left the 3rd
+                // rapid Next cold). Bytes stay depth-2 (+1
+                // 512KB, +2 256KB); +3 is link-only, tiny RAM,
+                // and the refresh timer below keeps it inside
+                // the urgent age cap so it cannot 403 stale.
+                prefetchQueueNeighbourAt(effectiveFromIndex, step, 3, generation);
             };
             mainHandler.postDelayed(pendingQueuePrefetch,
                     isBufferingCurrent() ? 250L : 60L);
+            // Neighbour link refresh (2026-12-24 Next
+            // regression): opus links go stale for urgent use
+            // at 2m, but a song runs 3-4m and no queue sync
+            // fires mid-song, so the warmed +1 link was ALWAYS
+            // too old at the Next tap and paid a fresh 2-3s
+            // extraction. Re-arm every 100s while playing;
+            // prefetch refreshes only stale links (opus stale
+            // threshold 90s), fresh ones skip cheap. Chain
+            // dies on landing/sync (generation bump), pause
+            // (playWhenReady false) and destroy (removed).
+            if (neighbourRefreshTimer != null) {
+                mainHandler.removeCallbacks(neighbourRefreshTimer);
+            }
+            neighbourRefreshTimer = () -> {
+                neighbourRefreshTimer = null;
+                if (generation != queuePrefetchGeneration) return;
+                // Audit hissa-1 (2026-12-24): ENDED/IDLE par
+                // playWhenReady true reh sakta hai (queue-end) —
+                // sirf playWhenReady dekhne se refresh chain
+                // hamesha ke liye 100s par ghoomti rehti thi
+                // (battery/log, gaana khatm ke baad bhi). Sirf
+                // asal bajta/buffer hota gaana chain rakhe;
+                // replay/resume transition se dobara arm hota hai.
+                if (player == null || !player.getPlayWhenReady()
+                        || (player.getPlaybackState()
+                                != Player.STATE_READY
+                            && player.getPlaybackState()
+                                != Player.STATE_BUFFERING)) return;
+                DiagnosticsLog.log("ENGINE",
+                        "neighbour link refresh re-arm (stale guard)");
+                scheduleQueueNeighbourPrefetch(effectiveFromIndex, step);
+            };
+            mainHandler.postDelayed(neighbourRefreshTimer, 100_000L);
         } catch (Throwable t) {
             DiagnosticsLog.log("ENGINE", "queue prefetch schedule skipped: " + t);
         }
@@ -3751,10 +4147,10 @@ public class FlutePlaybackService extends MediaSessionService {
             // it 1.5s at a time meant a rapid-skip burst never
             // got bytes for the next song at all. +2 still
             // defers so it never steals the current pipe.
-            // remaining: 2 = +1, 1 = +2 (depth-2 remap).
+            // remaining: 3 = +1, 2 = +2, 1 = +3 link-only.
             boolean bufferedAheadOk = false;
             try {
-                bufferedAheadOk = remaining >= 2 && player != null
+                bufferedAheadOk = remaining >= 3 && player != null
                         && player.getBufferedPosition()
                                 - player.getCurrentPosition() > 15_000L;
             } catch (Throwable ignored) {
@@ -3775,7 +4171,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 return;
             }
-            final long target = remaining >= 2 ? PRECACHE_NEXT_BYTES
+            final long target = remaining >= 3 ? PRECACHE_NEXT_BYTES
                     : PRECACHE_NEXT2_BYTES;
             // 40-audit: downloaded/head/format disk checks moved
             // into the writer task below — they ran SimpleCache
@@ -3928,7 +4324,28 @@ public class FlutePlaybackService extends MediaSessionService {
     private void prefetchQueueNeighbourAt(final int fromIndex, final int step,
                                           final int remaining,
                                           final long generation) {
+        prefetchQueueNeighbourAt(fromIndex, step, remaining, generation, 0);
+    }
+
+    private void prefetchQueueNeighbourAt(final int fromIndex, final int step,
+                                          final int remaining,
+                                          final long generation,
+                                          final int deferAttempts) {
         try {
+            // Congestion (2026-12-24): +1 extraction starts at once
+            // (instant Next), but +2 extraction while the current
+            // song is still buffering/extraction-racing only steals
+            // pipe/CPU from the song the user is waiting for.
+            // Defer +2 in 1.5s steps, bounded, generation-checked;
+            // precache bytes already defer the same way.
+            if (remaining <= 2 && isBufferingCurrent() && deferAttempts < 10) {
+                mainHandler.postDelayed(() -> {
+                    if (generation != queuePrefetchGeneration) return;
+                    prefetchQueueNeighbourAt(fromIndex, step, remaining,
+                            generation, deferAttempts + 1);
+                }, 1500L);
+                return;
+            }
             // #38: offline, neighbour extraction only fails
             // and burns radio/battery — skip until online.
             if (isOfflineNow()) return;
@@ -3972,7 +4389,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     || (neighbourCached != null
                         && !neighbourCached.isStaleForPrefetch(
                                 System.currentTimeMillis()))) {
-                if (neighbourCached != null && !neighbourDownloaded) {
+                if (neighbourCached != null && !neighbourDownloaded
+                        && remaining >= 2) {
                     precacheNeighbourBytes(nextVideoId,
                             neighbourCached.url,
                             neighbourCached.userAgent, remaining,
@@ -3995,7 +4413,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         "native queue prefetch refreshing stale URL for \""
                         + nextVideoId + "\"");
             }
-            DiagnosticsLog.log("ENGINE", "native queue prefetch started depth=2 id=\""
+            DiagnosticsLog.log("ENGINE", "native queue prefetch started depth=3 id=\""
                     + nextVideoId + "\"");
             FluteStreamResolver.extractAudioNeighbour(nextVideoId, result -> {
                 if (sInstance != this) return;
@@ -4004,7 +4422,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     FluteStreamResolver.Cache.putResult(nextVideoId, result);
                     DiagnosticsLog.log("ENGINE", "native queue prefetch cached \""
                             + nextVideoId + "\" via " + result.source);
-                    precacheNeighbourBytes(nextVideoId, result.url,
+                    if (remaining >= 2) precacheNeighbourBytes(nextVideoId, result.url,
                             result.userAgent, remaining, generation);
                 } else {
                     // A superseded/promoted/destroyed result is a
@@ -5767,6 +6185,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Player.Listener layoutListener = new Player.Listener() {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
+            syncWifiLock("isPlaying=" + isPlaying);
             if (sWebEngineActive) {
                 updateCustomLayout(sWebEnginePlaying);
                 schedulePausedForegroundHold(false);
@@ -5791,10 +6210,13 @@ public class FlutePlaybackService extends MediaSessionService {
             } catch (Throwable ignored) {
             }
             try {
-                mainHandler.removeCallbacks(positionHeartbeatRunnable);
-                if (isPlaying) {
-                    mainHandler.postDelayed(positionHeartbeatRunnable, 15000);
-                } else {
+                // Heartbeat dono haal me: playing me position +
+                // card watchdog (15s), paused-loaded me sirf
+                // card watchdog (30s, heartbeat khud cadence
+                // chunta hai). Loaded na ho to heartbeat pehle
+                // tick par ruk jayega.
+                armPositionHeartbeat();
+                if (!isPlaying) {
                     // Paused (incl. sleep timer): Media3 demotes
                     // the service on this update — hold foreground.
                     schedulePausedForegroundHold(false);
@@ -5805,6 +6227,18 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            syncWifiLock("playWhenReady=" + playWhenReady);
+            armPositionHeartbeat();
+            // Recheck 2026-12-24 (batch B): paused-READY resume
+            // par BUFFERING/READY transition nahi aata, isliye
+            // ensureCardPosted ke buffering/ready raaste miss ho
+            // jate the — card gayab ho to gaana 15s watchdog tak
+            // bina notification baj sakta tha. Har play-intent
+            // par yahi guard: card hai to kuch nahi (blink nahi),
+            // gayab hai to wahi card play se pehle re-post.
+            // Permission band ho to notify chup-chaap no-op,
+            // gaana phir bhi bajega — guard play rokta nahi.
+            if (playWhenReady) ensureCardPosted("playWhenReady");
             if (sWebEngineActive) {
                 updateCustomLayout(sWebEnginePlaying);
                 schedulePausedForegroundHold(false);
@@ -5930,6 +6364,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final long STALL_NO_PROGRESS_MS = 5_000;
     private String stallMediaId = "";
     private int stallStage = 0;
+    private int stallWatchdogFailures = 0;
     private long stallLastProgressAtMs = 0;
     private long stallLastBufferedMs = -1;
     private long stallLastPositionMs = -1;
@@ -5945,6 +6380,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         || player.getCurrentMediaItem() == null) {
                     return; // disarmed by state/pause; arm paths re-post
                 }
+                stallWatchdogFailures = 0;
                 String mediaId = player.getCurrentMediaItem().mediaId;
                 if (mediaId == null) mediaId = "";
                 long now = System.currentTimeMillis();
@@ -6020,6 +6456,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("RECONNECT", "stall watchdog: BUFFERING "
                             + (STALL_NO_PROGRESS_MS / 1000) + "s no progress for \""
                             + vid + "\" — seek-kick at " + pos + "ms");
+                    ensureCardPosted("stall seek-kick");
                     player.seekTo(pos);
                     stallLastBufferedMs = player.getBufferedPosition();
                     stallLastPositionMs = player.getCurrentPosition();
@@ -6087,6 +6524,24 @@ public class FlutePlaybackService extends MediaSessionService {
                         + vid + "\")");
             } catch (Throwable t) {
                 DiagnosticsLog.log("ERROR", "stall watchdog failed: " + t);
+                // Audit hissa-1: throw par chain mar jati thi aur
+                // BUFFERING atka gaana bina watchdog reh jata tha
+                // (koi state change dobara arm nahi karta).
+                // Bounded dobara arm: lagatar 3 fail ke baad ruk
+                // jao taaki wahi throw loop na bane; safal tick
+                // counter reset karta hai.
+                stallWatchdogFailures++;
+                try {
+                    if (stallWatchdogFailures <= 3
+                            && sInstance == FlutePlaybackService.this
+                            && player != null
+                            && player.getPlaybackState()
+                                    == Player.STATE_BUFFERING
+                            && player.getPlayWhenReady()) {
+                        mainHandler.postDelayed(this, STALL_CHECK_MS);
+                    }
+                } catch (Throwable ignored) {
+                }
             }
         }
     };
@@ -6257,6 +6712,20 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 @Override public void onCapabilitiesChanged(
                         Network network, NetworkCapabilities caps) {
+                    // Captive/validated badlav bhi network-wapas
+                    // hai: parked gaana yahin resume karo, sirf
+                    // onAvailable ka intezaar nahi (2026-12-23).
+                    // Audit hissa-1: ye check desc-equality gate
+                    // se PEHLE — captive flag hatne par desc
+                    // (transport/validated/metered) waisa ka waisa
+                    // reh sakta hai, gate resume ko kha jata tha.
+                    if (parkedForNetwork && caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && !caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                        mainHandler.post(() ->
+                                resumeParkedForNetwork());
+                    }
                     String desc = describeNetwork(caps);
                     if (desc.equals(lastNetworkDesc)) return;
                     DiagnosticsLog.log("NETWORK", lastNetworkDesc + " -> " + desc
@@ -6284,6 +6753,9 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Player.Listener playbackStateListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
+            // ENDED/IDLE par WifiLock chhute, BUFFERING/READY
+            // (playWhenReady) par lage — sync khud faisla karta hai.
+            syncWifiLock("playbackState=" + state);
             if (sWebEngineActive) {
                 // Paused native/placeholder events must not
                 // auto-advance, refill or demote the web card.
@@ -6311,6 +6783,14 @@ public class FlutePlaybackService extends MediaSessionService {
                     bufferingSinceMs = System.currentTimeMillis();
                 }
                 DiagnosticsLog.log("STATE", "native BUFFERING");
+                // Precache writers current gaane se pipe na
+                // cheenein jab wo khud buffering me hai
+                // (2026-12-23 audit): READY par prefetch dobara
+                // schedule ho jata hai.
+                cancelAllPrecache("buffering");
+                // Buffering ke pal card gayab ho to 15s watchdog
+                // ka intezaar nahi — turant wahi card wapas.
+                ensureCardPosted("buffering");
                 armStallWatchdog();
             } else if (state == Player.STATE_READY) {
                 disarmStallWatchdog(true);
@@ -6319,6 +6799,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 // hold foreground. Playing loads are Media3's.
                 if (player != null && !player.getPlayWhenReady()) {
                     schedulePausedForegroundHold(true);
+                } else if (player != null) {
+                    // Dobara bajne ka pal: card saath hona pakka.
+                    ensureCardPosted("ready-playing");
                 }
                 if (wasBuffering) {
                     wasBuffering = false;
@@ -8175,6 +8658,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         currentUserAgent = uaOf(spec);
                         putUa(failedMediaId, uaOf(spec));
                         int index = player.getCurrentMediaItemIndex();
+                        ensureCardPosted("2004 speculative landing");
                         player.seekTo(index, resumePosMs);
                         player.prepare();
                         if (player.getPlayWhenReady()) player.play();
@@ -8210,6 +8694,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // seek+prepare re-opens it and the resolver
                     // cache-hits the alternate just stashed.
                     int index = player.getCurrentMediaItemIndex();
+                    ensureCardPosted("2004 alternate landing");
                     player.seekTo(index, resumePosMs);
                     player.prepare();
                     if (player.getPlayWhenReady()) player.play();
@@ -8414,6 +8899,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             && seekedPosMs != resumePosMs) {
                         landingPosMs = seekedPosMs;
                     }
+                    ensureCardPosted("2004 retry landing");
                     player.seekTo(index, landingPosMs);
                     player.prepare();
                     // Play only if the user still wants playback:
@@ -8468,10 +8954,15 @@ public class FlutePlaybackService extends MediaSessionService {
             if (active == null) return true;
             NetworkCapabilities caps =
                     cm.getNetworkCapabilities(active);
+            // Captive clause hata diya (2026-12-23 raat audit):
+            // comment kehta tha captive par park mat karo, code
+            // captive ko offline maan kar park kar deta tha aur
+            // resume sirf onAvailable par tha — captive se
+            // validated hona onCapabilitiesChanged hai, parked
+            // gaana atka rehta tha. Bridge wali paribhasha se
+            // milaya: captive = online, stream try hoga.
             return caps == null || !caps.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    || caps.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET);
         } catch (Throwable ignored) {
             return false;
         }
@@ -8565,8 +9056,10 @@ public class FlutePlaybackService extends MediaSessionService {
                 synchronized (sNativeQueueLock) {
                     idx = sNativeQueueIndex;
                 }
+                ensureCardPosted("park-resume reload");
                 playQueueEntryAt(idx, +1, posMs);
             } else {
+                ensureCardPosted("park-resume");
                 player.prepare();
                 player.play();
                 scheduleQueueNeighbourPrefetch(
@@ -8602,6 +9095,12 @@ public class FlutePlaybackService extends MediaSessionService {
             return;
         }
         if (MainActivity.getCurrent() != null) {
+            // Error par Media3 demote/card hata sakta hai aur
+            // web iframe takeover me samay lagta hai — card
+            // pehle hold karo, fir web ko bolo. Bina card ke
+            // iframe bajne wala gap band.
+            schedulePausedForegroundHold(true);
+            ensureCardPosted("terminal-web-fallback");
             sendNativeErrorToWeb(detail);
             return;
         }
@@ -8652,6 +9151,21 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             String msg = error.getMessage() != null ? error.getMessage() : "playback error";
+            // Cancellation is not failure (2026-12-24): a timeline
+            // period abandoned by a newer Next fails its resolve
+            // with "superseded" — retry/terminal/YT-fallback for a
+            // song the user skipped past hijacked the player.
+            String causeChain = msg;
+            for (Throwable t = error.getCause(); t != null; t = t.getCause()) {
+                if (t.getMessage() != null) causeChain += " " + t.getMessage();
+            }
+            if (causeChain.contains("superseded")
+                    || causeChain.contains("promoted to urgent")
+                    || causeChain.contains("service destroyed")) {
+                DiagnosticsLog.log("ENGINE",
+                        "player error ignored — cancelled/superseded period: " + msg);
+                return;
+            }
             String detail = ("ExoPlayer: " + msg + " (code " + error.errorCode + ")")
                     .replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
             DiagnosticsLog.log("ERROR", "ExoPlayer error: " + msg + " (code " + error.errorCode + ")");
@@ -9489,6 +10003,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     // task removal / app kill ends the session.
                     cancelPendingLoad("ACTION_STOP");
                     player.pause();
+                    syncWifiLock("ACTION_STOP");
                     persistPlaybackIntentFromPlayer();
                     // Sleep timer / dismiss: even when already
                     // paused (no player event), Media3 has demoted
@@ -9500,6 +10015,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 case ACTION_HARD_STOP:
                     MixSongPlayer.stopIfActive("hard stop");
                     clearWebEngineMode("hard stop");
+                    releaseWifiLock("hard stop");
                     cancelErrorRetry("ACTION_HARD_STOP");
                     cancelPendingLoad("ACTION_HARD_STOP");
                     cancelPausedForegroundHold();
@@ -9771,15 +10287,27 @@ public class FlutePlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
-        cancelAllPrecache("onDestroy");
-        if (notificationProvider != null) {
-            notificationProvider.clearSession();
-        }
-        flushNativeQueuePersist();
+        // Audit hissa-1: pehli teen line unguarded thi — ek
+        // throw baaki teardown (session/player release, super)
+        // skip kar deta. Har kadam alag guard, jaise neeche
+        // release wale pehle se hain.
+        try { cancelAllPrecache("onDestroy"); }
+        catch (Throwable ignored) {}
+        try {
+            if (notificationProvider != null) {
+                notificationProvider.clearSession();
+            }
+        } catch (Throwable ignored) {}
+        try { flushNativeQueuePersist(); }
+        catch (Throwable ignored) {}
         queuePrefetchGeneration++;
         if (pendingQueuePrefetch != null) {
             mainHandler.removeCallbacks(pendingQueuePrefetch);
             pendingQueuePrefetch = null;
+        }
+        if (neighbourRefreshTimer != null) {
+            mainHandler.removeCallbacks(neighbourRefreshTimer);
+            neighbourRefreshTimer = null;
         }
         if (sInstance == this) {
             try { FluteStreamResolver.cancelAllJobs(); }
@@ -9788,6 +10316,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // Second Mix song has no card/session of its own: with
         // this service gone it would play on unstoppable.
         MixSongPlayer.stopIfActive("playback service destroy");
+        releaseWifiLock("onDestroy");
         releaseWebEngineWakeLock(true);
         sWebEnginePlaying = false;
         sWebEngineActive = false;
@@ -9873,6 +10402,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     && MixSongPlayer.peek().isActive())
                 || (player != null && player.getMediaItemCount() > 0);
         if (loaded) {
+            syncWifiLock("task removed, loaded");
+            armPositionHeartbeat();
             try { flushNativeQueuePersist(); } catch (Throwable ignored) {}
             DiagnosticsLog.log("TASK",
                 "task removed from recents — song loaded, keeping playback+card");
@@ -9884,6 +10415,7 @@ public class FlutePlaybackService extends MediaSessionService {
             DiagnosticsLog.log("TASK", "task removed from recents — stopping playback");
             MixSongPlayer.stopIfActive("task removed");
             clearWebEngineMode("task removed");
+            releaseWifiLock("task removed, empty");
             cancelErrorRetry("task removed");
             cancelPendingLoad("task removed");
             cancelPausedForegroundHold();

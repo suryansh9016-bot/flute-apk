@@ -1,53 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Flute notification SMALL icon (2026-12-22, user screenshot: white
-     square where the logo should be, "Ise bhi fix flute logo laga").
+<!-- Flute notification SMALL icon — safe-zone bold circle logo
+     (2026-12-24, user: "Idhar red area ma safe zone wala lagana
+     hai aur notification me bhi yahi ayega with song image").
+     Red area = status-bar / card top-left small icon.
 
-     Why not the launcher art: Android renders a small icon from its
-     ALPHA channel only and tints it. ic_launcher_foreground.png is a
-     fully opaque RGB image (white bansuri on black, alpha 255
-     everywhere), so the alpha mask was the whole square -> solid
-     white square covering the "F" of Flute. Aura's recipe only
-     worked there because its foreground art has transparency.
+     Android renders a small icon from its ALPHA channel only and
+     tints it. The supplied logo (flute-logo-bold-circle-1024.png)
+     is opaque RGB, white flute+circle on black, no alpha — using
+     it raw would tint the whole square white (1.8.76 lesson).
+     Density PNGs (drawable-mdpi..xxxhdpi/ic_stat_flute.png) are
+     the exact art as a white silhouette: alpha = logo luminance,
+     artwork scaled to 70% of the canvas (safe zone, flute ends
+     never cropped by any mask). This vector is the fallback in
+     plain drawable/ so the icon still ships if a binary PNG
+     ever fails to reach the repo. Same resource name, density
+     qualifier wins where present.
 
-     This is the same logo as a silhouette: diagonal bansuri with
-     holes (evenOdd cut-outs) + the smoke swoosh, white on
-     transparent. Density PNGs (drawable-mdpi..xxxhdpi/
-     ic_stat_flute.png, alpha derived from the logo's luminance)
-     carry the exact art; this vector is the fallback in plain
-     drawable/ so the icon still ships if a binary PNG ever fails
-     to reach the repo (that has bitten a push before). Same
-     resource name, density qualifier wins where present.
-
-     Large icon stays the full-colour logo bitmap; media-card song
-     artwork still wins the right side. Buttons/order/heart and
-     notification timing/algorithm untouched. -->
+     Song image stays the large icon on the media card (cover,
+     else grey-note placeholder — never the logo). This logo is
+     the small icon everywhere + large icon only on ENGAGE /
+     broadcast. Buttons/order/heart untouched. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24"
     android:tint="#FFFFFF">
-    <!-- smoke, lower swoosh -->
+    <!-- glowing circle, safe-zone inset -->
     <path
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="1.15"
-        android:strokeAlpha="0.55"
-        android:strokeLineCap="round"
-        android:pathData="M10.2,21.6 C7.6,19.8 8.2,16.9 10.6,15.2 C12.4,13.9 13.4,12.6 13.2,10.9" />
-    <!-- smoke, upper wisp -->
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="1.0"
-        android:strokeAlpha="0.45"
-        android:strokeLineCap="round"
-        android:pathData="M15.4,8.6 C16.9,7.2 16.6,5.2 18.1,3.6" />
-    <!-- bansuri body with finger holes cut out -->
+        android:strokeWidth="1.1"
+        android:fillColor="#00000000"
+        android:pathData="M12,4.2 a7.8,7.8 0 1,0 0.001,0 Z" />
+    <!-- diagonal flute across the circle, finger holes cut out -->
     <path
         android:fillColor="#FFFFFF"
         android:fillType="evenOdd"
-        android:pathData="M5.46,19.64 L19.66,7.94 A1.35,1.35 0 0,0 17.94,5.86 L3.74,17.56 A1.35,1.35 0 0,0 5.46,19.64 Z
-            M7.3,16.03 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0
-            M9.58,14.15 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0
-            M11.85,12.28 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0
-            M14.12,10.41 a0.42,0.42 0 1,0 0.84,0 a0.42,0.42 0 1,0 -0.84,0" />
+        android:pathData="M5.9,18.9 L18.6,6.2 A1.05,1.05 0 0,0 17.1,4.7 L4.4,17.4 A1.05,1.05 0 0,0 5.9,18.9 Z
+            M7.6,15.9 a0.34,0.34 0 1,0 0.68,0 a0.34,0.34 0 1,0 -0.68,0
+            M9.9,13.6 a0.34,0.34 0 1,0 0.68,0 a0.34,0.34 0 1,0 -0.68,0
+            M12.2,11.3 a0.34,0.34 0 1,0 0.68,0 a0.34,0.34 0 1,0 -0.68,0
+            M14.5,9.0 a0.34,0.34 0 1,0 0.68,0 a0.34,0.34 0 1,0 -0.68,0" />
 </vector>

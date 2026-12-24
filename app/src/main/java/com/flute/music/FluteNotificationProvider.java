@@ -2,8 +2,10 @@ package com.flute.music;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
+import android.Manifest;
 import android.app.NotificationManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.Bundle;
@@ -380,50 +382,189 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
     }
 
+    // Outer guard (2026-12-24 audit): build me kahin bhi throw
+    // ho to purana card bana rahe, update mare nahi. Aakhri
+    // safal card yahan rakha hai; failure par WAHI object same
+    // id 1001 par wapas jata hai (design/buttons/heart bilkul
+    // same, Media3 use in-place re-post karta hai). Pehla hi
+    // build fail ho (purana card hai hi nahi) to minimal
+    // same-channel/id card — button-less placeholder, par
+    // crash/gayab card se behtar, aur agla safal build use
+    // turant badal deta hai. ON: har safal build + artwork
+    // callback. Clear: kabhi nahi (ek notification object),
+    // naya safal build overwrite karta hai.
+    private Notification lastGoodNotification = null;
+    private int cardBuildFailures = 0;
+
     @Override
     public MediaNotification createNotification(
             MediaSession mediaSession,
             com.google.common.collect.ImmutableList<CommandButton> customLayout,
             MediaNotification.ActionFactory actionFactory,
             MediaNotification.Provider.Callback onNotificationChangedCallback) {
+        try {
+            MediaNotification built = createNotificationInternal(
+                    mediaSession, customLayout, actionFactory,
+                    onNotificationChangedCallback);
+            if (built != null && built.notification != null) {
+                lastGoodNotification = built.notification;
+                return built;
+            }
+            throw new IllegalStateException("card build returned null");
+        } catch (Throwable t) {
+            cardBuildFailures++;
+            DiagnosticsLog.log("NOTIF",
+                    "card build FAILED #" + cardBuildFailures + ": " + t
+                    + " — purana card bana rahega, update mara nahi");
+            if (lastGoodNotification != null) {
+                return new MediaNotification(
+                        DefaultMediaNotificationProvider
+                                .DEFAULT_NOTIFICATION_ID,
+                        lastGoodNotification);
+            }
+            try {
+                return minimalFallbackNotification(mediaSession);
+            } catch (Throwable t2) {
+                // Audit hissa-1: fallback khud throw kare to
+                // createNotification Media3 tak throw kar deta
+                // tha (card gayab/crash raasta). Aakhri bare
+                // card system icon se — ye resource hamesha hai.
+                DiagnosticsLog.log("NOTIF",
+                        "card fallback bhi fail: " + t2
+                        + " — bare system-icon card");
+                Notification bare = new NotificationCompat.Builder(
+                        context, CHANNEL_ID)
+                        .setSmallIcon(android.R.drawable.ic_media_play)
+                        .setContentTitle("Flute")
+                        .setSilent(true)
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .build();
+                lastGoodNotification = bare;
+                return new MediaNotification(
+                        DefaultMediaNotificationProvider
+                                .DEFAULT_NOTIFICATION_ID,
+                        bare);
+            }
+        }
+    }
+
+    /** Sirf tab jab pehla build hi fail ho aur purana card ho
+     *  hi na. Same channel/id/icon/placeholder, silent ongoing
+     *  — design ka emergency roop, agla build asli card layega. */
+    private MediaNotification minimalFallbackNotification(
+            MediaSession mediaSession) {
+        NotificationCompat.Builder builder =
+                new NotificationCompat.Builder(context, CHANNEL_ID)
+                        .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
+                        .setLargeIcon(
+                                FluteNotificationIcon.coverPlaceholder())
+                        .setContentTitle("Flute")
+                        .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+                        .setSilent(true)
+                        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .setGroup(DefaultMediaNotificationProvider.GROUP_KEY);
+        try {
+            if (mediaSession != null
+                    && mediaSession.getSessionActivity() != null) {
+                builder.setContentIntent(mediaSession.getSessionActivity());
+            }
+        } catch (Throwable ignored) {
+        }
+        Notification notification = builder.build();
+        lastGoodNotification = notification;
+        try { service.noteMediaNotification(notification); }
+        catch (Throwable ignored) {
+        }
+        return new MediaNotification(
+                DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+                notification);
+    }
+
+    private MediaNotification createNotificationInternal(
+            MediaSession mediaSession,
+            com.google.common.collect.ImmutableList<CommandButton> customLayout,
+            MediaNotification.ActionFactory actionFactory,
+            MediaNotification.Provider.Callback onNotificationChangedCallback) {
+        if (mediaSession == null) {
+            throw new IllegalStateException("mediaSession null");
+        }
         lastMediaSession = mediaSession;
-        ensureNotificationChannel();
+        try { ensureNotificationChannel(); }
+        catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "channel ensure failed, card phir bhi banega: " + t);
+        }
         // Audit (2026-12-16): discard any pending artwork callback
         // from the previous build up front. It was only discarded
         // when the new build also had a bitmap future — a track
         // with no artwork (or a stop) let the stale callback
         // re-post the OLD track's notification over the new one.
-        if (pendingBitmapCallback != null) {
-            pendingBitmapCallback.discardIfPending();
+        try {
+            if (pendingBitmapCallback != null) {
+                pendingBitmapCallback.discardIfPending();
+                pendingBitmapCallback = null;
+            }
+        } catch (Throwable ignored) {
             pendingBitmapCallback = null;
         }
 
-        Player player = mediaSession.getPlayer();
+        Player player = null;
+        try { player = mediaSession.getPlayer(); }
+        catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: player mila nahi, metadata bina card: " + t);
+        }
         // Pause icon while BUFFERING-to-play too (tap pauses —
         // see FlutePlaybackService.showPauseIcon).
-        boolean isPlaying = service.showPauseIcon();
+        boolean isPlaying = false;
+        try { isPlaying = service.showPauseIcon(); }
+        catch (Throwable ignored) {
+        }
 
         // EXACTLY three actions, always — built from the session's own
         // layout, NOT the controller-filtered `customLayout` parameter
         // (that copy is where the custom Next was being dropped).
         // Order is fixed: Prev, Play/Pause, Next; compact 0/1/2.
-        List<CommandButton> buttons = service.buildCustomLayout(isPlaying);
+        List<CommandButton> buttons = null;
+        try { buttons = service.buildCustomLayout(isPlaying); }
+        catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: buttons bane nahi, card phir bhi: " + t);
+        }
+        if (buttons == null) buttons = java.util.Collections.emptyList();
 
         NotificationCompat.Builder builder =
                 new NotificationCompat.Builder(context, CHANNEL_ID);
-        MediaStyleNotificationHelper.MediaStyle mediaStyle =
-                new MediaStyleNotificationHelper.MediaStyle(mediaSession);
+        MediaStyleNotificationHelper.MediaStyle mediaStyle = null;
+        try {
+            mediaStyle =
+                    new MediaStyleNotificationHelper.MediaStyle(mediaSession);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: MediaStyle bana nahi, saada card: " + t);
+        }
+        // Har button alag guard: ek action throw kare to baaki
+        // buttons/order/heart bane rahen, poora card na mare.
         for (CommandButton button : buttons) {
-            builder.addAction(
-                    actionFactory.createCustomActionFromCustomCommandButton(
-                            mediaSession, button));
+            try {
+                if (button == null || actionFactory == null) continue;
+                builder.addAction(
+                        actionFactory.createCustomActionFromCustomCommandButton(
+                                mediaSession, button));
+            } catch (Throwable t) {
+                DiagnosticsLog.log("NOTIF",
+                        "card build: ek button skip hua: " + t);
+            }
         }
         // Compact = Prev/Toggle/Next. With the heart at index 0
         // that is 1/2/3; derive from the real count so a layout
         // change can never point past the action list.
-        if (buttons.size() >= 4) {
+        if (mediaStyle != null && buttons.size() >= 4) {
             mediaStyle.setShowActionsInCompactView(1, 2, 3);
-        } else if (buttons.size() == 3) {
+        } else if (mediaStyle != null && buttons.size() == 3) {
             mediaStyle.setShowActionsInCompactView(0, 1, 2);
         }
 
@@ -441,6 +582,10 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         // Metadata (title / artist / album art), same as the default
         // provider. Artwork loads async; the callback re-posts the
         // notification with the art once it arrives.
+        // Step guard: metadata/artwork me throw ho to title/photo
+        // bina card bane (placeholder pehle se set hai), poora
+        // update na mare. Safal path bilkul waisa hi hai.
+        try {
         if (player != null && player.isCommandAvailable(Player.COMMAND_GET_METADATA)) {
             // Optimistic card (2026-12-20): while a Next/Prev
             // target resolves, show ITS title/artist/art at 0ms
@@ -531,40 +676,74 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                         + "\" (no artworkUri/loader) — card bina photo");
             }
         }
-
-        if (player != null
-                && (player.isCommandAvailable(Player.COMMAND_STOP)
-                        || Build.VERSION.SDK_INT < 21)) {
-            mediaStyle.setCancelButtonIntent(
-                    actionFactory.createMediaActionPendingIntent(
-                            mediaSession, Player.COMMAND_STOP));
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: metadata/artwork step fail, card phir bhi: "
+                    + t);
         }
 
-        long playbackStartTimeMs = service.cardPlaybackStartTimeMs();
-        if (playbackStartTimeMs == C.TIME_UNSET) {
-            playbackStartTimeMs = getPlaybackStartTimeEpochMs(player);
+        try {
+            if (mediaStyle != null && player != null
+                    && actionFactory != null
+                    && (player.isCommandAvailable(Player.COMMAND_STOP)
+                            || Build.VERSION.SDK_INT < 21)) {
+                mediaStyle.setCancelButtonIntent(
+                        actionFactory.createMediaActionPendingIntent(
+                                mediaSession, Player.COMMAND_STOP));
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: cancel intent skip: " + t);
         }
-        boolean showElapsedTime = playbackStartTimeMs != C.TIME_UNSET;
-        builder
-                .setWhen(showElapsedTime ? playbackStartTimeMs : 0L)
-                .setShowWhen(showElapsedTime)
-                .setUsesChronometer(showElapsedTime);
 
-        if (Build.VERSION.SDK_INT >= 31) {
-            Api31.setForegroundServiceBehavior(builder);
+        try {
+            long playbackStartTimeMs = service.cardPlaybackStartTimeMs();
+            if (playbackStartTimeMs == C.TIME_UNSET) {
+                playbackStartTimeMs = getPlaybackStartTimeEpochMs(player);
+            }
+            boolean showElapsedTime = playbackStartTimeMs != C.TIME_UNSET;
+            builder
+                    .setWhen(showElapsedTime ? playbackStartTimeMs : 0L)
+                    .setShowWhen(showElapsedTime)
+                    .setUsesChronometer(showElapsedTime);
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: chronometer skip: " + t);
         }
 
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                Api31.setForegroundServiceBehavior(builder);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            if (mediaSession.getSessionActivity() != null) {
+                builder.setContentIntent(mediaSession.getSessionActivity());
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: content intent skip: " + t);
+        }
+        try {
+            if (actionFactory != null) {
+                builder.setDeleteIntent(
+                        actionFactory.createMediaActionPendingIntent(
+                                mediaSession, Player.COMMAND_STOP));
+            }
+        } catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: delete intent skip: " + t);
+        }
+        if (mediaStyle != null) builder.setStyle(mediaStyle);
         Notification notification =
                 builder
-                        .setContentIntent(mediaSession.getSessionActivity())
-                        .setDeleteIntent(actionFactory.createMediaActionPendingIntent(
-                                mediaSession, Player.COMMAND_STOP))
                         .setOnlyAlertOnce(true)
                         // Flute icon, Aura-style (2026-12-22) — was
                         // Media3's generic play glyph. Buttons/order/
                         // heart/style untouched.
                         .setSmallIcon(FluteNotificationIcon.SMALL_ICON)
-                        .setStyle(mediaStyle)
                         .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                         .setSilent(true)
                         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -576,7 +755,12 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         // foreground with THIS card (same design/buttons) after
         // Media3 demotes it on pause — see
         // FlutePlaybackService.schedulePausedForegroundHold.
-        service.noteMediaNotification(notification);
+        try { service.noteMediaNotification(notification); }
+        catch (Throwable t) {
+            DiagnosticsLog.log("NOTIF",
+                    "card build: noteMediaNotification fail, card phir bhi: "
+                    + t);
+        }
         return new MediaNotification(
                 DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
                 notification);
@@ -593,13 +777,10 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         return service.handleNotificationAction(action);
     }
 
-    private boolean channelStateLogged;
+    private String lastChannelVerdict = "";
     private long lastChannelCheckMs = 0L;
 
     private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT < 26) {
-            return;
-        }
         if (notificationManager == null) return;
         // 40-audit: createNotification runs on every card build;
         // the channel binder query does not need to. Re-check at
@@ -607,7 +788,8 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
         long nowMs = System.currentTimeMillis();
         if (nowMs - lastChannelCheckMs < 60_000L) return;
         lastChannelCheckMs = nowMs;
-        if (notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
+        if (Build.VERSION.SDK_INT >= 26
+                && notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
                     context.getString(
@@ -632,19 +814,66 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
             } catch (Throwable ignored) {
             }
         }
-        if (!channelStateLogged) {
-            channelStateLogged = true;
-            try {
-                NotificationChannel ch =
-                        notificationManager.getNotificationChannel(CHANNEL_ID);
+        // Channel/permission verdict (2026-12-24 audit): pehle
+        // sirf ek baar importance/enabled log hota tha — user
+        // baad me channel band kar de ya permission deny ho to
+        // diagnostics jhoothi "theek hai" tasveer deta tha.
+        // Ab har 60s check par saaf verdict, par log sirf
+        // badlav par (spam nahi). User ki setting BILKUL nahi
+        // badli jati: channel maujood ho to create dobara nahi
+        // (importance user ki hi rehti hai), sirf sach dikhta
+        // hai taaki "card gayab" ka asal kaaran log me mile.
+        try {
+            NotificationChannel ch = Build.VERSION.SDK_INT >= 26
+                    ? notificationManager.getNotificationChannel(CHANNEL_ID)
+                    : null;
+            int importance = ch != null ? ch.getImportance() : -1;
+            boolean enabled = notificationManager.areNotificationsEnabled();
+            boolean permissionDenied = Build.VERSION.SDK_INT >= 33
+                    && context.checkSelfPermission(
+                            Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED;
+            String verdict;
+            if (permissionDenied) {
+                verdict = "card nahi dikhega: permission denied"
+                        + " (POST_NOTIFICATIONS) — Settings > Apps >"
+                        + " Flute > Notifications me on karo";
+            } else if (!enabled) {
+                verdict = "card nahi dikhega: app notifications band"
+                        + " hain — Settings > Apps > Flute >"
+                        + " Notifications me on karo";
+            } else if (Build.VERSION.SDK_INT >= 26 && ch == null) {
+                verdict = "card nahi dikhega: channel " + CHANNEL_ID
+                        + " bana hi nahi (agla check banayega)";
+            } else if (importance == NotificationManager.IMPORTANCE_NONE) {
+                verdict = "card nahi dikhega: channel band hai"
+                        + " (importance=NONE, user ne band kiya) —"
+                        + " Settings > Apps > Flute > Notifications >"
+                        + " Flute playback on karo";
+            } else if (importance > 0
+                    && importance < NotificationManager.IMPORTANCE_DEFAULT) {
+                verdict = "card dikhega par lockscreen/media-center"
+                        + " me chhup sakta hai: channel importance="
+                        + importance + " (LOW/MIN, user setting)";
+            } else {
+                verdict = Build.VERSION.SDK_INT >= 26
+                        ? "card dikhna chahiye: channel importance="
+                                + importance
+                                + " notificationsEnabled=true"
+                                + " permission theek"
+                        : "card dikhna chahiye: notificationsEnabled=true"
+                                + " (channel wala Android nahi)";
+            }
+            if (!verdict.equals(lastChannelVerdict)) {
+                lastChannelVerdict = verdict;
                 DiagnosticsLog.log("NOTIF", "media channel " + CHANNEL_ID
-                        + " importance=" + (ch != null ? ch.getImportance() : -1)
+                        + " importance=" + importance
                         + " lockscreenVisibility="
                         + (ch != null ? ch.getLockscreenVisibility() : -999)
-                        + " notificationsEnabled="
-                        + notificationManager.areNotificationsEnabled());
-            } catch (Throwable ignored) {
+                        + " notificationsEnabled=" + enabled
+                        + " — " + verdict);
             }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -753,6 +982,9 @@ public class FluteNotificationProvider implements MediaNotification.Provider {
                 builder.setLargeIcon(result != null ? result
                         : FluteNotificationIcon.coverPlaceholder());
                 Notification withArt = builder.build();
+                if (provider != null) {
+                    provider.lastGoodNotification = withArt;
+                }
                 // Keep the service's foreground-hold copy current
                 // (artwork included), same as createNotification.
                 if (service != null) service.noteMediaNotification(withArt);

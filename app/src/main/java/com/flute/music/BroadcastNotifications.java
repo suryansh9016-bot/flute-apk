@@ -5,6 +5,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -39,11 +41,37 @@ final class BroadcastNotifications {
             if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
             NotificationManager nm = (NotificationManager)
                     ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null || nm.getNotificationChannel(CHANNEL_ID) != null) return;
+            if (nm == null) return;
+            NotificationChannel existing = nm.getNotificationChannel(CHANNEL_ID);
+            if (existing != null) {
+                // Sound/importance pehli baar freeze — user ki
+                // setting code se nahi badli jati, sirf sach log.
+                if (existing.getSound() == null
+                        || existing.getImportance()
+                                < NotificationManager.IMPORTANCE_DEFAULT) {
+                    DiagnosticsLog.log("BROADCAST", "channel sound/importance"
+                            + " phone par band/low hai (sound="
+                            + existing.getSound() + " importance="
+                            + existing.getImportance() + ") — Settings >"
+                            + " Apps > Flute > Notifications > Flute"
+                            + " announcements me sound on karo");
+                }
+                return;
+            }
             NotificationChannel ch = new NotificationChannel(
                     CHANNEL_ID, "Flute announcements",
                     NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("Updates and announcements from Flute");
+            // Sound sahi (2026-12-24): explicit default sound +
+            // vibration, ENGAGE channel jaisa hi. Media card
+            // alag channel par silent rehta hai.
+            ch.setSound(RingtoneManager.getDefaultUri(
+                            RingtoneManager.TYPE_NOTIFICATION),
+                    new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build());
+            ch.enableVibration(true);
             nm.createNotificationChannel(ch);
         } catch (Throwable e) {
             // Audit 2026-12-22: channel fail chup tha — notification
@@ -94,6 +122,13 @@ final class BroadcastNotifications {
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(b))
                     .setAutoCancel(true)
                     .setContentIntent(pi)
+                    // Pre-Oreo: bina defaults silent. Oreo+ par
+                    // channel sound chalti hai, double nahi.
+                    // onlyAlertOnce: wahi broadcast dobara deliver
+                    // ho to card replace ho, sound dobara na baje.
+                    .setDefaults(NotificationCompat.DEFAULT_SOUND
+                            | NotificationCompat.DEFAULT_VIBRATE)
+                    .setOnlyAlertOnce(true)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT);
             // Stable id per message so a re-delivery replaces, not
             // stacks. Wide range: % 500 collided different broadcasts

@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -66,9 +68,72 @@ final class EngagementNotifications {
     static final String KEY_PENDING_TAP = "pending_tap";
     private static final int REQUEST_BASE = 9300;
     private static final int MAX_PLAN = 12; // owner cap max 3/day x 3 days + slack
-    private static final long COOLDOWN_MS = 14L * 24 * 3600 * 1000;
-    private static final int QUIET_START_HOUR = 22;
-    private static final int QUIET_END_HOUR = 8;
+    // Timings web se (2026-12-24, user: "notification timings
+    // bagera web se hi change ho jani chaiye"): slot windows web
+    // plan me aate hain; quiet/suppression/cooldown/late-night
+    // start web config (Firestore fluteConfig/engagement.timings)
+    // se bridge par aakar prefs me save hote hain. Ye constants
+    // sirf FALLBACK default hain — web se badlo, bina APK update
+    // ke agle app-open sync se asar. Har value clamp hoti hai,
+    // galat config par default, kabhi crash/spam nahi.
+    private static final String KEY_TIMINGS = "timings_json";
+    private static final long DEFAULT_COOLDOWN_MS = 14L * 24 * 3600 * 1000;
+    private static final int DEFAULT_QUIET_START_HOUR = 22;
+    private static final int DEFAULT_QUIET_END_HOUR = 8;
+    private static final long DEFAULT_SUPPRESS_OPEN_MS = 3L * 3600 * 1000;
+
+    private static JSONObject timings(Context ctx) {
+        try {
+            String raw = prefs(ctx).getString(KEY_TIMINGS, null);
+            if (raw != null && !raw.isEmpty()) return new JSONObject(raw);
+        } catch (Throwable ignored) {}
+        return new JSONObject();
+    }
+
+    private static int clampInt(int v, int lo, int hi, int dflt) {
+        return (v < lo || v > hi) ? dflt : v;
+    }
+
+    static int quietStartHour(Context ctx) {
+        return clampInt(timings(ctx).optInt("quietStartHour",
+                DEFAULT_QUIET_START_HOUR), 0, 23, DEFAULT_QUIET_START_HOUR);
+    }
+
+    static int quietEndHour(Context ctx) {
+        return clampInt(timings(ctx).optInt("quietEndHour",
+                DEFAULT_QUIET_END_HOUR), 0, 23, DEFAULT_QUIET_END_HOUR);
+    }
+
+    static long cooldownMs(Context ctx) {
+        int days = clampInt(timings(ctx).optInt("cooldownDays", 14),
+                1, 60, 14);
+        return days * 24L * 3600 * 1000;
+    }
+
+    static long suppressOpenMs(Context ctx) {
+        double h = timings(ctx).optDouble("suppressOpenHours", 3);
+        if (h < 0 || h > 24) h = 3;
+        return (long) (h * 3600 * 1000);
+    }
+
+    /** Late-night window start (minutes of day) web timings se,
+     *  default 22:30. Slot window web plan banata hai; native
+     *  sirf quiet-exception ki seema yahan se padhta hai. */
+    static int lateNightStartMin(Context ctx) {
+        try {
+            JSONObject slots = timings(ctx).optJSONObject("slots");
+            JSONObject ln = slots != null
+                    ? slots.optJSONObject("late_night") : null;
+            String start = ln != null ? ln.optString("start", "") : "";
+            String[] parts = start.split(":");
+            if (parts.length == 2) {
+                int mins = Integer.parseInt(parts[0]) * 60
+                        + Integer.parseInt(parts[1]);
+                if (mins >= 18 * 60 && mins < 24 * 60) return mins;
+            }
+        } catch (Throwable ignored) {}
+        return 22 * 60 + 30;
+    }
 
     private EngagementNotifications() {}
 
@@ -77,11 +142,42 @@ final class EngagementNotifications {
             if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
             NotificationManager nm = (NotificationManager)
                     ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null || nm.getNotificationChannel(CHANNEL_ID) != null) return;
+            if (nm == null) return;
+            NotificationChannel existing = nm.getNotificationChannel(CHANNEL_ID);
+            if (existing != null) {
+                // Channel sound/importance phone par pehli baar
+                // banne par freeze ho jate hain — code se badle
+                // nahi ja sakte, aur user ki setting ulta karna
+                // breach hoga. Sirf sach log karo taaki "sound
+                // nahi aaya" ki wajah diagnostics me dikhe.
+                if (existing.getSound() == null
+                        || existing.getImportance()
+                                < NotificationManager.IMPORTANCE_DEFAULT) {
+                    DiagnosticsLog.log("ENGAGE", "channel sound/importance"
+                            + " phone par band/low hai (sound="
+                            + existing.getSound() + " importance="
+                            + existing.getImportance() + ") — Settings >"
+                            + " Apps > Flute > Notifications > Music for"
+                            + " you me sound on karo");
+                }
+                return;
+            }
             NotificationChannel ch = new NotificationChannel(
                     CHANNEL_ID, "Music for you",
                     NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("New songs from singers you follow and favourites from your taste");
+            // Sound sahi (2026-12-24): pehle channel bina explicit
+            // sound ke banta tha — kuch OEM builds par aisi channel
+            // silent reh jati hai. Ab default notification sound
+            // + vibration saaf taur par. Media card isse alag hai,
+            // wo silent hi rehta hai (gaana bajte hue awaaz nahi).
+            ch.setSound(RingtoneManager.getDefaultUri(
+                            RingtoneManager.TYPE_NOTIFICATION),
+                    new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build());
+            ch.enableVibration(true);
             nm.createNotificationChannel(ch);
         } catch (Throwable e) {
             // Audit 2026-12-22: channel fail chup tha — notification
@@ -111,12 +207,12 @@ final class EngagementNotifications {
 
     /** Late-night is the ONE deliberate quiet-hours exception
      *  (22:30-23:59, owner asked for the slot 2026-12-23). */
-    private static boolean isLateNightSlot(JSONObject e, long at) {
+    private static boolean isLateNightSlot(Context ctx, JSONObject e, long at) {
         if (!"late_night".equals(e.optString("slot", ""))) return false;
         Calendar c = Calendar.getInstance();
         c.setTimeInMillis(at);
         int mins = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
-        return mins >= 22 * 60 + 30;
+        return mins >= lateNightStartMin(ctx);
     }
 
     private static JSONArray loadArray(SharedPreferences p, String key) {
@@ -187,6 +283,28 @@ final class EngagementNotifications {
      */
     static synchronized void schedule(Context ctx, String planJson,
                                       boolean enabled, int perDay) {
+        schedule(ctx, planJson, enabled, perDay, null);
+    }
+
+    static synchronized void schedule(Context ctx, String planJson,
+                                      boolean enabled, int perDay,
+                                      String timingsJson) {
+        // Web timings pehle save karo taaki is plan ki quiet
+        // jaanch bhi naye timings se ho. Galat JSON = purane/
+        // default timings, plan phir bhi banta hai.
+        try {
+            if (ctx != null && timingsJson != null
+                    && !timingsJson.isEmpty()) {
+                new JSONObject(timingsJson); // validate
+                prefs(ctx).edit().putString(KEY_TIMINGS, timingsJson)
+                        .apply();
+                DiagnosticsLog.log("ENGAGE",
+                        "timings web se update: " + timingsJson);
+            }
+        } catch (Throwable e) {
+            DiagnosticsLog.log("ENGAGE",
+                    "timings JSON galat, default chalega: " + e);
+        }
         try {
             if (ctx == null) return;
             ensureChannel(ctx);
@@ -217,7 +335,7 @@ final class EngagementNotifications {
                     long fireAt = e.optLong("fireAt", 0);
                     if (id.isEmpty() || title.isEmpty() || fireAt <= now) continue;
                     if (!seenIds.add(id)) continue; // one entry per candidate
-                    if (isQuiet(fireAt) && !isLateNightSlot(e, fireAt)) continue;
+                    if (isQuiet(ctx, fireAt) && !isLateNightSlot(ctx, e, fireAt)) continue;
                     JSONObject clean = new JSONObject();
                     clean.put("id", id);
                     clean.put("kind", e.optString("kind", ""));
@@ -284,7 +402,7 @@ final class EngagementNotifications {
                     kept.put(e);
                 } else if (!shifted && !e.optBoolean("rearmShifted", false)
                         && now - fireAt < 90L * 60 * 1000
-                        && !isQuiet(now + 15L * 60 * 1000)) {
+                        && !isQuiet(ctx, now + 15L * 60 * 1000)) {
                     // Shift a missed entry ONCE only: rearm runs on
                     // every process start, and re-shifting reset the
                     // 90-min age each time, so a repeatedly-missed
@@ -305,11 +423,18 @@ final class EngagementNotifications {
         }
     }
 
-    static boolean isQuiet(long at) {
+    static boolean isQuiet(Context ctx, long at) {
         Calendar c = Calendar.getInstance();
         c.setTimeInMillis(at);
         int h = c.get(Calendar.HOUR_OF_DAY);
-        return h >= QUIET_START_HOUR || h < QUIET_END_HOUR;
+        int start = quietStartHour(ctx);
+        int end = quietEndHour(ctx);
+        // Raat wala aam case start>end (22->8). Owner ulta set
+        // kare to bhi matlab saaf rahe, kabhi hamesha-quiet nahi
+        // jab tak start==end na ho (wo bhi quiet nahi mana jata).
+        if (start == end) return false;
+        return start > end ? (h >= start || h < end)
+                : (h >= start && h < end);
     }
 
     private static boolean sameLocalDay(long a, long b) {
@@ -389,7 +514,7 @@ final class EngagementNotifications {
                 DiagnosticsLog.log("ENGAGE", "dropped (off): " + entry.optString("title", ""));
                 return;
             }
-            if (isQuiet(now) && !isLateNightSlot(entry, now)) {
+            if (isQuiet(ctx, now) && !isLateNightSlot(ctx, entry, now)) {
                 if (clockFive) {
                     p.edit().putString(KEY_PLAN, rest.toString()).apply();
                     DiagnosticsLog.log("ENGAGE", "clock-five dropped (quiet hours): "
@@ -401,7 +526,7 @@ final class EngagementNotifications {
                 // move it to tomorrow 09:30, cap re-checked then.
                 Calendar c = Calendar.getInstance();
                 c.setTimeInMillis(now);
-                if (c.get(Calendar.HOUR_OF_DAY) >= QUIET_START_HOUR) {
+                if (c.get(Calendar.HOUR_OF_DAY) >= quietStartHour(ctx)) {
                     c.add(Calendar.DAY_OF_YEAR, 1);
                 }
                 c.set(Calendar.HOUR_OF_DAY, 9);
@@ -442,9 +567,9 @@ final class EngagementNotifications {
                         + entry.optString("title", ""));
                 return;
             }
-            if (lastSame > 0 && now - lastSame < COOLDOWN_MS) {
+            if (lastSame > 0 && now - lastSame < cooldownMs(ctx)) {
                 p.edit().putString(KEY_PLAN, rest.toString()).apply();
-                DiagnosticsLog.log("ENGAGE", "dropped (14-day cooldown): " + id);
+                DiagnosticsLog.log("ENGAGE", "dropped (cooldown " + (cooldownMs(ctx) / 86400000L) + "-day): " + id);
                 return;
             }
             // Smart suppression (2026-12-23): audio baj raha ho ya
@@ -456,10 +581,10 @@ final class EngagementNotifications {
                 playing = FlutePlaybackService.isActuallyPlaying();
             } catch (Throwable ignored) {}
             long lastOpen = lastOpenAt(ctx);
-            if (playing || (lastOpen > 0 && now - lastOpen < 3L * 3600 * 1000)) {
+            if (playing || (lastOpen > 0 && now - lastOpen < suppressOpenMs(ctx))) {
                 p.edit().putString(KEY_PLAN, rest.toString()).apply();
                 DiagnosticsLog.log("ENGAGE", "suppressed ("
-                        + (playing ? "audio playing" : "app opened <3h ago")
+                        + (playing ? "audio playing" : "app opened recently (suppression window)")
                         + "): " + entry.optString("title", ""));
                 return;
             }
@@ -502,7 +627,7 @@ final class EngagementNotifications {
                 // The web replan on next open/foreground replaces
                 // the plan anyway, so this cannot loop for days.
                 long next = now + 3600L * 1000;
-                if (isQuiet(next)) {
+                if (isQuiet(ctx, next)) {
                     Calendar c = Calendar.getInstance();
                     c.setTimeInMillis(now);
                     c.add(Calendar.DAY_OF_YEAR, 1);
@@ -701,6 +826,13 @@ final class EngagementNotifications {
                     .setAutoCancel(true)
                     .setContentIntent(pi)
                     .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+                    // Pre-Oreo phones par channel hota hi nahi —
+                    // bina defaults ke notification silent jati thi.
+                    // Oreo+ par channel ki sound hi chalti hai,
+                    // ye defaults ignore hote hain (double nahi).
+                    .setDefaults(NotificationCompat.DEFAULT_SOUND
+                            | NotificationCompat.DEFAULT_VIBRATE)
+                    .setOnlyAlertOnce(true)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT);
             if (track != null) {
                 // Play Now: same payload PendingIntent as body tap —

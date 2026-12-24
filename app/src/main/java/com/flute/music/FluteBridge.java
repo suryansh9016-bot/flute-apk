@@ -251,6 +251,20 @@ public class FluteBridge {
         }
     }
 
+    /** Timings wala bridge (2026-12-24): web config timings
+     *  (slot windows plan me, quiet/suppression/cooldown guard
+     *  yahan) — timings web se badlo, bina APK update ke asar.
+     *  Purana method upar waisa hi hai purane web ke liye. */
+    @JavascriptInterface
+    public void scheduleEngagementNotificationsV2(String planJson,
+            boolean enabled, int perDay, String timingsJson) {
+        try {
+            EngagementNotifications.schedule(appContext, planJson,
+                    enabled, perDay, timingsJson);
+        } catch (Exception ignored) {
+        }
+    }
+
     @JavascriptInterface
     public void cancelEngagementNotifications() {
         try {
@@ -1219,6 +1233,10 @@ public class FluteBridge {
             // song at all — if it 403s, the 2004 in-place retry
             // still owns recovery. Never served first any more.
             if (agedFallback != null
+                    && result.error != null
+                    && !result.error.contains("superseded")
+                    && !result.error.contains("promoted to urgent")
+                    && !result.error.contains("service destroyed")
                     && !agedFallback.isExpired(System.currentTimeMillis())
                     && !FluteStreamResolver.isFormatDead(videoId,
                             agedFallback.formatClass)) {
@@ -1336,6 +1354,19 @@ public class FluteBridge {
                             + jsString(out.toString()) + ")");
                     a.playNative(result.url, title, artist, artworkUrl,
                             knownDurationMs, videoId, result.userAgent);
+                } else if (result.error != null
+                        && (result.error.contains("superseded")
+                            || result.error.contains("promoted to urgent")
+                            || result.error.contains("service destroyed"))) {
+                    // Cancellation is not failure (2026-12-24):
+                    // ok:false here made the web open the YT iframe
+                    // for a song the user had already skipped past,
+                    // and the iframe then owned the player. No
+                    // failure report — the newer selection wins,
+                    // exactly like the pause/next discard above.
+                    DiagnosticsLog.log("ENGINE", "extraction cancelled for \"" + title
+                            + "\" (" + result.error + ") — no failure report, no YT iframe");
+                    return;
                 } else {
                     out.put("ok", false);
                     out.put("error", result.error == null ? "extraction failed" : result.error);

@@ -94,6 +94,16 @@ object FluteStreamResolver {
     // startHolder (lane), cancelStaleRequestsExcept,
     // cancelNeighbourExcept, cancelJobs, resolve().
     private class InFlight(val videoId: String, @Volatile var urgent: Boolean, @Volatile var protectedJob: Boolean = false, @Volatile var neighbourJob: Boolean = false, @Volatile var speculativeJob: Boolean = false) {
+        // Recheck hissa-C (2026-12-24): a non-neighbour waiter
+        // (download / search prefetch / speculative mint) riding
+        // a neighbour holder must not be pruned with the window
+        // — cancelNeighbourExcept killed its extraction and the
+        // download failed "superseded" though nobody superseded
+        // it. ON: holder created by, or joined by, a
+        // non-neighbour waiter. Clear: with the holder (finish/
+        // cancel). Reader: cancelNeighbourExcept only — an
+        // urgent tap still cancelStale-kills background work.
+        @Volatile var plainWaiter: Boolean = false
         val waiters = ArrayList<AudioCallback>()
         @Volatile var future: Future<*>? = null
         @Volatile var startedAtMs = 0L
@@ -420,6 +430,7 @@ object FluteStreamResolver {
         if (urgent) cancelStaleRequestsExcept(videoId)
 
         val mine = InFlight(videoId, urgent, protectedJob, neighbourJob, speculativeJob)
+        mine.plainWaiter = !neighbourJob
         synchronized(mine) { mine.waiters.add(cb) }
         val existing = inFlight.putIfAbsent(videoId, mine)
         if (existing != null) {
@@ -432,6 +443,7 @@ object FluteStreamResolver {
                 // the Mix extraction it was supposed to protect.
                 if (protectedJob) existing.protectedJob = true
                 if (neighbourJob) existing.neighbourJob = true
+                if (!neighbourJob) existing.plainWaiter = true
                 // speculativeJob deliberately NOT set on join: it
                 // only picks the lane at startHolder, and this
                 // holder's lane is already chosen — the speculative
@@ -440,16 +452,21 @@ object FluteStreamResolver {
                 if (existing.done) {
                     doneResult = existing.result
                 } else if (urgent && !existing.urgent &&
-                    existing.startedAtMs > 0 &&
-                    System.currentTimeMillis() - existing.startedAtMs >= 700) {
-                    // Delay fix 2026-12-22 (log: prefetch chal raha tha,
-                    // Next tap par cancel + shuru se extraction, gaana
-                    // 3.4-5.2s me ready): jo background extraction
-                    // 700ms se zyada chal chuki hai use cancel karke
-                    // restart karna hamesha dheema hai — usi ko join
-                    // karo, waiter ko wahi result milega. Degraded
-                    // haal me background bhi race chalata hai (neeche),
-                    // isliye join urgent race se peeche nahi hai.
+                    existing.startedAtMs > 0) {
+                    // Delay fix 2026-12-22 + 2026-12-24 (Sao Paulo
+                    // log: prefetch chal raha tha, Next par cancel +
+                    // shuru se extraction, 12.9s): jo background
+                    // extraction SHURU ho chuki hai use cancel karke
+                    // restart karna hamesha dheema hai, umar chahe
+                    // 100ms ho ya 2s — 700ms wali shart timeline
+                    // loader ke urgent join par bhi cancel karwa
+                    // deti thi. Usi ko join karo, waiter ko wahi
+                    // result milega. Sirf QUEUED holder (startedAtMs
+                    // = 0, koi kaam shuru nahi) promote hota hai
+                    // neeche, taaki urgent lane me turant chale.
+                    // Degraded haal me background bhi race chalata
+                    // hai, healthy haal me InnerTube sequential
+                    // jeet-ta hai — join urgent race se peeche nahi.
                     existing.urgent = true
                     existing.waiters.add(cb)
                     DiagnosticsLog.log("ENGINE",
@@ -462,6 +479,7 @@ object FluteStreamResolver {
                     // prefetched. Replace the background job with an urgent
                     // InnerTube/NewPipe race and carry every waiter forward.
                     val urgentHolder = InFlight(videoId, true, existing.protectedJob || protectedJob, existing.neighbourJob || neighbourJob, existing.speculativeJob || speculativeJob)
+                    urgentHolder.plainWaiter = existing.plainWaiter || !neighbourJob
                     urgentHolder.waiters.addAll(existing.waiters)
                     urgentHolder.waiters.add(cb)
                     if (inFlight.replace(videoId, existing, urgentHolder)) {
@@ -833,13 +851,19 @@ object FluteStreamResolver {
         for ((id, holder) in inFlight) {
             // Protected (Mix) waiter joined this neighbour holder:
             // pruning it killed the mix extraction it protected.
-            if (!holder.neighbourJob || holder.urgent || holder.protectedJob) continue
+            // Plain (download/search/speculative) waiter likewise:
+            // the window moving on does not supersede it.
+            if (!holder.neighbourJob || holder.urgent || holder.protectedJob
+                || holder.plainWaiter) continue
             if (keepVideoIds != null && keepVideoIds.contains(id)) continue
             var future: Future<*>? = null
             var shouldCancel = false
             var waiters: List<AudioCallback> = emptyList()
             synchronized(holder) {
-                if (!holder.done) {
+                // Recheck under the lock: a plain/urgent/protected
+                // waiter may have joined after the check above.
+                if (!holder.done && !holder.urgent
+                    && !holder.protectedJob && !holder.plainWaiter) {
                     holder.done = true
                     val canceled = AudioResult().apply {
                         error = "superseded by newer selection"
@@ -931,7 +955,9 @@ object FluteStreamResolver {
         // a neighbour counted "warmed" past the urgent age was
         // re-extracted on the Next tap anyway, so prefetch now
         // refreshes at exactly opus 2m / m4a 5m.
-        @JvmField val PREFETCH_OPUS_STALE_MS = 2 * 60 * 1000L
+        // 90s (2026-12-24): refresh BEFORE the 2m urgent cap,
+        // driven by the service 100s neighbour refresh timer.
+        @JvmField val PREFETCH_OPUS_STALE_MS = 90 * 1000L
         @JvmField val PREFETCH_M4A_STALE_MS = 5 * 60 * 1000L
         // Audit batch B: urgent (tap/Next) must not gamble on an
         // aged link — these were TTL_MS (20m), so a 19-minute-old

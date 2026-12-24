@@ -470,7 +470,16 @@ public final class MixSongPlayer {
                 return;
             }
             if (gen != generation.get() || !active) return;
+            // Cancellation is not failure (recheck hissa-C
+            // 2026-12-24, same rule as bridge/service): a
+            // superseded/destroyed extraction must not resurrect
+            // the aged link; failLocked below is the terminal.
+            String mixErr = result != null && result.error != null
+                    ? result.error : "";
             if (agedFallback != null
+                    && !mixErr.contains("superseded")
+                    && !mixErr.contains("promoted to urgent")
+                    && !mixErr.contains("service destroyed")
                     && !agedFallback.isExpired(System.currentTimeMillis())
                     && !FluteStreamResolver.isFormatDead(videoId,
                             agedFallback.formatClass)) {
