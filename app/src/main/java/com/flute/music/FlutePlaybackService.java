@@ -1528,8 +1528,16 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     /** If the resurrection load never lands an item, do not leave a
-     *  button-less zombie foreground card up forever. */
-    private final Runnable resurrectionCleanupRunnable = () -> {
+     *  button-less zombie foreground card up forever.
+     *  Body alag method me hai: re-arm wala postDelayed khud
+     *  resurrectionCleanupRunnable ko naam se bulata hai, aur
+     *  lambda apne hi field initializer ke andar apna naam
+     *  nahi le sakta (javac: self-reference in initializer /
+     *  illegal forward reference — 1.8.83 build fail yahi tha). */
+    private final Runnable resurrectionCleanupRunnable =
+            () -> runResurrectionCleanup();
+
+    private void runResurrectionCleanup() {
         try {
             if (sInstance != this || resurrectionNotification == null) return;
             if (sWebEngineActive) {
@@ -1591,7 +1599,7 @@ public class FlutePlaybackService extends MediaSessionService {
             stopSelf();
         } catch (Throwable ignored) {
         }
-    };
+    }
 
     /** Sticky-restart restore (null intent after a kill): native
      *  was active and a queue survives — restore controls instead
