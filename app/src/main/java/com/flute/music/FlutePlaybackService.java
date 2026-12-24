@@ -1101,8 +1101,14 @@ public class FlutePlaybackService extends MediaSessionService {
                 foregroundHeldSignature = "";
                 return; // Media3 owns foreground now
             }
-            Notification notification = lastMediaNotification;
-            if (notification == null) return;
+            Notification notification = lastMediaNotification != null
+                    ? lastMediaNotification : resurrectionNotification;
+            if (notification == null) {
+                // Paused restore: Media3 card nahi banata, hold
+                // khud banayega — warna card kabhi nahi aayega.
+                promoteResurrectionForeground(true);
+                return;
+            }
             if ((notification == foregroundHeldNotification
                     || (!foregroundHeldSignature.isEmpty()
                             && foregroundHeldSignature.equals(
@@ -1308,13 +1314,16 @@ public class FlutePlaybackService extends MediaSessionService {
             Notification card = lastMediaNotification != null
                     ? lastMediaNotification : resurrectionNotification;
             if (card == null) {
-                // Breach fix: yahan hold re-arm karne se heartbeat
-                // ki do chain chalti thi aur card object bina
-                // hold kuch kar bhi nahi sakta tha. Sirf log —
-                // agla card build hi asal ilaaj hai.
+                // Love Exit 2026-12-24: paused restore ke baad
+                // Media3 card build hi nahi karta (paused IDLE),
+                // resurrection cleanup object null kar deta tha,
+                // watchdog sirf intezaar karta raha count #15 tak.
+                // Ab watchdog khud card banata hai (wahi channel/
+                // id/title, placeholder photo) — intezaar nahi.
+                boolean built = promoteResurrectionForeground(true);
                 DiagnosticsLog.log("NOTIF",
-                        "card watchdog: gaana loaded hai par card object"
-                        + " hi nahi bana — agle card build ka intezaar, count #"
+                        "card watchdog: card object nahi tha — khud"
+                        + " banaya=" + built + ", count #"
                         + DiagnosticsLog.count("card-watchdog-nocard"));
                 return;
             }
@@ -1367,10 +1376,11 @@ public class FlutePlaybackService extends MediaSessionService {
             Notification card = lastMediaNotification != null
                     ? lastMediaNotification : resurrectionNotification;
             if (card == null) {
+                boolean built = promoteResurrectionForeground(true);
                 DiagnosticsLog.log("NOTIF",
                         "ensureCardPosted (" + reason + "): card"
-                        + " object hi nahi — agla card build hi"
-                        + " ilaaj, count #"
+                        + " object nahi tha — khud banaya=" + built
+                        + ", count #"
                         + DiagnosticsLog.count("card-ensure-nocard"));
                 return;
             }
@@ -1586,7 +1596,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             if (player != null && player.getCurrentMediaItem() != null) {
-                resurrectionNotification = null;
+                // Item loaded hai: asal Media3 card aa gaya ho
+                // to placeholder bhool jao; na aaya ho (paused
+                // restore) to yahi card hai — null karne se
+                // watchdog ke paas kuch nahi bachta tha.
+                if (lastMediaNotification != null) {
+                    resurrectionNotification = null;
+                }
                 return;
             }
             // Extraction/resolve abhi chal raha hai to 20s
@@ -6786,6 +6802,18 @@ public class FlutePlaybackService extends MediaSessionService {
                             : reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
                                 ? " (headphone/BT disconnect)"
                             : ""));
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                        && player != null
+                        && player.getCurrentMediaItem() != null) {
+                    // Bina user pause: focus gaya (call/dusri app).
+                    // Recovery intent ON — watchdog focus ke dauraan
+                    // nahi ladega, regain par play re-assert; kill
+                    // ho jaye to was-playing persist resume karega.
+                    armRecoveryIntent(
+                            player.getCurrentMediaItem().mediaId,
+                            Math.max(0, player.getCurrentPosition()),
+                            "audio focus loss");
+                }
                 if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
                     // Headphone nikla = user-ish pause, recovery
                     // speaker par nahi bajayegi.

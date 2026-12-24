@@ -270,6 +270,74 @@ final class FluteWebBundle {
             return;
         }
 
+        // Lightweight code-split (2026-12-24): lazy page +
+        // Firebase chunk index.html me referenced nahi hote —
+        // unke naam main JS ke andar likhe hote hain. Offline
+        // bundle me woh na hon to offline Search/Library/auth
+        // chunk-load fail karega. BFS: downloaded JS scan karo,
+        // jo assets/*.js naam mile aur disk par na ho, woh bhi
+        // download karo (bounded: wahi MAX_TOTAL_BYTES cap).
+        // Chunk fail = bundle abort, purana bundle rehta hai
+        // (aadha naya shell offline blank se bura hai).
+        try {
+            Pattern chunkPat = Pattern.compile(
+                    "([A-Za-z0-9_.-]+\\.js)");
+            java.util.ArrayDeque<File> scanQueue =
+                    new java.util.ArrayDeque<>();
+            File assetsTmp = new File(tmp, "assets");
+            File[] seedJs = assetsTmp.listFiles(
+                    (d, name) -> name.endsWith(".js"));
+            if (seedJs != null) {
+                for (File f : seedJs) scanQueue.add(f);
+            }
+            Set<String> scanned = new LinkedHashSet<>();
+            while (!scanQueue.isEmpty()) {
+                File jsFile = scanQueue.poll();
+                if (jsFile == null
+                        || !scanned.add(jsFile.getName())) continue;
+                String jsText = new String(
+                        java.nio.file.Files.readAllBytes(
+                                jsFile.toPath()),
+                        StandardCharsets.UTF_8);
+                Matcher cm = chunkPat.matcher(jsText);
+                while (cm.find()) {
+                    String name = cm.group(1);
+                    // Sirf hashed chunk naam: chhote tukde
+                    // (a.js, sw.js, version.js) asal file nahi.
+                    if (name.length() < 12
+                            || !name.contains("-")) continue;
+                    File out = new File(assetsTmp, name);
+                    if (out.exists()) continue;
+                    byte[] body = fetch("https://" + SITE_HOST
+                            + SITE_PATH + "assets/" + name);
+                    if (body == null || body.length == 0) {
+                        DiagnosticsLog.log("WEB",
+                                "offline bundle aborted — chunk "
+                                + name + " download failed, "
+                                + "old bundle kept");
+                        deleteRecursively(tmp);
+                        return;
+                    }
+                    total += body.length;
+                    if (total > MAX_TOTAL_BYTES) {
+                        DiagnosticsLog.log("WEB",
+                                "offline bundle aborted — too big ("
+                                + total + " bytes), old bundle kept");
+                        deleteRecursively(tmp);
+                        return;
+                    }
+                    writeFile(out, body);
+                    scanQueue.add(out);
+                }
+            }
+        } catch (Exception chunkErr) {
+            DiagnosticsLog.log("WEB",
+                    "offline bundle chunk scan failed: "
+                    + chunkErr + " — old bundle kept");
+            deleteRecursively(tmp);
+            return;
+        }
+
         // Atomic swap: old bundle stays live until the new one is
         // complete on disk.
         File live = bundleDir(ctx);

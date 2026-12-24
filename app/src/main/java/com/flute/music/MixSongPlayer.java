@@ -410,6 +410,15 @@ public final class MixSongPlayer {
                 player.stop();
                 player.clearMediaItems();
             } catch (Throwable ignored) {}
+            // Leak hunt 2026-12-24: the singleton kept its idle
+            // ExoPlayer (decoder, loader threads, wake mode)
+            // forever after the first mix. Release it; the next
+            // mixStart rebuilds via ensurePlayerLocked. All
+            // player readers already null-check (tick/seek/status),
+            // and a racing new start skips this teardown via the
+            // generation guard in stop().
+            try { player.release(); } catch (Throwable ignored) {}
+            player = null;
         }
     }
 

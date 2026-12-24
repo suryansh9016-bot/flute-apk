@@ -250,10 +250,22 @@ object FluteNeighbourIdNative {
             lastAttemptAt.entries.removeIf {
                 now - it.value > NEGATIVE_TTL_MS && !inFlight.contains(it.key)
             }
+            // Leak hunt 2026-12-24: expired-only pruning left the
+            // map over cap for a whole TTL window of fresh keys.
+            // Evict oldest non-in-flight until actually capped.
+            while (lastAttemptAt.size > MAX_KEYS) {
+                val oldest = lastAttemptAt.entries
+                    .filter { !inFlight.contains(it.key) }
+                    .minByOrNull { it.value } ?: break
+                lastAttemptAt.remove(oldest.key)
+            }
         }
-        if (negativeUntil.size > MAX_KEYS) {
+        // Leak hunt 2026-12-24: was one eviction per prune call,
+        // so a burst stayed over cap. Loop to the cap.
+        while (negativeUntil.size > MAX_KEYS) {
             val oldest = negativeUntil.entries.minByOrNull { it.value }
-            if (oldest != null) negativeUntil.remove(oldest.key)
+                ?: break
+            negativeUntil.remove(oldest.key)
         }
     }
 

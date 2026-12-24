@@ -448,6 +448,7 @@ object FluteStreamResolver {
         if (existing != null) {
             var doneResult: AudioResult? = null
             var promoted: InFlight? = null
+            var waiterOverflow = false
             synchronized(existing) {
                 // 40-audit playback: a protected (Mix) waiter joining a
                 // holder a main tap created first must upgrade the
@@ -510,11 +511,24 @@ object FluteStreamResolver {
                     } else {
                         existing.waiters.add(cb)
                     }
+                } else if (existing.waiters.size >= 64) {
+                    // Leak hunt 2026-12-24: join list had no cap
+                    // (Similar/Search cap theirs). Only NON-urgent
+                    // joins land here — an urgent tap/Next waiter
+                    // is never refused. Past 64 the extra waiter
+                    // gets an immediate error answer below instead
+                    // of queueing on the holder without bound.
+                    waiterOverflow = true
                 } else {
                     existing.waiters.add(cb)
                 }
             }
-            if (promoted != null) {
+            if (waiterOverflow) {
+                val failed = AudioResult().apply {
+                    error = "too many waiters for in-flight extraction"
+                }
+                mainHandler.post { try { cb.onResult(failed) } catch (_: Throwable) {} }
+            } else if (promoted != null) {
                 startHolder(promoted!!)
             } else if (doneResult != null) {
                 mainHandler.post { try { cb.onResult(doneResult!!) } catch (_: Throwable) {} }

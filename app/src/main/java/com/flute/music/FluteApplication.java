@@ -1,6 +1,7 @@
 package com.flute.music;
 
 import android.app.Application;
+import android.content.ComponentCallbacks2;
 
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
@@ -54,8 +55,28 @@ public class FluteApplication extends Application {
         // it should affect the card and does nothing. Deleting is
         // safe: nothing posts to these ids any more, and a rollback
         // build recreates its channel on first use.
+        // Lightweight startup (2026-12-24): purane channel
+        // delete + FCM topic subscribe har process start par
+        // hota tha (FCM wake / media-button resume samet).
+        // Dono ek baar per app version kaafi hain — prefs
+        // stamp versionCode se, update par dobara chalega.
+        boolean firstStartThisVersion = false;
         try {
-            if (android.os.Build.VERSION.SDK_INT
+            android.content.SharedPreferences bootPrefs =
+                    getSharedPreferences("flute_boot",
+                            MODE_PRIVATE);
+            if (bootPrefs.getInt("boot_version_code", -1)
+                    != BuildConfig.VERSION_CODE) {
+                firstStartThisVersion = true;
+                bootPrefs.edit().putInt("boot_version_code",
+                        BuildConfig.VERSION_CODE).apply();
+            }
+        } catch (Throwable ignored) {
+            firstStartThisVersion = true;
+        }
+        try {
+            if (firstStartThisVersion
+                    && android.os.Build.VERSION.SDK_INT
                     >= android.os.Build.VERSION_CODES.O) {
                 android.app.NotificationManager nm =
                         (android.app.NotificationManager) getSystemService(
@@ -87,10 +108,25 @@ public class FluteApplication extends Application {
                         .build();
                 FirebaseApp.initializeApp(this, options);
             }
+            // Topic subscribe safal ho tabhi stamp — fail par
+            // agla start dobara try karega (purana behaviour),
+            // safal ke baad har start ka network kaam band.
+            final android.content.SharedPreferences topicPrefs =
+                    getSharedPreferences("flute_boot", MODE_PRIVATE);
+            if (topicPrefs.getInt("topic_version_code", -1)
+                    == BuildConfig.VERSION_CODE) {
+                return;
+            }
             FirebaseMessaging.getInstance()
                     .subscribeToTopic(BroadcastNotifications.TOPIC)
                     .addOnCompleteListener(task -> {
                         try {
+                            if (task.isSuccessful()) {
+                                topicPrefs.edit().putInt(
+                                        "topic_version_code",
+                                        BuildConfig.VERSION_CODE)
+                                        .apply();
+                            }
                             DiagnosticsLog.log("BROADCAST", task.isSuccessful()
                                     ? "FCM subscribed to topic " + BroadcastNotifications.TOPIC
                                     : "FCM topic subscribe failed: " + task.getException());
@@ -100,6 +136,41 @@ public class FluteApplication extends Application {
             try {
                 DiagnosticsLog.log("BROADCAST", "Firebase init failed (broadcast off, app unaffected): " + e);
             } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Artist-page native data cache (FluteArtistNative) is
+     *  memory-only display data — drop it under pressure, at
+     *  the same RUNNING_LOW bar the playback service uses for
+     *  its alternate/WebView caches. Application-level because
+     *  the artist page runs whether or not playback ever
+     *  started. The iTunes cooldown inside is deliberately
+     *  kept (rate-limit state, not cache). */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level < ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            return;
+        }
+        try {
+            FluteArtistNative.clearCaches();
+        } catch (Throwable ignored) {
+        }
+        // Lightweight trim (2026-12-24, user: RAM bojh kam
+        // taaki phone app mare hi na): sirf rebuildable cache
+        // — resolver alternate stash, notification icon
+        // bitmap (~1MB har ek), WebView RAM cache. Disk
+        // cache/localStorage/queue/bajta gaana/card art
+        // bilkul chhue nahi.
+        try {
+            DiagnosticsLog.log("STATE", "app onTrimMemory level="
+                    + level + " — rebuildable cache saaf, "
+                    + "gaana/card/queue untouched");
+            FluteStreamResolver.dropAlternateStash();
+            FluteNotificationIcon.dropCachedBitmapsForTrim();
+            MainActivity a = MainActivity.getCurrent();
+            if (a != null) a.dropWebViewCacheForTrim();
+        } catch (Throwable ignored) {
         }
     }
 }

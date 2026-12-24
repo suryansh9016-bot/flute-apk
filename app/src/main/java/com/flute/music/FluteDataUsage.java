@@ -159,6 +159,12 @@ final class FluteDataUsage {
             o.put("artworkLoads", sArtworkLoads.get());
             o.put("extractionCount", sExtractionCount.get());
             o.put("songsStarted", sSongsStarted.get());
+            // Web parse contract (2026-12-24 Love Exit log: naam
+            // alag the, web andaaz par gir gaya tha).
+            o.put("totalBytes", rxSession >= 0 && txSession >= 0
+                    ? rxSession + txSession : -1L);
+            o.put("songsPlayed", sSongsStarted.get());
+            o.put("photoBytes", sArtworkBytes.get());
             o.put("metered", isMetered(ctx));
             return o.toString();
         } catch (Throwable ignored) {

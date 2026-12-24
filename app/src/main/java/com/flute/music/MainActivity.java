@@ -793,7 +793,14 @@ public class MainActivity extends Activity {
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
+        // Lightweight (2026-12-24): WebSQL (setDatabaseEnabled)
+        // Chrome 119+ me hai hi nahi, app use bhi nahi karta —
+        // band. Form-data save + geolocation bhi band: app ko
+        // dono nahi chahiye, WebView ka bojh/disk kam.
+        // DOM storage (localStorage library/queue) waisa hi ON.
+        settings.setDatabaseEnabled(false);
+        settings.setSaveFormData(false);
+        settings.setGeolocationEnabled(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         settings.setSupportZoom(false);
@@ -1888,7 +1895,10 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         try {
-            progressHandler.removeCallbacks(progressRunnable);
+            // Leak hunt 2026-12-24: progressHandler also carries
+            // queued connect/disconnect posts capturing this
+            // activity — drop ALL of them, not just the ticker.
+            progressHandler.removeCallbacksAndMessages(null);
         } catch (Throwable ignored) {
         }
         try {

@@ -658,6 +658,70 @@ public class FluteBridge {
         }
     }
 
+    /** Native artist-page data legs (FluteArtistNative: iTunes
+     *  name/lookup/album legs + YT artist browse, cache,
+     *  in-flight dedupe, iTunes cooldown, answer timeout).
+     *  kind + argJson select the leg (see FluteArtistNative);
+     *  payload arrives WITHOUT requestId, it is added here and
+     *  __fluteArtistDataResult is invoked exactly once —
+     *  including offline, bad payload and a throw from the data
+     *  layer itself, so no web promise hangs to its timeout
+     *  because the bridge failed. The web side typeof-checks
+     *  this method: old APKs/browser have no artistData and run
+     *  the web legs exactly as before (capability gate). */
+    @JavascriptInterface
+    public void artistData(final String kind, final String argJson,
+                           final String requestId) {
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        final FluteArtistNative.Callback cb = payloadJson -> {
+            if (!answered.compareAndSet(false, true)) return;
+            try {
+                JSONObject out = new JSONObject(payloadJson);
+                out.put("requestId",
+                        requestId == null ? "" : requestId);
+                callJs("window.__fluteArtistDataResult"
+                        + " && window.__fluteArtistDataResult("
+                        + jsString(out.toString()) + ")");
+            } catch (Exception parseFailed) {
+                answerArtistDataError(kind, requestId,
+                        "native artist: bad payload");
+            }
+        };
+        try {
+            FluteArtistNative.request(kind, argJson,
+                    isOfflineNow(), cb);
+        } catch (Throwable t) {
+            // Claim first: a synchronous delivery followed by a
+            // throw must not answer twice.
+            if (answered.compareAndSet(false, true)) {
+                answerArtistDataError(kind, requestId,
+                        "native artist: " + t.getMessage());
+            }
+        }
+    }
+
+    private void answerArtistDataError(String kind, String requestId,
+                                       String error) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("requestId", requestId == null ? "" : requestId);
+            out.put("kind", kind == null ? "" : kind);
+            out.put("error", error == null
+                    ? "native artist: error" : error);
+            out.put("status", 0);
+            out.put("coolingDown", false);
+            out.put("hits", new JSONArray());
+            out.put("albums", new JSONArray());
+            out.put("tracks", new JSONArray());
+            out.put("artist", JSONObject.NULL);
+            out.put("page", JSONObject.NULL);
+            out.put("audience", JSONObject.NULL);
+            callJs("window.__fluteArtistDataResult"
+                    + " && window.__fluteArtistDataResult("
+                    + jsString(out.toString()) + ")");
+        } catch (Exception ignored) {}
+    }
+
     /** Artist photo via native Deezer fetch (the web Deezer fetch
      *  is CORS-blocked in the WebView). Callback:
      *  __fluteNativeArtistImageResult(json {requestId, imageUrl,
@@ -1530,12 +1594,14 @@ public class FluteBridge {
      *  undone when the download finished and re-recorded the song.
      *  Marked here (synchronously, on the JS thread); the download
      *  checks before recording. */
-    private static final java.util.Set<String> sCacheCancelled = new HashSet<>();
+    private static final java.util.Set<String> sCacheCancelled =
+            new java.util.LinkedHashSet<>();
     /** Paused downloads (his 2026-12-16 ask: pause/resume in the
      *  Downloads three-dots menu). Pause cancels the CacheWriter;
      *  spans already on disk stay, resume = cacheTrack again and
      *  CacheWriter only fetches the missing tail. */
-    private static final java.util.Set<String> sCachePaused = new HashSet<>();
+    private static final java.util.Set<String> sCachePaused =
+            new java.util.LinkedHashSet<>();
     private static final Map<String, CacheWriter> sCacheWriters = new HashMap<>();
     /** Night hunt 2026-12-18: per-videoId download ATTEMPT generation.
      *  Pause→quick-resume let the dying thread answer the NEW
@@ -1543,12 +1609,56 @@ public class FluteBridge {
      *  waiter list got its failure). Pause bumps the generation;
      *  only the current generation may remove/answer waiters —
      *  stale threads finish silently. Guarded by sCacheLock. */
-    private static final Map<String, Integer> sCacheGeneration = new HashMap<>();
+    private static final Map<String, Integer> sCacheGeneration =
+            new java.util.LinkedHashMap<>();
+
+    /** Leak hunt 2026-12-24: generation/cancelled/paused entries
+     *  were put-only — every song ever downloaded/paused/cancelled
+     *  stayed in these static sets for the process life. Cap each
+     *  at 128, evicting oldest first, but NEVER an in-flight id
+     *  (waiters/writer present): evicting a live generation would
+     *  make its finish look stale and strand its waiters, and
+     *  evicting a live pause/cancel mark would undo the user's
+     *  pause/remove. Caller holds sCacheLock. */
+    private static void pruneCacheMarksLocked(String keepVideoId) {
+        pruneMarkSetLocked(sCacheCancelled, keepVideoId);
+        pruneMarkSetLocked(sCachePaused, keepVideoId);
+        if (sCacheGeneration.size() > 128) {
+            java.util.Iterator<String> it =
+                    sCacheGeneration.keySet().iterator();
+            while (sCacheGeneration.size() > 128 && it.hasNext()) {
+                String id = it.next();
+                if (!id.equals(keepVideoId)
+                        && !sCacheWaiters.containsKey(id)
+                        && !sCacheWriters.containsKey(id)) {
+                    it.remove();
+                }
+            }
+        }
+    }
+
+    private static void pruneMarkSetLocked(
+            java.util.Set<String> set, String keepVideoId) {
+        if (set.size() <= 128) return;
+        java.util.Iterator<String> it = set.iterator();
+        while (set.size() > 128 && it.hasNext()) {
+            String id = it.next();
+            if (!id.equals(keepVideoId)
+                    && !sCacheWaiters.containsKey(id)
+                    && !sCacheWriters.containsKey(id)) {
+                it.remove();
+            }
+        }
+    }
 
     private static int bumpCacheGeneration(String videoId) {
         synchronized (sCacheLock) {
             int next = sCacheGeneration.getOrDefault(videoId, 0) + 1;
+            // Remove+put refreshes insertion order: the actively
+            // downloading song is newest, never the eviction head.
+            sCacheGeneration.remove(videoId);
             sCacheGeneration.put(videoId, next);
+            pruneCacheMarksLocked(videoId);
             return next;
         }
     }
@@ -1694,19 +1804,37 @@ public class FluteBridge {
             return;
         }
         final int generation;
+        boolean waiterOverflow = false;
         synchronized (sCacheLock) {
             sCacheCancelled.remove(videoId);
             sCachePaused.remove(videoId); // cacheTrack = start/resume
             List<String> waiters = sCacheWaiters.get(videoId);
             if (waiters != null) {
-                waiters.add(requestId);
-                DiagnosticsLog.log("CACHE", "cacheTrack joined in-flight download for " + videoId);
-                return;
-            }
+                // Leak hunt 2026-12-24: waiter list had no cap —
+                // repeated taps/retries on one in-flight download
+                // grew it without bound (Similar/Search cap theirs
+                // at 16). Legit joins are a handful; past 32 answer
+                // this requester at once instead of queueing it.
+                if (waiters.size() >= 32) {
+                    waiterOverflow = true;
+                } else {
+                    waiters.add(requestId);
+                    DiagnosticsLog.log("CACHE", "cacheTrack joined in-flight download for " + videoId);
+                }
+                generation = -1;
+            } else {
             List<String> list = new ArrayList<>();
             list.add(requestId);
             sCacheWaiters.put(videoId, list);
             generation = bumpCacheGeneration(videoId);
+            }
+        }
+        if (generation == -1) { // joined (or overflow-answered) above
+            if (waiterOverflow) {
+                sendCacheResult(requestId, videoId, "cache", false, 0,
+                        "download already in progress");
+            }
+            return;
         }
         DiagnosticsLog.log("CACHE", "download start \"" + title + "\" (" + videoId + ")");
         resolveAudioBg(videoId, result -> {

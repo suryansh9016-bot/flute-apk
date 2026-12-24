@@ -182,6 +182,15 @@ final class FluteNotificationIcon {
         return bmp;
     }
 
+    /** Lightweight trim (2026-12-24): dono cached 512px bitmap
+     *  (~1MB har ek) memory pressure par chhod do — dono
+     *  shapes se dobara bante hain, posted card apni rendered
+     *  photo rakhta hai, gaana/card design chhua nahi. */
+    static void dropCachedBitmapsForTrim() {
+        cachedLargeIcon = null;
+        cachedCoverPlaceholder = null;
+    }
+
     private static void logDecodeFailedOnce(String why) {
         if (decodeFailedLogged) return;
         decodeFailedLogged = true;

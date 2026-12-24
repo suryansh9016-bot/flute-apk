@@ -295,7 +295,17 @@ public class InnerTubeClient {
                 && System.currentTimeMillis() - visitorFetchedAtMs < VISITOR_DATA_TTL_MS;
     }
 
-    private final ExecutorService executor = Executors.newCachedThreadPool();
+    // Leak hunt 2026-12-24: named daemon threads (was the default
+    // non-daemon unnamed factory). Pool shape unchanged — burst
+    // threads still spawn per concurrent leg and die after 60s
+    // idle, so typing/search concurrency is exactly as before;
+    // a bridge/activity recreate can no longer leave unnamed
+    // non-daemon threads holding the old client alive.
+    private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "flute-innertube");
+        t.setDaemon(true);
+        return t;
+    });
     // Prevent every rapid song request from launching another homepage
     // visitorData fetch when the first fetch is still running/failing.
     private final AtomicBoolean visitorRefreshInFlight = new AtomicBoolean(false);
