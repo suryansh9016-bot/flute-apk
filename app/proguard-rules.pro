@@ -25,3 +25,14 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+-dontwarn com.google.**
+-dontwarn androidx.**
+-dontwarn kotlin.**
+-dontwarn kotlinx.**
+-dontwarn org.jetbrains.**
+-dontwarn java.**
+-dontwarn javax.**
+-dontwarn sun.**
+-dontwarn com.android.**
+-dontwarn org.apache.**
+-dontwarn org.json.**
