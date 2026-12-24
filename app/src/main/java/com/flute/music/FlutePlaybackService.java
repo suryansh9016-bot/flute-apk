@@ -989,6 +989,15 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    // Declaration yahan, foregroundHold* runnables se PEHLE:
+    // foregroundHoldVerifyRunnable ke lambda initializer me
+    // mainHandler simple-name se padha jata hai — declaration
+    // baad me (purani jagah ~5181) ho to javac illegal forward
+    // reference deta hai (run #175 / 51582652834 build fail,
+    // Verify2 ko pehle rakhne ke baad bhi). Handler banne ka
+    // koi side effect nahi, pehle init hona surakshit hai.
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
     private final Runnable foregroundHoldRunnable = () -> {
         boolean repost = foregroundHoldRepost;
         foregroundHoldRepost = false;
@@ -5177,8 +5186,6 @@ public class FlutePlaybackService extends MediaSessionService {
             DiagnosticsLog.log("STATE", "pending native load cancelled (" + reason + ")");
         }
     }
-
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     /** True while the current item is buffering (bridge defers
      *  background work so it cannot steal the tap's bandwidth). */
