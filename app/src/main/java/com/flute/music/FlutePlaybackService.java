@@ -995,24 +995,18 @@ public class FlutePlaybackService extends MediaSessionService {
         runPausedForegroundHold(repost, true);
     };
 
-    /** One verification re-post ~750ms after the hold: if Media3's
-     *  demote/cancel update landed after our (now earlier) hold,
-     *  this puts the exact card back and re-promotes. Runs once
-     *  per hold — the re-post is a direct notify(), which builds
-     *  no new card, so it cannot loop. */
-    private final Runnable foregroundHoldVerifyRunnable = () -> {
-        foregroundHoldVerifyArmed = false;
-        runPausedForegroundHold(true, false);
-        // Doosri verify ~4s par (2026-12-24 Sweater Weather:
-        // hold log aaya par card phir gayab — Media3 ka cancel
-        // update hold+750ms verify ke BAAD bhi land ho sakta
-        // hai, fir 15/30s heartbeat tak card nahi). Ye check
-        // sirf card missing ho tab re-post karta hai
-        // (runPausedForegroundHold dedupe), blink nahi. Clear:
-        // cancelPausedForegroundHold callbacks kaat deta hai;
-        // ek hi extra run, loop nahi.
-        mainHandler.postDelayed(foregroundHoldVerify2Runnable, 4_000);
-    };
+    // Doosri verify ~4s par (2026-12-24 Sweater Weather:
+    // hold log aaya par card phir gayab — Media3 ka cancel
+    // update hold+750ms verify ke BAAD bhi land ho sakta
+    // hai, fir 15/30s heartbeat tak card nahi). Ye check
+    // sirf card missing ho tab re-post karta hai
+    // (runPausedForegroundHold dedupe), blink nahi. Clear:
+    // cancelPausedForegroundHold callbacks kaat deta hai;
+    // ek hi extra run, loop nahi.
+    // Declaration verifyRunnable se PEHLE hai: uske lambda
+    // initializer ke andar baad me declare hua final field
+    // padhna javac me illegal forward reference hai (wahi
+    // 1.8.83 wala build-fail pattern).
     private final Runnable foregroundHoldVerify2Runnable = () -> {
         if (cardShouldBePosted() && !isCardPosted()) {
             DiagnosticsLog.log("NOTIF",
@@ -1021,6 +1015,17 @@ public class FlutePlaybackService extends MediaSessionService {
             foregroundHeldSignature = "";
             runPausedForegroundHold(true, false);
         }
+    };
+
+    /** One verification re-post ~750ms after the hold: if Media3's
+     *  demote/cancel update landed after our (now earlier) hold,
+     *  this puts the exact card back and re-promotes. Runs once
+     *  per hold — the re-post is a direct notify(), which builds
+     *  no new card, so it cannot loop. */
+    private final Runnable foregroundHoldVerifyRunnable = () -> {
+        foregroundHoldVerifyArmed = false;
+        runPausedForegroundHold(true, false);
+        mainHandler.postDelayed(foregroundHoldVerify2Runnable, 4_000);
     };
 
     /** Re-promote after Media3's pause demote. Short delay so
