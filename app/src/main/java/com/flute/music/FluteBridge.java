@@ -2718,6 +2718,17 @@ public class FluteBridge {
         return FlutePlaybackService.isParallelPlay(appContext);
     }
 
+    /** Shake to change song toggle (default OFF). */
+    @JavascriptInterface
+    public void setShakeNext(final boolean on) {
+        mainHandler.post(() -> FlutePlaybackService.setShakeNext(appContext, on));
+    }
+
+    @JavascriptInterface
+    public boolean getShakeNext() {
+        return FlutePlaybackService.isShakeNext(appContext);
+    }
+
     /** Half Volume toggle: persist + reapply live gains. */
     @JavascriptInterface
     public void setHalfVolume(final boolean on) {
@@ -2818,6 +2829,15 @@ public class FluteBridge {
         }
     }
 
+    // Last milli-speed forwarded this process. Older web builds
+    // re-send the same speed on every track change + play start
+    // (twice per player Next: log line + main-thread post queued
+    // around the advance — 2026-12-25 player-tap delay). The
+    // service persists the speed and re-asserts it on play/build,
+    // so an unchanged re-send is dropped here before the log/post.
+    // Process death resets this; a changed value always forwards.
+    private static volatile int sLastSpeedMilliSent = -1;
+
     /** Playback speed for native playback (0.5x–3x, player
      *  three-dots menu). The web persists the choice and re-sends
      *  it on mount / track change / play start; the service also
@@ -2826,6 +2846,9 @@ public class FluteBridge {
      *  service applies it there. Older web builds never call this. */
     @JavascriptInterface
     public void setPlaybackSpeed(final float speed) {
+        int milli = Math.round(speed * 1000f);
+        if (milli == sLastSpeedMilliSent) return;
+        sLastSpeedMilliSent = milli;
         mainHandler.post(() -> FlutePlaybackService.setPlaybackSpeed(speed));
     }
 
@@ -2839,6 +2862,8 @@ public class FluteBridge {
      *  receipt so diagnostics prove the call landed. */
     @JavascriptInterface
     public void setPlaybackSpeedMilli(final int milliSpeed) {
+        if (milliSpeed == sLastSpeedMilliSent) return;
+        sLastSpeedMilliSent = milliSpeed;
         DiagnosticsLog.log("STATE", "bridge setPlaybackSpeedMilli: " + milliSpeed);
         mainHandler.post(() -> FlutePlaybackService.setPlaybackSpeed(milliSpeed / 1000f));
     }
@@ -3215,8 +3240,17 @@ public class FluteBridge {
         // still enforces the signing cert; this keeps the download
         // itself on the project's own GitHub Pages host.
         try {
-            String host = Uri.parse(url).getHost();
-            if (host == null || !(host.equals("github.io") || host.endsWith(".github.io"))) {
+            Uri parsedUrl = Uri.parse(url);
+            String host = parsedUrl.getHost();
+            String path = parsedUrl.getPath();
+            // 2026-12-25: version.json apkUrl raw.githubusercontent
+            // par hai (swap aise likhta hai) — sirf apne repo path
+            // ke liye allow, warna update dikhta/download hota hi nahi.
+            boolean allowed = host != null && (host.equals("github.io")
+                    || host.endsWith(".github.io")
+                    || (host.equals("raw.githubusercontent.com") && path != null
+                        && path.startsWith("/suryansh9016-bot/flute/")));
+            if (!allowed) {
                 sendUpdateResult("failed", "That update host is not allowed.");
                 return;
             }
@@ -3881,6 +3915,52 @@ public class FluteBridge {
     @JavascriptInterface
     public void pauseForTap() {
         FlutePlaybackService.pauseForTapSilence();
+    }
+
+    /** Native transport for the in-app player buttons
+     *  (2026-12-25 user: "Kotlin me hi banao player ka background
+     *  work — dabana/state native turant, web sirf dikhaye").
+     *  Player Next/Prev/Play-Pause now run the EXACT native
+     *  transport notification/headphone taps run
+     *  (handleTransportCommand -> onNotificationNext/Prev/Toggle:
+     *  repeat-one restart, Repeat-2 gate, repeat-all wrap,
+     *  timeline seek+play, no pause flap, no web round-trip).
+     *  The web only mirrors state from the native events
+     *  (__fluteNativeTrackChanged / Playing / progress), same as
+     *  a notification tap. Returns false when native is not the
+     *  active engine — the web then runs its own path (YT
+     *  fallback, id-less target search, queue-end Dhun refill,
+     *  trim restart), so no rule is lost on those branches.
+     *  Synchronous boolean like repeat2Tap: the web must know
+     *  whether native took the tap before it decides to act. */
+    @JavascriptInterface
+    public boolean nativeNext() {
+        try {
+            return FlutePlaybackService.handleTransportCommand("next");
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE", "nativeNext failed, web path: " + t);
+            return false;
+        }
+    }
+
+    @JavascriptInterface
+    public boolean nativePrev() {
+        try {
+            return FlutePlaybackService.handleTransportCommand("prev");
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE", "nativePrev failed, web path: " + t);
+            return false;
+        }
+    }
+
+    @JavascriptInterface
+    public boolean nativePlayPause() {
+        try {
+            return FlutePlaybackService.handleTransportCommand("toggle");
+        } catch (Throwable t) {
+            DiagnosticsLog.log("STATE", "nativePlayPause failed, web path: " + t);
+            return false;
+        }
     }
 
     @JavascriptInterface

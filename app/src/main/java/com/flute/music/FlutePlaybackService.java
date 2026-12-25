@@ -2030,6 +2030,11 @@ public class FlutePlaybackService extends MediaSessionService {
      *  Persisted here so a notification play after process death
      *  honours it before the web re-sends the toggle. */
     public static final String NATIVE_QUEUE_KEY_PARALLEL = "parallel_play";
+    /** Shake to change song (2026-12-25): default OFF. */
+    public static final String NATIVE_QUEUE_KEY_SHAKE_NEXT = "shake_next";
+    private static volatile boolean sShakeNext = false;
+    private static volatile boolean sShakeNextLoaded = false;
+    private FluteShakeNext shakeNext;
     /** Half Volume (2026-12-19, user request): ON = main gain
      *  x0.5 so even system volume step 1 is quiet. Persisted.
      *  Ruler (same night): ON ke andar level 10..50% (default
@@ -2114,6 +2119,61 @@ public class FlutePlaybackService extends MediaSessionService {
      *  KeepAlive abandons any focus it holds. OFF: Media3 focus
      *  handling returns exactly as before. Headphone-unplug
      *  pause (becoming-noisy) is NOT focus and stays either way. */
+    public static boolean isShakeNext(Context ctx) {
+        if (!sShakeNextLoaded && ctx != null) {
+            try {
+                sShakeNext = ctx.getSharedPreferences(
+                        NATIVE_QUEUE_PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(NATIVE_QUEUE_KEY_SHAKE_NEXT, false);
+            } catch (Throwable ignored) {
+            }
+            sShakeNextLoaded = true;
+        }
+        return sShakeNext;
+    }
+
+    /** Shake toggle: persist + live sensor on/off. Main thread. */
+    public static void setShakeNext(Context ctx, boolean on) {
+        try {
+            sShakeNext = on;
+            sShakeNextLoaded = true;
+            if (ctx != null) {
+                ctx.getSharedPreferences(NATIVE_QUEUE_PREFS,
+                        Context.MODE_PRIVATE).edit()
+                        .putBoolean(NATIVE_QUEUE_KEY_SHAKE_NEXT, on).apply();
+            }
+            FlutePlaybackService s = sInstance;
+            if (s != null) s.applyShakeNext();
+            DiagnosticsLog.log("ENGINE", "shake-next " + (on ? "ON" : "OFF"));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyShakeNext() {
+        try {
+            if (isShakeNext(this)) {
+                if (shakeNext == null) {
+                    shakeNext = new FluteShakeNext(this, () ->
+                            mainHandler.post(() -> {
+                                // Sirf bajte gaane par Next; paused
+                                // par jeb ka shake gaana shuru na kare.
+                                if (player != null
+                                        && player.getPlayWhenReady()
+                                        && player.isPlaying()) {
+                                    DiagnosticsLog.log("ENGINE",
+                                            "shake -> next");
+                                    onNotificationNext();
+                                }
+                            }));
+                }
+                shakeNext.start();
+            } else if (shakeNext != null) {
+                shakeNext.stop();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void setParallelPlay(Context ctx, boolean on) {
         try {
             sParallelPlay = on;
@@ -3095,6 +3155,17 @@ public class FlutePlaybackService extends MediaSessionService {
             // sQueueIsPlaylist. Absent in current payloads.
             boolean heartBeforeSync = isNotificationHeartRed();
             boolean acceptedSyncDiscardedAdvance = false;
+            // Player-tap echo sync (2026-12-25): set inside the
+            // lock when this sync only confirms a native advance
+            // that already landed (identical entries/flags,
+            // pointer already native's). The reconcile + prefetch
+            // re-arm after the lock are then skipped — landing
+            // already did both, and running them again ~150ms
+            // after the tap put main-thread work inside the
+            // BUFFERING->READY window. Notification Next never
+            // pays this (web suppresses its echo sync); player
+            // Next did, every tap.
+            boolean pointerConfirmEcho = false;
             boolean payloadNoRefill = payload.optBoolean("noRefillAtEnd", false);
             boolean payloadIsPlaylist = payload.optBoolean("isPlaylist", false)
                     || "playlist".equals(payload.optString("queueContext", ""))
@@ -3203,6 +3274,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 return;
             }
             synchronized (sNativeQueueLock) {
+                // Captured before the stamp below overwrites the
+                // stored flags (pointerConfirmEcho check).
+                boolean flagsUnchanged =
+                        payloadIsPlaylist == sQueueIsPlaylist
+                        && payloadNoRefill == sQueueNoRefillAtEnd;
                 // Audit batch B (merge tail): stale-base sync
                 // missing the native appended tail — keep the
                 // tail instead of dropping it. Re-checked under
@@ -3383,6 +3459,43 @@ public class FlutePlaybackService extends MediaSessionService {
                 // advance (generation bump) before it lands.
                 boolean confirmsAdvance = advanceInFlight
                         && clamped == intended && intendedEntryIntact;
+                // Pointer-confirm echo: entries byte-identical to
+                // the stored queue (every signature field), flags
+                // unchanged, no merge tail, and the sync pointer
+                // is exactly where the native advance already put
+                // it. Nothing in this sync can change the timeline
+                // or neighbours — it is the web echoing the tap
+                // back (debounced 150ms, so it lands mid-buffer).
+                // Stamps/persist below still run (revision triple
+                // stays truthful); only the post-lock reconcile +
+                // prefetch re-arm are skipped.
+                if (confirmsAdvance && !mergeTail && flagsUnchanged
+                        && clamped == sNativeQueueIndex
+                        && next.size() == sNativeQueue.size()
+                        && !next.isEmpty()) {
+                    boolean identicalEntries = true;
+                    for (int i = 0; i < next.size(); i++) {
+                        JSONObject a = next.get(i);
+                        JSONObject b = sNativeQueue.get(i);
+                        if (a == null || b == null
+                                || !a.optString("videoId", "")
+                                        .equals(b.optString("videoId", ""))
+                                || !a.optString("instanceId", "")
+                                        .equals(b.optString("instanceId", ""))
+                                || !a.optString("title", "")
+                                        .equals(b.optString("title", ""))
+                                || !a.optString("artist", "")
+                                        .equals(b.optString("artist", ""))
+                                || !a.optString("artworkUrl", "")
+                                        .equals(b.optString("artworkUrl", ""))
+                                || a.optLong("durationMs", 0)
+                                        != b.optLong("durationMs", 0)) {
+                            identicalEntries = false;
+                            break;
+                        }
+                    }
+                    pointerConfirmEcho = identicalEntries;
+                }
                 sNativeQueue.clear();
                 sNativeQueue.addAll(next);
                 if (staleSync) {
@@ -3448,7 +3561,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     catch (Throwable ignored) {}
                 });
             }
-            if (svc != null) svc.reconcileTimeline("queue sync");
+            if (pointerConfirmEcho) {
+                DiagnosticsLog.log("STATE",
+                        "queue sync pointer-confirm echo — reconcile/prefetch skipped (advance landing already did both)");
+            } else if (svc != null) svc.reconcileTimeline("queue sync");
             // Gemini tweak 2026-12-22 (log 10:46:57): neighbour
             // prefetch only armed on track landing, so when a
             // lazy match gave index+1 its videoId AFTER landing
@@ -3460,7 +3576,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // (refill append, fatigue prune) cheap, and only an
             // uncached neighbour actually extracts. Paused/boot
             // syncs stay quiet (resume already re-arms).
-            if (svc != null && svc.player != null
+            if (!pointerConfirmEcho && svc != null && svc.player != null
                     && svc.player.getPlayWhenReady()
                     && svc.player.getPlaybackState() != Player.STATE_IDLE
                     && svc.player.getPlaybackState() != Player.STATE_ENDED) {
@@ -4095,6 +4211,8 @@ public class FlutePlaybackService extends MediaSessionService {
     // owns neighbour extraction once the native timeline has landed.
     private Runnable pendingQueuePrefetch;
     private Runnable neighbourRefreshTimer;
+    private Runnable neighbourDepth3Timer;
+    private Runnable pendingSilentRefresh;
     private long queuePrefetchGeneration;
 
     // Prefetch failure backoff (2026-12-22 recheck): a neighbour
@@ -4214,16 +4332,35 @@ public class FlutePlaybackService extends MediaSessionService {
                 // NOT download audio bytes and does not try to prepare a long
                 // run of skipped songs; any other selected song uses the same
                 // fast native resolver on demand.
-                // Depth-3 link window (2026-12-24 Next
-                // regression: 4->2 on 2026-12-23 left the 3rd
-                // rapid Next cold). Bytes stay depth-2 (+1
-                // 512KB, +2 256KB); +3 is link-only, tiny RAM,
-                // and the refresh timer below keeps it inside
-                // the urgent age cap so it cannot 403 stale.
-                prefetchQueueNeighbourAt(effectiveFromIndex, step, 3, generation);
+                // Depth window: +1/+2 turant (Next/double-Next
+                // instant), +3 extraction 40s defer (2026-12-25
+                // next-data audit: har landing par 3 extraction
+                // = 3 NewPipe page, skip karne wale ke liye
+                // barbaad). Gaana 40s chale to +3 garam ho
+                // jata hai (neeche timer), rapid-skip par sirf
+                // +1/+2 ka kharcha. 2026-12-24 regression
+                // (3rd rapid Next cold) ka ilaaj defer hai,
+                // depth kaatna nahi.
+                prefetchQueueNeighbourAt(effectiveFromIndex, step, 2, generation);
             };
             mainHandler.postDelayed(pendingQueuePrefetch,
                     isBufferingCurrent() ? 250L : 60L);
+            if (neighbourDepth3Timer != null) {
+                mainHandler.removeCallbacks(neighbourDepth3Timer);
+            }
+            neighbourDepth3Timer = () -> {
+                neighbourDepth3Timer = null;
+                if (generation != queuePrefetchGeneration) return;
+                if (player == null || !player.getPlayWhenReady()
+                        || (player.getPlaybackState()
+                                != Player.STATE_READY
+                            && player.getPlaybackState()
+                                != Player.STATE_BUFFERING)) return;
+                // +1/+2 fresh-cache skip saste hain, asal kaam
+                // +3 extraction ka hai.
+                prefetchQueueNeighbourAt(effectiveFromIndex, step, 3, generation);
+            };
+            mainHandler.postDelayed(neighbourDepth3Timer, 40_000L);
             // Native id-less neighbour match (2026-12-24 link
             // native): placeholder entries (album/playlist/
             // Spotify, videoId "") pehle sirf web bharta tha —
@@ -4286,11 +4423,14 @@ public class FlutePlaybackService extends MediaSessionService {
     // playback padhta hai), to Next disk se shuru hota hai.
     // Auto-save rule UNCHANGED: ye spans registry/Downloads me
     // nahi jate, 5-play/10-min rule waisa hi hai; LRU evictor
-    // inhe kabhi bhi hata sakta hai. +1 ko 512KB (~30s opus),
-    // +2 ko 256KB. Ek videoId par ek writer, offline/paused par
+    // inhe kabhi bhi hata sakta hai. +1 ko 128KB (~7s opus,
+    // 2026-12-25 next-data audit: 512KB head skip par barbaad
+    // hota tha, instant start ko sirf bufferForPlayback 300ms
+    // chahiye, loader peeche se turant bharta hai),
+    // +2 ko 64KB. Ek videoId par ek writer, offline/paused par
     // nahi, head pehle se cached ho to skip.
-    private static final long PRECACHE_NEXT_BYTES = 512L * 1024L;
-    private static final long PRECACHE_NEXT2_BYTES = 256L * 1024L;
+    private static final long PRECACHE_NEXT_BYTES = 128L * 1024L;
+    private static final long PRECACHE_NEXT2_BYTES = 64L * 1024L;
     private static final java.util.concurrent.ExecutorService
             sPrecacheExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(2);
@@ -4419,12 +4559,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     || url == null || url.isEmpty()) return;
             if (isOfflineNow()) return;
             // Metered data bachat (2026-12-24 data audit):
-            // remaining 2 = +2 gaana, uske 256KB head bytes aksar
+            // remaining 1 = +2 gaana, uske head bytes aksar
             // skip par barbaad hote hain. Metered network par +2
-            // bytes band; +1 (remaining 3, 512KB) bilkul waisa
+            // bytes band; +1 (remaining>=2, 128KB) bilkul waisa
             // hi — instant Next ka asal kaam wahi hai. +2 link
             // garam rehta hai, Next par buffering hi lagegi.
-            if (remaining == 2
+            if (remaining == 1
                     && FluteDataUsage.isMetered(getApplicationContext())) {
                 DiagnosticsLog.log("ENGINE",
                         "metered network — +2 precache band \""
@@ -4440,10 +4580,10 @@ public class FlutePlaybackService extends MediaSessionService {
             // it 1.5s at a time meant a rapid-skip burst never
             // got bytes for the next song at all. +2 still
             // defers so it never steals the current pipe.
-            // remaining: 3 = +1, 2 = +2, 1 = +3 link-only.
+            // remaining: >=2 = +1, 1 = +2 (depth3 chain me 1 = +3, metered band).
             boolean bufferedAheadOk = false;
             try {
-                bufferedAheadOk = remaining >= 3 && player != null
+                bufferedAheadOk = remaining >= 2 && player != null
                         && player.getBufferedPosition()
                                 - player.getCurrentPosition() > 15_000L;
             } catch (Throwable ignored) {
@@ -4464,7 +4604,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 return;
             }
-            final long target = remaining >= 3 ? PRECACHE_NEXT_BYTES
+            final long target = remaining >= 2 ? PRECACHE_NEXT_BYTES
                     : PRECACHE_NEXT2_BYTES;
             // 40-audit: downloaded/head/format disk checks moved
             // into the writer task below — they ran SimpleCache
@@ -4488,7 +4628,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         // cancel the job (cancelAllPrecache hooks),
                         // so job.cancelled is the authoritative gate.
                         if (job.cancelled || isOfflineNow()
-                                || (remaining == 2 && FluteDataUsage
+                                || (remaining == 1 && FluteDataUsage
                                         .isMetered(getApplicationContext()))
                                 || (staleGeneration
                                     && !isStillNeighbour(videoId))) {
@@ -4640,6 +4780,21 @@ public class FlutePlaybackService extends MediaSessionService {
             // pipe/CPU from the song the user is waiting for.
             // Defer +2 in 1.5s steps, bounded, generation-checked;
             // precache bytes already defer the same way.
+            // 2026-12-25 4x-data target: metered par +2
+            // extraction 20s defer — rapid-skip me +2 gaana
+            // aksar bajta hi nahi, extraction barbaad. Gaana
+            // 20s chale to +2 garam (double-Next ready),
+            // pehle skip ho to generation mar jata hai.
+            // Unmetered par turant (data muft, speed pehle).
+            if (remaining == 1 && deferAttempts == 0
+                    && FluteDataUsage.isMetered(getApplicationContext())) {
+                mainHandler.postDelayed(() -> {
+                    if (generation != queuePrefetchGeneration) return;
+                    prefetchQueueNeighbourAt(fromIndex, step, remaining,
+                            generation, 100);
+                }, 20_000L);
+                return;
+            }
             if (remaining <= 2 && isBufferingCurrent() && deferAttempts < 10) {
                 mainHandler.postDelayed(() -> {
                     if (generation != queuePrefetchGeneration) return;
@@ -4669,11 +4824,11 @@ public class FlutePlaybackService extends MediaSessionService {
             // next card's bitmap into the provider's 3-bitmap LRU
             // now, so Next posts with photo at 0ms. Display-only,
             // no re-post, design/buttons/heart untouched.
-            // Metered par sirf +1 ki artwork (remaining 3):
+            // Metered par sirf +1 ki artwork (remaining>=2):
             // +2/+3 ki photo skip par barbaad, card par photo
             // us gaane ke bajne par waise bhi load hogi.
             if (notificationProvider != null
-                    && (remaining >= 3 || !FluteDataUsage
+                    && (remaining >= 2 || !FluteDataUsage
                             .isMetered(getApplicationContext()))) {
                 notificationProvider.prefetchArtwork(nextVideoId,
                         nextArtworkUrl.isEmpty()
@@ -4697,7 +4852,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         && !neighbourCached.isStaleForPrefetch(
                                 System.currentTimeMillis()))) {
                 if (neighbourCached != null && !neighbourDownloaded
-                        && remaining >= 2) {
+                        && remaining >= 1) {
                     precacheNeighbourBytes(nextVideoId,
                             neighbourCached.url,
                             neighbourCached.userAgent, remaining,
@@ -4729,7 +4884,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     FluteStreamResolver.Cache.putResult(nextVideoId, result);
                     DiagnosticsLog.log("ENGINE", "native queue prefetch cached \""
                             + nextVideoId + "\" via " + result.source);
-                    if (remaining >= 2) precacheNeighbourBytes(nextVideoId, result.url,
+                    if (remaining >= 1) precacheNeighbourBytes(nextVideoId, result.url,
                             result.userAgent, remaining, generation);
                 } else {
                     // A superseded/promoted/destroyed result is a
@@ -5286,6 +5441,25 @@ public class FlutePlaybackService extends MediaSessionService {
         return item.build();
     }
 
+    /** Timeline items for entries[from..to) only. applyTimeline
+     *  used to build a MediaItem (metadata + artwork Uri parse)
+     *  for EVERY queue entry on EVERY call — including the seek
+     *  inside each Next/Prev tap and the reconcile after each
+     *  queue sync — then throw them all away when the plan was
+     *  NONE (the common tap case: timeline already exact). Main
+     *  thread, ahead of player.seekTo, so it was pure tap delay
+     *  scaling with queue length. Items are now built only for
+     *  the slice the plan actually inserts. */
+    private List<MediaItem> timelineMediaItems(
+            List<JSONObject> entries, int from, int to) {
+        List<MediaItem> items = new ArrayList<>(
+                Math.max(0, to - from));
+        for (int i = from; i < to; i++) {
+            items.add(timelineMediaItem(entries.get(i), i));
+        }
+        return items;
+    }
+
     /**
      * Diff the live timeline to the full queue store. Main thread.
      * seekIndex >= 0 forces a seek to that queue index (advance /
@@ -5323,14 +5497,14 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 pointer = sNativeQueueIndex;
             }
+            // Ids only up front; MediaItems are built lazily per
+            // plan slice below (NONE/TRIM_TAIL build none).
             List<String> targetIds = new ArrayList<>();
-            List<MediaItem> targetItems = new ArrayList<>();
             for (int i = 0; i < entries.size(); i++) {
                 JSONObject e = entries.get(i);
                 targetIds.add(FluteQueueTimeline.mediaId(
                         e.optString("videoId", ""),
                         e.optString("instanceId", ""), i));
-                targetItems.add(timelineMediaItem(e, i));
             }
             int targetPointer = Math.max(0, Math.min(
                     seekIndex >= 0 ? seekIndex : pointer,
@@ -5354,8 +5528,8 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 case APPEND:
                     player.addMediaItems(plan.fromIndex,
-                            targetItems.subList(plan.fromIndex,
-                                    targetItems.size()));
+                            timelineMediaItems(entries,
+                                    plan.fromIndex, entries.size()));
                     break;
                 case TRIM_TAIL:
                     player.removeMediaItems(plan.fromIndex,
@@ -5367,16 +5541,18 @@ public class FlutePlaybackService extends MediaSessionService {
                         player.removeMediaItems(cur + 1,
                                 player.getMediaItemCount());
                     }
-                    if (plan.currentTargetIndex + 1 < targetItems.size()) {
-                        player.addMediaItems(cur + 1, targetItems.subList(
-                                plan.currentTargetIndex + 1,
-                                targetItems.size()));
+                    if (plan.currentTargetIndex + 1 < entries.size()) {
+                        player.addMediaItems(cur + 1,
+                                timelineMediaItems(entries,
+                                        plan.currentTargetIndex + 1,
+                                        entries.size()));
                     }
                     cur = player.getCurrentMediaItemIndex();
                     if (cur > 0) player.removeMediaItems(0, cur);
                     if (plan.currentTargetIndex > 0) {
-                        player.addMediaItems(0, targetItems.subList(
-                                0, plan.currentTargetIndex));
+                        player.addMediaItems(0,
+                                timelineMediaItems(entries, 0,
+                                        plan.currentTargetIndex));
                     }
                     break;
                 }
@@ -5385,7 +5561,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     boolean sameCurrent = current != null
                             && targetIds.get(targetPointer)
                                     .equals(current.mediaId);
-                    player.setMediaItems(targetItems, targetPointer,
+                    player.setMediaItems(
+                            timelineMediaItems(entries, 0,
+                                    entries.size()),
+                            targetPointer,
                             sameCurrent ? positionMs
                                     : Math.max(0, seekPositionMs));
                     // Paused boot restore: no prepare = no
@@ -5522,6 +5701,45 @@ public class FlutePlaybackService extends MediaSessionService {
             // har gaane me ek bekaar extraction tha. 240s par
             // bhi span-boundary se pehle fresh link cache me
             // aa jata hai, aur 403 retry chain peeche hai hi.
+            if (ageMs < 240_000L) return;
+            if (isOfflineNow()) return;
+            // 2026-12-25 next-data audit: refresh landing par
+            // turant daudta tha; 35-62s me skip hue gaano par
+            // extraction barbaad (log 14:37/14:41). Ab 60s
+            // defer: gaana asal me chale tabhi mint, skip par
+            // timer generation/current check se mar jata hai.
+            // Link ghanton valid rehta hai, 403 chain peeche hai.
+            if (pendingSilentRefresh != null) {
+                mainHandler.removeCallbacks(pendingSilentRefresh);
+            }
+            final String refreshVideoId = videoId;
+            final FluteStreamResolver.Cache.Entry refreshCached = cached;
+            pendingSilentRefresh = () -> {
+                pendingSilentRefresh = null;
+                try {
+                    MediaItem cur = player != null
+                            ? player.getCurrentMediaItem() : null;
+                    if (cur == null || cur.mediaId == null
+                            || !refreshVideoId.equals(
+                                    videoIdOf(cur.mediaId))) return;
+                    if (player == null || !player.getPlayWhenReady()) return;
+                    maybeSilentLinkRefreshNow(refreshVideoId, refreshCached);
+                } catch (Throwable ignored) {}
+            };
+            mainHandler.postDelayed(pendingSilentRefresh, 60_000L);
+            return;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void maybeSilentLinkRefreshNow(
+            String videoId,
+            FluteStreamResolver.Cache.Entry cached) {
+        try {
+            if (cached == null
+                    || !"m4a".equals(cached.formatClass)) return;
+            long ageMs = System.currentTimeMillis()
+                    - cached.fetchedAtMs;
             if (ageMs < 240_000L) return;
             if (isOfflineNow()) return;
             // Format-flip jod: disk spans opus ke hon to m4a
@@ -8924,14 +9142,19 @@ public class FlutePlaybackService extends MediaSessionService {
                 // outside 30-50s maxBuffer suggestion would have
                 // SLOWED Next; only the min was below it.
                 // Data audit 2026-12-24: maxBuffer 180s->90s.
-                // 180s ahead meant ~3.3MB downloaded past the
-                // playhead; a skip/stop threw most of it away
-                // (user: net zyada le raha). Next stays instant:
-                // neighbour precache head (512KB ~28s) + loader
-                // still reaches the next item in the last 90s.
-                // minBuffer 50s anti-stall unchanged.
+                // Next-data audit 2026-12-25 (log: 23 gaane
+                // 90.8MB, zyada sune bhi nahi): 90s ahead on a
+                // fast pipe downloads ~1.6MB past the playhead
+                // within seconds; an early skip threw most of
+                // it away — ye per-Next 7-9MB ka sabse bada
+                // hissa tha. maxBuffer 30s (~0.55MB ahead) +
+                // minBuffer 20s anti-stall cushion: network
+                // dip par 20s ka sahara, recovery chain peeche
+                // hai hi (never-stop). Next instant rehta hai:
+                // neighbour precache head disk se shuru karta
+                // hai, bufferForPlayback 300ms unchanged.
                 .setLoadControl(new DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(50_000, 90_000, 300, 2_500)
+                        .setBufferDurationsMs(20_000, 30_000, 300, 2_500)
                         .setBackBuffer(30_000, true)
                         .build())
                 .setAudioAttributes(
@@ -10270,6 +10493,7 @@ public class FlutePlaybackService extends MediaSessionService {
         // Parallel Play persisted copy, before buildPlayer decides
         // whether the player handles audio focus.
         isParallelPlay(this);
+        applyShakeNext();
         synchronized (sNativeQueueLock) {
             if (!sNativeQueue.isEmpty()) {
                 JSONObject cur = sNativeQueue.get(
@@ -11042,6 +11266,8 @@ public class FlutePlaybackService extends MediaSessionService {
         // release wale pehle se hain.
         try { cancelAllPrecache("onDestroy"); }
         catch (Throwable ignored) {}
+        try { if (shakeNext != null) shakeNext.stop(); }
+        catch (Throwable ignored) {}
         try {
             if (notificationProvider != null) {
                 notificationProvider.clearSession();
@@ -11057,6 +11283,14 @@ public class FlutePlaybackService extends MediaSessionService {
         if (neighbourRefreshTimer != null) {
             mainHandler.removeCallbacks(neighbourRefreshTimer);
             neighbourRefreshTimer = null;
+        }
+        if (neighbourDepth3Timer != null) {
+            mainHandler.removeCallbacks(neighbourDepth3Timer);
+            neighbourDepth3Timer = null;
+        }
+        if (pendingSilentRefresh != null) {
+            mainHandler.removeCallbacks(pendingSilentRefresh);
+            pendingSilentRefresh = null;
         }
         if (sInstance == this) {
             try { FluteStreamResolver.cancelAllJobs(); }

@@ -68,10 +68,13 @@
       } catch (e) {}
     </script>
     
-    <!-- Google Identity Services for Sign-In -->
-    <script src="https://accounts.google.com/gsi/client" async defer></script>
-    <script type="module" crossorigin src="/flute/assets/index-CwfUysXC.js"></script>
-    <link rel="stylesheet" crossorigin href="/flute/assets/index-D1Vo1PdL.css">
+    <!-- Google Identity Services script yahan NAHI (2026-12-25
+         boot bojh): client-id config hi nahi hai, phir bhi har
+         cold open par accounts.google.com se script download+
+         parse hota tha. GoogleSignIn ab sirf client-id hone
+         par khud lazy-load karta hai. -->
+    <script type="module" crossorigin src="/flute/assets/index-BYABclBX.js"></script>
+    <link rel="stylesheet" crossorigin href="/flute/assets/index-L9lHsMKg.css">
   </head>
   <body>
     <div id="root"></div>

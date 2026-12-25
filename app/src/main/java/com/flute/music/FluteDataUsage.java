@@ -49,6 +49,8 @@ final class FluteDataUsage {
     private static final AtomicLong sArtworkBytes = new AtomicLong();
     private static final AtomicLong sArtworkLoads = new AtomicLong();
     private static final AtomicLong sExtractionCount = new AtomicLong();
+    private static final AtomicLong sAudioBytes = new AtomicLong();
+    private static final AtomicLong sExtractionBytes = new AtomicLong();
     private static final AtomicLong sSongsStarted = new AtomicLong();
 
     // Ek hi gaana transition + isPlaying dono se na gina jaye:
@@ -111,6 +113,18 @@ final class FluteDataUsage {
         sExtractionCount.incrementAndGet();
     }
 
+    /** Playback network audio bytes (CacheDataSource upstream
+     *  read gin-ti; disk se baja hissa nahi gina — ye asal
+     *  network audio hai, precache writer alag counter me). */
+    static void noteAudioBytes(long bytes) {
+        if (bytes > 0) sAudioBytes.addAndGet(bytes);
+    }
+
+    /** Extraction jawab bytes (NewPipe downloader body). */
+    static void noteExtractionBytes(long bytes) {
+        if (bytes > 0) sExtractionBytes.addAndGet(bytes);
+    }
+
     /** Gaana asal me shuru hua. force = repeat-one restart
      *  (wahi mediaId phir se start). Bina force ke wahi mediaId
      *  dobara (resume / transition+isPlaying jodi) nahi gina. */
@@ -158,6 +172,8 @@ final class FluteDataUsage {
             o.put("artworkBytes", sArtworkBytes.get());
             o.put("artworkLoads", sArtworkLoads.get());
             o.put("extractionCount", sExtractionCount.get());
+            o.put("audioBytes", sAudioBytes.get());
+            o.put("extractionBytes", sExtractionBytes.get());
             o.put("songsStarted", sSongsStarted.get());
             // Web parse contract (2026-12-24 Love Exit log: naam
             // alag the, web andaaz par gir gaya tha).

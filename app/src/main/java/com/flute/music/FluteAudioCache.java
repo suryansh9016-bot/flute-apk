@@ -6,6 +6,7 @@ import android.net.Uri;
 import androidx.media3.common.C;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.Cache;
@@ -233,8 +234,42 @@ public final class FluteAudioCache {
     public static DataSource.Factory newCacheDataSourceFactory(
             Context ctx, DataSource.Factory upstreamFactory) {
         SimpleCache cache = getCache(ctx);
-        if (cache == null) return upstreamFactory;
-        return cacheFactory(cache, upstreamFactory);
+        // Playback network audio gin-ti (2026-12-25: breakdown
+        // audio 0 dikhta tha kyunki counter hi nahi tha).
+        // Upstream sirf network span kholta hai, disk hit
+        // yahan aata hi nahi — gin-ti asal network audio hai.
+        DataSource.Factory counting = () -> new CountingDataSource(
+                upstreamFactory.createDataSource());
+        if (cache == null) return counting;
+        return cacheFactory(cache, counting);
+    }
+
+    /** Upstream read bytes ginne wala patla wrapper. */
+    private static final class CountingDataSource implements DataSource {
+        private final DataSource upstream;
+        CountingDataSource(DataSource upstream) { this.upstream = upstream; }
+        @Override public void addTransferListener(
+                TransferListener transferListener) {
+            upstream.addTransferListener(transferListener);
+        }
+        @Override public long open(DataSpec dataSpec)
+                throws java.io.IOException {
+            return upstream.open(dataSpec);
+        }
+        @Override public int read(byte[] buffer, int offset, int length)
+                throws java.io.IOException {
+            int n = upstream.read(buffer, offset, length);
+            if (n > 0) FluteDataUsage.noteAudioBytes(n);
+            return n;
+        }
+        @Override public Uri getUri() { return upstream.getUri(); }
+        @Override public java.util.Map<String, java.util.List<String>>
+                getResponseHeaders() {
+            return upstream.getResponseHeaders();
+        }
+        @Override public void close() throws java.io.IOException {
+            upstream.close();
+        }
     }
 
     /** A CacheDataSource ready for CacheWriter: same cache and UA as

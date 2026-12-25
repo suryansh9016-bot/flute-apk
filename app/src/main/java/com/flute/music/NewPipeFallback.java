@@ -344,6 +344,8 @@ final class NewPipeFallback {
                         readDeadline = Math.min(readDeadline, overall);
                     }
                     body = readAll(in, readDeadline);
+                    FluteDataUsage.noteExtractionBytes(
+                            body.getBytes(StandardCharsets.UTF_8).length);
                     fullyRead = true;
                 } else {
                     fullyRead = true;
