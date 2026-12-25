@@ -634,7 +634,15 @@ public class InnerTubeClient {
         return true;
     }
 
+    // Aakhri jeetne wala player client + samay: agla extraction
+    // usi ko pehle akele mauka deta hai (stagger neeche), taaki
+    // har gaane par VR+IOS dono ke /player jawab na utrein.
+    private static volatile String sLastPlayerWinner = "";
+    private static volatile long sLastPlayerWinnerAtMs = 0L;
+
     private static void noteClientSuccess(ClientDef c) {
+        sLastPlayerWinner = c.name;
+        sLastPlayerWinnerAtMs = System.currentTimeMillis();
         PLAYER_CLIENT_COOLDOWN_UNTIL.remove(c.name);
         PLAYER_CLIENT_LAST_HARD_VIDEO.remove(c.name);
         PLAYER_CLIENT_LAST_HARD_CATEGORY.remove(c.name);
@@ -1659,7 +1667,7 @@ public class InnerTubeClient {
                     || r.playabilityStatus.isEmpty()
                     || "OK".equals(r.playabilityStatus);
             boolean directAudio = r.url != null && !r.url.isEmpty()
-                    && (r.itag == 251 || r.itag == 140)
+                    && isDirectAudioItag(r.itag)
                     && !r.sabrOnly && !r.cipherOnly;
             if (playable && directAudio) return r;
             lastErrOut.append("WEB_REMIX: ").append(r.playabilityStatus)
@@ -1725,26 +1733,99 @@ public class InnerTubeClient {
                 new java.util.concurrent.ExecutorCompletionService<>(executor);
         List<java.util.concurrent.Future<StreamResult>> legs = new ArrayList<>();
         final StringBuilder[] errs = {new StringBuilder(), new StringBuilder()};
-        for (int i = 0; i < eligible.size(); i++) {
-            final ClientDef c = eligible.get(i);
-            final StringBuilder err = errs[i];
-            final long budget = remaining;
-            legs.add(race.submit(() -> attemptPlayerClient(
-                    c, videoId, preferClass, budget, err, decided)));
+        // Data bachat stagger (2026-12-25): aakhri jeetne wala
+        // client 10m ke andar jeeta ho to use 450ms akele mauka —
+        // aksar wahi jeet-ta hai aur dusre client ka poora
+        // /player jawab download hi nahi hota. Fail ho to dusra
+        // TURANT shuru (450ms intezaar nahi), 450ms me jawab na
+        // aaye to dusra race me jud jata hai (purani race waisi
+        // hi). Jeetne wala yaad na ho / purana ho to dono saath
+        // — pehla gaana aur bimaar haal bilkul purana raasta.
+        // Risk sirf itna: jeetne wala dheema-fail ho to dusra
+        // 450ms late shuru; never-stop par asar nahi (deadline,
+        // token leg, NewPipe race sab waise hi peeche hain).
+        int firstIdx = 0;
+        boolean stagger = false;
+        long winnerAgeMs = System.currentTimeMillis()
+                - sLastPlayerWinnerAtMs;
+        if (sLastPlayerWinnerAtMs > 0 && winnerAgeMs < 10 * 60_000L) {
+            for (int i = 0; i < eligible.size(); i++) {
+                if (eligible.get(i).name.equals(sLastPlayerWinner)) {
+                    firstIdx = i;
+                    stagger = true;
+                    break;
+                }
+            }
         }
+        final int[] order = stagger
+                ? new int[]{firstIdx, 1 - firstIdx}
+                : new int[]{0, 1};
         try {
-            for (int done = 0; done < legs.size(); done++) {
-                long waitMs = deadlineMs - (System.currentTimeMillis() - start);
+            int submitted = 0;
+            int done = 0;
+            while (done < eligible.size()) {
+                if (submitted == 0
+                        || (!stagger && submitted < eligible.size())
+                        || (stagger && submitted == 1 && done >= 1)
+                        || (stagger && submitted == 1 && done == 0
+                            && System.currentTimeMillis() - start
+                                >= 450L)) {
+                    // Upar ki shartein: pehla hamesha; bina stagger
+                    // dusra turant; stagger me dusra pehle ke fail
+                    // par ya 450ms baad. Budget har submit par
+                    // taaza — dusre ko bacha hua hi samay mile.
+                    while (submitted < eligible.size()
+                            && (!stagger || submitted == 0
+                                || done >= 1
+                                || System.currentTimeMillis() - start
+                                    >= 450L)) {
+                        final int idx = order[submitted];
+                        final ClientDef c = eligible.get(idx);
+                        final StringBuilder err = errs[idx];
+                        final long budget = Math.max(250L,
+                                deadlineMs - (System.currentTimeMillis()
+                                        - start));
+                        legs.add(race.submit(() -> attemptPlayerClient(
+                                c, videoId, preferClass, budget, err,
+                                decided)));
+                        submitted++;
+                        if (stagger) break;
+                    }
+                }
+                long waitMs = deadlineMs
+                        - (System.currentTimeMillis() - start);
                 if (waitMs <= 0) break;
+                if (stagger && submitted == 1 && done == 0) {
+                    // 450ms par jaag kar dusra leg shuru karna hai.
+                    long untilStagger = 450L
+                            - (System.currentTimeMillis() - start);
+                    if (untilStagger > 0) {
+                        waitMs = Math.min(waitMs, untilStagger);
+                    }
+                }
                 java.util.concurrent.Future<StreamResult> f =
-                        race.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-                if (f == null) break;
+                        race.poll(waitMs,
+                                java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (f == null) {
+                    // Stagger jaag: dusra leg abhi shuru karo,
+                    // warna deadline khatm.
+                    if (stagger && submitted == 1 && done == 0
+                            && deadlineMs - (System.currentTimeMillis()
+                                    - start) > 250L) {
+                        continue;
+                    }
+                    break;
+                }
+                done++;
                 StreamResult r = null;
                 try { r = f.get(); } catch (Throwable ignored) {}
                 if (r != null) {
                     decided.set(true);
                     DiagnosticsLog.log("ENGINE", "InnerTube parallel ladder winner in "
-                            + (System.currentTimeMillis() - start) + "ms \"" + videoId + "\"");
+                            + (System.currentTimeMillis() - start) + "ms \"" + videoId + "\""
+                            + (stagger && submitted == 1
+                                    ? " (stagger: dusra client download hi nahi hua)"
+                                    : ""));
                     return r;
                 }
             }
@@ -1788,7 +1869,7 @@ public class InnerTubeClient {
                     || r.playabilityStatus.isEmpty()
                     || "OK".equals(r.playabilityStatus);
             boolean directAudio = r.url != null && !r.url.isEmpty()
-                    && (r.itag == 251 || r.itag == 140)
+                    && isDirectAudioItag(r.itag)
                     && !r.sabrOnly && !r.cipherOnly;
             if (playable && directAudio) {
                 noteClientSuccess(c);
@@ -1992,6 +2073,8 @@ public class InnerTubeClient {
                             }
                         } catch (Throwable ignored) {}
                         String html = readAll(conn.getInputStream());
+                        FluteDataUsage.noteVisitorBytes(
+                                html.getBytes(StandardCharsets.UTF_8).length);
                         // Fully read+closed: keep-alive pool reuse
                         // instead of disconnect in finally.
                         conn = null;
@@ -2245,6 +2328,7 @@ public class InnerTubeClient {
                 try {
                     InputStream es = conn.getErrorStream();
                     if (es != null) errBody = readAll(es, deadlineAbsMs);
+                    noteEndpointBytes(endpoint, errBody);
                     // Error body fully read+closed: socket can go
                     // back to the keep-alive pool (see success path).
                     if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
@@ -2260,8 +2344,10 @@ public class InnerTubeClient {
             // full budget after connect/write/response-code had
             // already spent part of it, so a slow host could hold
             // the call past its overall deadline.
-            JSONObject parsed = new JSONObject(readAll(conn.getInputStream(),
-                    deadlineAbsMs));
+            String responseBody = readAll(conn.getInputStream(),
+                    deadlineAbsMs);
+            noteEndpointBytes(endpoint, responseBody);
+            JSONObject parsed = new JSONObject(responseBody);
             // First-song cold fix: body fully read + stream closed
             // (readAll), so do NOT disconnect — the socket returns
             // to HttpURLConnection's keep-alive pool and the next
@@ -2277,6 +2363,24 @@ public class InnerTubeClient {
                 if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
                 conn.disconnect();
             }
+        }
+    }
+
+    /** Data-usage ginti endpoint se (2026-12-25 Baaki audit):
+     *  player=extraction, next=radio, search/browse=searchHome.
+     *  Body decompressed hai (transparent gzip) — wire isse kam. */
+    private static void noteEndpointBytes(String endpoint, String body) {
+        try {
+            if (body == null || body.isEmpty()) return;
+            long bytes = body.getBytes(StandardCharsets.UTF_8).length;
+            if ("player".equals(endpoint)) {
+                FluteDataUsage.noteExtractionInnerTubeBytes(bytes);
+            } else if ("next".equals(endpoint)) {
+                FluteDataUsage.noteRadioBytes(bytes);
+            } else {
+                FluteDataUsage.noteSearchHomeBytes(bytes);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -2337,6 +2441,50 @@ public class InnerTubeClient {
             return 2;
         } catch (Throwable ignored) {
             return 1;
+        }
+    }
+
+    /** Quality rank (2026-12-25): chhota = behtar. High =
+     *  purana rank bilkul waisa (251,140,250,249,139 — default
+     *  ab wali quality). Low/medium cap ke andar sabse bada,
+     *  cap ke upar sabse chhota (na mile to available hi
+     *  bajega, rukega nahi). Ultra = sabse bada bitrate jo
+     *  source de; na mile to actual hi sach hai, jhooth nahi.
+     *  Web lib/audioQuality.ts qualityRank ka mirror. */
+    static double qualityRank(int itag, long bitrate, String mime) {
+        String q = FluteAudioQuality.get(null);
+        double kbps = bitrate > 0 ? bitrate / 1000.0 : 0;
+        if (FluteAudioQuality.ULTRA.equals(q)) return -kbps;
+        if (FluteAudioQuality.HIGH.equals(q)) {
+            return formatRank(itag, mime) * 1000.0 - kbps;
+        }
+        double cap = FluteAudioQuality.LOW.equals(q) ? 64 : 96;
+        if (kbps > 0 && kbps <= cap) return -kbps;
+        if (kbps > cap) return 1000 + kbps;
+        double guess;
+        switch (itag) {
+            case 139: guess = 48; break;
+            case 249: guess = 50; break;
+            case 250: guess = 70; break;
+            case 140: guess = 128; break;
+            case 251: guess = 140; break;
+            default: guess = 999; break;
+        }
+        return guess <= cap ? -guess : 1000 + guess;
+    }
+
+    /** Direct audio itag jo baj sakta hai. Pehle sirf 251/140
+     *  accept hota tha — low/medium/ultra format milne par bhi
+     *  leg fail ho jata. Ab saare audio itag accept; chunav
+     *  qualityRank karta hai, high par purana hi jeet-ta hai. */
+    static boolean isDirectAudioItag(int itag) {
+        switch (itag) {
+            case 139: case 140: case 171:
+            case 249: case 250: case 251:
+            case 256: case 258: case 774: case 775:
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -2457,17 +2605,23 @@ public class InnerTubeClient {
                     String cb2 = FluteStreamResolver.formatClassOf(b.optInt("itag", 0),
                             b.optString("mimeType", ""), "");
                     if (preferClass != null) {
-                        if (!preferClass.isEmpty()) {
+                        // Ultra par class prefer nahi: sabse bada
+                        // bitrate jis class me ho wahi jeete (dead
+                        // class upar wali tier se pehle hi bahar).
+                        if (!preferClass.isEmpty()
+                                && !FluteAudioQuality.ULTRA.equals(
+                                        FluteAudioQuality.get(null))) {
                             int pa = preferClass.equals(ca) ? 0
                                     : ca.isEmpty() ? 2 : 1;
                             int pb = preferClass.equals(cb2) ? 0
                                     : cb2.isEmpty() ? 2 : 1;
                             if (pa != pb) return Integer.compare(pa, pb);
                         }
-                        int ra2 = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
-                        int rb2 = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
-                        if (ra2 != rb2) return Integer.compare(ra2, rb2);
-                        return Long.compare(b.optLong("bitrate", 0), a.optLong("bitrate", 0));
+                        double ra2 = qualityRank(a.optInt("itag", 0),
+                                a.optLong("bitrate", 0), a.optString("mimeType", ""));
+                        double rb2 = qualityRank(b.optInt("itag", 0),
+                                b.optLong("bitrate", 0), b.optString("mimeType", ""));
+                        return Double.compare(ra2, rb2);
                     }
                     boolean da = FluteStreamResolver.isFormatDead(videoId, ca);
                     boolean db = FluteStreamResolver.isFormatDead(videoId, cb2);
@@ -2483,10 +2637,11 @@ public class InnerTubeClient {
                         boolean bM4a = FluteStreamResolver.FORMAT_M4A.equals(cb2);
                         if (aM4a != bM4a) return aM4a ? -1 : 1;
                     }
-                    int ra = formatRank(a.optInt("itag", 0), a.optString("mimeType", ""));
-                    int rb = formatRank(b.optInt("itag", 0), b.optString("mimeType", ""));
-                    if (ra != rb) return Integer.compare(ra, rb);
-                    return Long.compare(b.optLong("bitrate", 0), a.optLong("bitrate", 0));
+                    double ra = qualityRank(a.optInt("itag", 0),
+                            a.optLong("bitrate", 0), a.optString("mimeType", ""));
+                    double rb = qualityRank(b.optInt("itag", 0),
+                            b.optLong("bitrate", 0), b.optString("mimeType", ""));
+                    return Double.compare(ra, rb);
                 }
             });
             JSONObject best = audio.get(0);

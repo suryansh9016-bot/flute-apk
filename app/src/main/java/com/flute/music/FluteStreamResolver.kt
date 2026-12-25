@@ -64,6 +64,8 @@ object FluteStreamResolver {
         if (context != null && appContext == null) {
             appContext = context.applicationContext
         }
+        // Quality setting prefs se load (default high).
+        try { FluteAudioQuality.get(context) } catch (_: Throwable) {}
     }
 
     // One urgent lane (tap/Next/retry) and one background lane
@@ -151,6 +153,8 @@ object FluteStreamResolver {
         @JvmField var userAgent = ""
         @JvmField var source = ""
         @JvmField var error = ""
+        // Extraction ke samay ki quality setting — cache stamp.
+        @JvmField var quality = ""
     }
 
     fun interface AudioCallback {
@@ -350,6 +354,7 @@ object FluteStreamResolver {
                 itag = out.alternateItag; durationSec = out.durationSec
                 mintedAtMs = out.mintedAtMs; userAgent = out.userAgent
                 source = out.source; freshExtraction = true
+                quality = out.quality
             }
         } catch (_: Throwable) {}
     }
@@ -382,6 +387,11 @@ object FluteStreamResolver {
             val maxAgeMs = if (s.formatClass == FORMAT_M4A) 5 * 60 * 1000L
                            else 2 * 60 * 1000L
             if (System.currentTimeMillis() - s.mintedAtMs > maxAgeMs) return null
+        // Quality badli ho to purana alt nahi — fresh extraction
+        // nayi quality par hoga (bajta gaana isse nahi rukta,
+        // alt sirf 403 recovery ka shortcut hai).
+        if (s.quality.isNotEmpty()
+            && s.quality != FluteAudioQuality.get(appContext)) return null
             if (!failedClass.isNullOrEmpty() && failedClass == s.formatClass) return null
             if (isFormatDeadForVideo(videoId, s.formatClass)) return null
             return normalizeResultUrls(s)
@@ -632,7 +642,12 @@ object FluteStreamResolver {
         DiagnosticsLog.log("ENGINE",
             "InnerTube OK \"$videoId\": ${out.formatClass} " +
             (if (urgent) "urgent" else "background") +
-            " itag=${out.itag} via ${fast.clientUsed} in " +
+            " itag=${out.itag} bitrate=${out.bitrate / 1000}kbps" +
+            " quality=${FluteAudioQuality.get(appContext)}" +
+            (if (FluteAudioQuality.ULTRA == FluteAudioQuality.get(appContext)
+                    && out.bitrate in 1..160_000)
+                " (ultra source me nahi, actual yahi hai)" else "") +
+            " via ${fast.clientUsed} in " +
             "${System.currentTimeMillis() - started}ms")
         return out
     }
@@ -693,6 +708,7 @@ object FluteStreamResolver {
         // parallelise that leg — it finishes/fails first, then
         // NewPipe runs exactly as before.
         FluteDataUsage.noteExtraction()
+        val qualityAtStart = FluteAudioQuality.get(appContext)
         val urgentNow = urgent || holder?.urgent == true
         val opusFailed = isFormatDeadForVideo(videoId, FORMAT_OPUS)
         val m4aFailed = isFormatDeadForVideo(videoId, FORMAT_M4A)
@@ -725,6 +741,7 @@ object FluteStreamResolver {
             // Next se pehle ready hi nahi hota tha. Degraded me
             // background bhi urgent jaisi race chalata hai.
             val fast = normalizeResultUrls(innerTubeAudio(videoId, prefer, false, started, holder))
+            if (fast != null) fast.quality = qualityAtStart
             if (isPlayableResult(fast)) {
                 if (jobStillLive(holder)) {
                     noteChosenFormat(videoId, fast!!.formatClass)
@@ -740,6 +757,7 @@ object FluteStreamResolver {
             else NEWPIPE_BACKGROUND_DEADLINE_MS
             val np = normalizeResultUrls(
                 NewPipeFallback.extract(videoId, prefer, npDeadlineMs))!!
+            np.quality = qualityAtStart
             if (isPlayableResult(np)) {
                 if (jobStillLive(holder)) {
                     noteChosenFormat(videoId, np.formatClass)
@@ -751,43 +769,80 @@ object FluteStreamResolver {
                 error = np.error.ifEmpty { "InnerTube + NewPipeExtractor failed" }
             }
         }
-        // Urgent (tap/Next/retry): start InnerTube and NewPipe together;
-        // the first successful stream wins. Stop waiting immediately on
-        // success and cancel the unfinished leg. If neither succeeds within
-        // RACE_WAIT_MS, return an extraction error for the caller to handle.
+        // Urgent (tap/Next/retry): InnerTube + NewPipe race, pehla
+        // playable jeet-ta hai, haarnewala cancel. Data bachat
+        // grace (2026-12-25, extraction 9.22MB audit): InnerTube
+        // haal me jeeta ho (10m ke andar, uske baad both-fail
+        // nahi) to NewPipe leg 700ms ruk kar shuru hota hai —
+        // InnerTube aksar usi me jeet jata hai aur NewPipe ka
+        // poora watch-page download hota hi nahi. InnerTube
+        // fail ho to NewPipe TURANT (grace intezaar nahi), 700ms
+        // me jawab na aaye to NewPipe race me jud jata hai.
+        // InnerTube bimaar/anjaan haal me grace NAHI — dono
+        // saath, purani race bilkul waisi (pehla gaana, degraded
+        // haal jahan NewPipe hi jeet raha tha). Risk sirf itna:
+        // InnerTube dheema-fail ho to NewPipe 700ms late shuru;
+        // deadline/never-stop chain waise hi peeche hai.
         val service = ExecutorCompletionService<AudioResult?>(raceExecutor)
         val legs = ArrayList<Future<AudioResult?>>(2)
         legs.add(service.submit(Callable<AudioResult?> {
             try { normalizeResultUrls(innerTubeAudio(videoId, prefer, true, started, holder)) }
             catch (_: Throwable) { null }
         }))
-        legs.add(service.submit(Callable<AudioResult?> {
-            try {
-                normalizeResultUrls(NewPipeFallback.extract(
-                    videoId, prefer, NEWPIPE_URGENT_DEADLINE_MS))
-            } catch (_: Throwable) { null }
-        }))
+        val okAt = innerTubeOkAtMs
+        val graceNewPipe = okAt > 0 && okAt > innerTubeBothFailedAtMs
+            && System.currentTimeMillis() - okAt < 10 * 60_000L
+        var newPipeStarted = false
+        fun startNewPipe() {
+            if (newPipeStarted) return
+            newPipeStarted = true
+            legs.add(service.submit(Callable<AudioResult?> {
+                try {
+                    normalizeResultUrls(NewPipeFallback.extract(
+                        videoId, prefer, NEWPIPE_URGENT_DEADLINE_MS))
+                } catch (_: Throwable) { null }
+            }))
+        }
+        if (!graceNewPipe) startNewPipe()
         var lastError = ""
-        var remainingLegs = legs.size
+        var remainingLegs = 2
         var waitDeadline = System.currentTimeMillis() + RACE_WAIT_MS
         try {
             while (remainingLegs > 0) {
-                val waitMs = waitDeadline - System.currentTimeMillis()
+                var waitMs = waitDeadline - System.currentTimeMillis()
                 if (waitMs <= 0) break
+                if (!newPipeStarted) {
+                    val untilGrace = 700L
+                        - (System.currentTimeMillis() - started)
+                    if (untilGrace <= 0) {
+                        startNewPipe()
+                        continue
+                    }
+                    waitMs = minOf(waitMs, untilGrace)
+                }
                 val done = try {
                     service.poll(waitMs, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     break
-                } ?: break
+                }
+                if (done == null) {
+                    // Grace jaag: NewPipe ab shuru, warna deadline.
+                    if (!newPipeStarted) {
+                        startNewPipe()
+                        continue
+                    }
+                    break
+                }
                 remainingLegs--
                 val result = try { done.get() } catch (_: Throwable) { null }
                 // InnerTube leg (legs[0]) failed first: only the
                 // bounded NewPipe leg remains, so shorten the total
                 // race wait instead of holding the tap for 15s.
-                // Race semantics unchanged — first playable still
-                // wins, loser still cancelled in finally.
+                // Grace haal me NewPipe yahi se turant shuru hota
+                // hai — fail ka intezaar grace tak nahi rukta.
                 if (done === legs[0] && !isPlayableResult(result)) {
+                    startNewPipe()
                     val shortened = started +
                         RACE_WAIT_AFTER_INNERTUBE_FAIL_MS
                     if (shortened < waitDeadline) {
@@ -799,23 +854,19 @@ object FluteStreamResolver {
                     }
                 }
                 if (isPlayableResult(result)) {
+                    result!!.quality = qualityAtStart
                     // Winner-only side effects, and only while
-                    // the job is still live: the losing leg is
-                    // cancelled in finally, but if it had already
-                    // finished its side effects must not overwrite
-                    // the winner's stash (audit batch B). The
-                    // claim is this return — resolve() exits on
-                    // the first playable result, so no second
-                    // leg's result is ever read here; the guard
-                    // covers the whole job being superseded
-                    // while the race ran.
+                    // the job is still live (audit batch B).
                     if (jobStillLive(holder)) {
                         noteChosenFormat(videoId, result!!.formatClass)
                         stashAlternate(videoId, result)
                     }
                     DiagnosticsLog.log("ENGINE",
                         "race winner ${result!!.source} \"$videoId\" in " +
-                        "${System.currentTimeMillis() - started}ms")
+                        "${System.currentTimeMillis() - started}ms" +
+                        if (!newPipeStarted)
+                            " (grace: NewPipe download hi nahi hua)"
+                        else "")
                     return result!!
                 }
                 if (result != null && result.error.isNotEmpty()) {
@@ -824,13 +875,12 @@ object FluteStreamResolver {
             }
         } finally {
             // The losing leg must not keep doing extraction after a winner
-            // (or the deadline) has decided this request. Interrupt the worker
-            // and disconnect the tracked backend socket where available.
+            // (or the deadline) has decided this request.
             if (!legs[0].isDone) {
                 legs[0].cancel(true)
                 try { client.cancelPlayerRequests(videoId) } catch (_: Throwable) {}
             }
-            if (!legs[1].isDone) {
+            if (legs.size > 1 && !legs[1].isDone) {
                 legs[1].cancel(true)
                 try { NewPipeFallback.cancel(videoId) } catch (_: Throwable) {}
             }
@@ -1039,8 +1089,10 @@ object FluteStreamResolver {
             @JvmField val itag: Int = 0,
             @JvmField val durationSec: Long = 0,
             userAgent: String = "",
-            source: String = ""
+            source: String = "",
+            quality: String = ""
         ) {
+            @JvmField val quality: String = quality
             @JvmField val formatClass: String =
                 formatClassOf(itag, mimeType, formatName)
                     .ifEmpty { formatClassOfUrl(url) }
@@ -1082,6 +1134,12 @@ object FluteStreamResolver {
                 entries.remove(videoId)
                 return null
             }
+            // Quality badli: purani quality ka warmed link agle
+            // gaane par nahi chalega — neighbour dobara extract
+            // karega nayi quality par. Entry peek() ke liye rehti
+            // hai (fresh fail ho to last-resort, never-stop).
+            if (e.quality.isNotEmpty()
+                && e.quality != FluteAudioQuality.get(null)) return null
             return e
         }
 
@@ -1099,6 +1157,8 @@ object FluteStreamResolver {
                 return null
             }
             if (e.isTooOldForUrgent(nowMs)) return null
+            if (e.quality.isNotEmpty()
+                && e.quality != FluteAudioQuality.get(null)) return null
             return e
         }
 
@@ -1113,7 +1173,8 @@ object FluteStreamResolver {
                 result.formatName,
                 if (result.mintedAtMs > 0) result.mintedAtMs
                 else System.currentTimeMillis(),
-                result.itag, result.durationSec, result.userAgent, result.source)
+                result.itag, result.durationSec, result.userAgent, result.source,
+                result.quality)
         }
 
         @JvmStatic @Synchronized
@@ -1134,7 +1195,7 @@ object FluteStreamResolver {
         fun putAt(videoId: String?, url: String?, bitrate: Long,
                   mimeType: String?, formatName: String?, fetchedAtMs: Long,
                   itag: Int, durationSec: Long, userAgent: String?,
-                  source: String?) {
+                  source: String?, quality: String = "") {
             if (videoId.isNullOrEmpty() || url.isNullOrEmpty()) return
             val url = withRangeParam(url)
             val existing = entries[videoId]
@@ -1150,7 +1211,8 @@ object FluteStreamResolver {
                 else fetchedAtMs
             entries[videoId] = Entry(url, bitrate, mimeType ?: "",
                 formatName ?: "", effectiveFetchedAtMs, itag, durationSec,
-                userAgent ?: "", source ?: "")
+                userAgent ?: "", source ?: "",
+                quality ?: "")
         }
 
         @JvmStatic @Synchronized

@@ -560,6 +560,7 @@ final class FluteWebBundle {
             try (InputStream in = conn.getInputStream()) {
                 byte[] body = readAll(in, MAX_FILE_BYTES);
                 if (body == null) return null;
+                FluteDataUsage.noteBundleBytes(body.length);
                 return new IndexFetch(false, body, etag);
             }
         } catch (Throwable t) {
@@ -579,7 +580,11 @@ final class FluteWebBundle {
             conn.setRequestProperty("Cache-Control", "no-cache");
             if (conn.getResponseCode() != 200) return null;
             try (InputStream in = conn.getInputStream()) {
-                return readAll(in, MAX_FILE_BYTES);
+                byte[] body = readAll(in, MAX_FILE_BYTES);
+                if (body != null) {
+                    FluteDataUsage.noteBundleBytes(body.length);
+                }
+                return body;
             }
         } catch (Throwable t) {
             return null;

@@ -52,6 +52,40 @@ final class FluteDataUsage {
     private static final AtomicLong sAudioBytes = new AtomicLong();
     private static final AtomicLong sExtractionBytes = new AtomicLong();
     private static final AtomicLong sSongsStarted = new AtomicLong();
+    // Baaki-32MB tracking (2026-12-25): pehle sirf audio/precache/
+    // NewPipe-extraction gine jate the, isliye InnerTube /player,
+    // radio/search/browse, bundle download aur WebView ka saara
+    // traffic (Firestore/photo/search/bundle) "Baaki" me girta
+    // tha. Ab har native HTTP leg apni category me ginta hai.
+    // Dhyaan: JSON/HTML body bytes DECOMPRESSED hain
+    // (HttpURLConnection transparent gzip) — wire bytes inse kam
+    // hote hain, isliye breakdown ka jod TrafficStats total se
+    // upar ja sakta hai; web report ye label karke dikhata hai.
+    private static final AtomicLong sExtractionInnerTubeBytes = new AtomicLong();
+    private static final AtomicLong sExtractionInnerTubeCount = new AtomicLong();
+    private static final AtomicLong sExtractionNewPipeBytes = new AtomicLong();
+    private static final AtomicLong sExtractionNewPipeCount = new AtomicLong();
+    private static final AtomicLong sSearchHomeBytes = new AtomicLong();
+    private static final AtomicLong sSearchHomeCount = new AtomicLong();
+    private static final AtomicLong sRadioBytes = new AtomicLong();
+    private static final AtomicLong sRadioCount = new AtomicLong();
+    private static final AtomicLong sBundleBytes = new AtomicLong();
+    private static final AtomicLong sBundleCount = new AtomicLong();
+    private static final AtomicLong sVisitorBytes = new AtomicLong();
+    private static final AtomicLong sOtherNativeBytes = new AtomicLong();
+    // WebView request GINTI (bytes nahi milte intercept par):
+    // kaunsi category kitni baar network ki taraf gayi, yehi
+    // Baaki ka suraag hai. Category index neeche wale naam.
+    private static final String[] WEBVIEW_CATS = {
+        "audio", "photo", "searchHome", "extraction", "iframe",
+        "sync", "bundle", "other"
+    };
+    private static final AtomicLong[] sWebViewRequests = new AtomicLong[WEBVIEW_CATS.length];
+    static {
+        for (int i = 0; i < sWebViewRequests.length; i++) {
+            sWebViewRequests[i] = new AtomicLong();
+        }
+    }
 
     // Ek hi gaana transition + isPlaying dono se na gina jaye:
     // aakhri gina mediaId yaad rakho. REPEAT (repeat-one restart)
@@ -125,6 +159,99 @@ final class FluteDataUsage {
         if (bytes > 0) sExtractionBytes.addAndGet(bytes);
     }
 
+    /** InnerTube /player jawab bytes — pehle ye gina hi nahi
+     *  jata tha, Baaki me girta tha (har urgent extraction me
+     *  VR+IOS dono ke /player jawab). extractionBytes kul me
+     *  bhi judta hai taaki purana web sahi kul dikhaye. */
+    static void noteExtractionInnerTubeBytes(long bytes) {
+        if (bytes <= 0) return;
+        sExtractionInnerTubeBytes.addAndGet(bytes);
+        sExtractionInnerTubeCount.incrementAndGet();
+        sExtractionBytes.addAndGet(bytes);
+    }
+
+    /** NewPipe downloader ek request: bytes + ginti alag, taaki
+     *  per-job page size nikal sake (9.22MB / kitne job). */
+    static void noteExtractionNewPipeRequest(long bytes) {
+        if (bytes > 0) {
+            sExtractionNewPipeBytes.addAndGet(bytes);
+            sExtractionBytes.addAndGet(bytes);
+        }
+        sExtractionNewPipeCount.incrementAndGet();
+    }
+
+    /** Search/browse/artist/album + iTunes/Deezer/Last.fm type
+     *  native JSON legs. */
+    static void noteSearchHomeBytes(long bytes) {
+        if (bytes <= 0) return;
+        sSearchHomeBytes.addAndGet(bytes);
+        sSearchHomeCount.incrementAndGet();
+    }
+
+    /** Radio /next (similar/refill) — searchHome se alag, kyunki
+     *  har gaane par refill yahi kharch karta hai. */
+    static void noteRadioBytes(long bytes) {
+        if (bytes <= 0) return;
+        sRadioBytes.addAndGet(bytes);
+        sRadioCount.incrementAndGet();
+    }
+
+    /** Offline web bundle download (FluteWebBundle) — WebView
+     *  ke bundle load se ALAG duplicate download hai. */
+    static void noteBundleBytes(long bytes) {
+        if (bytes <= 0) return;
+        sBundleBytes.addAndGet(bytes);
+        sBundleCount.incrementAndGet();
+    }
+
+    /** visitorData scrape (music.youtube.com homepage HTML). */
+    static void noteVisitorBytes(long bytes) {
+        if (bytes > 0) sVisitorBytes.addAndGet(bytes);
+    }
+
+    /** Baaki native HTTP jo upar ki category me nahi aata. */
+    static void noteOtherNativeBytes(long bytes) {
+        if (bytes > 0) sOtherNativeBytes.addAndGet(bytes);
+    }
+
+    /** WebView ki har request ki category ginti. Bytes intercept
+     *  par nahi milte (return null = WebView khud lata hai);
+     *  ginti hi batati hai Baaki kis taraf gaya. Kabhi throw
+     *  nahi, koi log nahi (har request par chalta hai). */
+    static void noteWebViewRequest(String url) {
+        try {
+            if (url == null || url.isEmpty()) return;
+            String u = url.toLowerCase(java.util.Locale.ROOT);
+            int idx;
+            if (u.contains("googlevideo.com") || u.contains("/videoplayback")) idx = 0;
+            else if (u.contains("firestore.googleapis.com")
+                    || u.contains("firebaseio.com")
+                    || u.contains("identitytoolkit.googleapis.com")
+                    || u.contains("securetoken.googleapis.com")) idx = 5;
+            else if (u.contains("youtube.com/embed")
+                    || u.contains("youtube-nocookie.com/embed")
+                    || u.contains("youtube.com/iframe_api")) idx = 4;
+            else if (u.contains("youtubei/v1/player")) idx = 3;
+            else if (u.contains("i.ytimg.com")
+                    || u.contains("googleusercontent.com")
+                    || u.contains("ggpht.com")
+                    || u.contains("mzstatic.com")
+                    || u.contains("dzcdn.net")
+                    || u.endsWith(".jpg") || u.endsWith(".jpeg")
+                    || u.endsWith(".png") || u.endsWith(".webp")) idx = 1;
+            else if (u.contains("suryansh9016-bot.github.io")) idx = 6;
+            else if (u.contains("itunes.apple.com")
+                    || u.contains("youtubei/v1/")
+                    || u.contains("lrclib.net")
+                    || u.contains("lyrics.ovh")
+                    || u.contains("deezer.com")
+                    || u.contains("lastfm")) idx = 2;
+            else idx = 7;
+            sWebViewRequests[idx].incrementAndGet();
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Gaana asal me shuru hua. force = repeat-one restart
      *  (wahi mediaId phir se start). Bina force ke wahi mediaId
      *  dobara (resume / transition+isPlaying jodi) nahi gina. */
@@ -174,6 +301,23 @@ final class FluteDataUsage {
             o.put("extractionCount", sExtractionCount.get());
             o.put("audioBytes", sAudioBytes.get());
             o.put("extractionBytes", sExtractionBytes.get());
+            o.put("extractionInnerTubeBytes", sExtractionInnerTubeBytes.get());
+            o.put("extractionInnerTubeCount", sExtractionInnerTubeCount.get());
+            o.put("extractionNewPipeBytes", sExtractionNewPipeBytes.get());
+            o.put("extractionNewPipeCount", sExtractionNewPipeCount.get());
+            o.put("searchHomeBytes", sSearchHomeBytes.get());
+            o.put("searchHomeCount", sSearchHomeCount.get());
+            o.put("radioBytes", sRadioBytes.get());
+            o.put("radioCount", sRadioCount.get());
+            o.put("bundleBytes", sBundleBytes.get());
+            o.put("bundleCount", sBundleCount.get());
+            o.put("visitorBytes", sVisitorBytes.get());
+            o.put("otherNativeBytes", sOtherNativeBytes.get());
+            JSONObject wv = new JSONObject();
+            for (int i = 0; i < WEBVIEW_CATS.length; i++) {
+                wv.put(WEBVIEW_CATS[i], sWebViewRequests[i].get());
+            }
+            o.put("webViewRequests", wv);
             o.put("songsStarted", sSongsStarted.get());
             // Web parse contract (2026-12-24 Love Exit log: naam
             // alag the, web andaaz par gir gaya tha).

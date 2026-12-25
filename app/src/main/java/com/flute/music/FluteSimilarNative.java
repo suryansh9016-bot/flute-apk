@@ -708,6 +708,8 @@ final class FluteSimilarNative {
                 throw new Exception("iTunes HTTP " + code);
             }
             String body = readCapped(conn.getInputStream());
+            FluteDataUsage.noteSearchHomeBytes(
+                    body.getBytes(StandardCharsets.UTF_8).length);
             JSONArray results =
                     new JSONObject(body).optJSONArray("results");
             if (results == null) return null;

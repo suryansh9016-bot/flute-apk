@@ -934,6 +934,13 @@ public class MainActivity extends Activity {
                 // before 1.8.74 — see FluteWebBundle class doc,
                 // blank-homepage report); offline/forced-local it
                 // serves the whole shell, version.json never.
+                // Data-usage ginti sirf (bytes yahan nahi milte):
+                // Baaki kis category me gaya, iska suraag.
+                try {
+                    FluteDataUsage.noteWebViewRequest(
+                            request.getUrl() == null ? ""
+                                    : request.getUrl().toString());
+                } catch (Throwable ignored) {}
                 WebResourceResponse local =
                         FluteWebBundle.intercept(MainActivity.this, request);
                 return local != null ? local
@@ -1543,6 +1550,28 @@ public class MainActivity extends Activity {
         }
 
         @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            // Mini kai-click fix (2026-12-25): manual pause/play
+            // ka reason web ko bhejo. Buffering me pause par
+            // onIsPlayingChanged aata hi nahi (isPlaying pehle se
+            // false), web icon Pause par atka rehta tha aur tap
+            // ulta toggle padta tha. reason 1=user 4=remote manual
+            // hai — web flap guard bypass karke icon turant
+            // badalta hai. Notification card untouched: ye sirf
+            // web mirror ko event hai, card layout/buttons nahi.
+            if (FlutePlaybackService.isWebEngineActive()) return;
+            boolean playing = false;
+            try {
+                playing = mediaController != null
+                        && mediaController.isPlaying();
+            } catch (Exception ignored) {
+            }
+            callJs("window.__fluteNativePlaying && window.__fluteNativePlaying("
+                    + playing + "," + reason + "," + playWhenReady + ")");
+            reportProgress();
+        }
+
+        @Override
         public void onPlayerError(PlaybackException error) {
             // Audit fix (item 7): do NOT forward here. The service
             // listener is the sole __fluteNativeError deliverer —
@@ -1562,6 +1591,10 @@ public class MainActivity extends Activity {
     // second forever. Send once per (song, duration); a track
     // change or a real duration change re-sends.
     private String lastDurationSentKey = "";
+    // Paused/buffering/ended position dedupe (progress 30.3 par
+    // atki thi: tick sirf playing me jaata tha, aakhri position
+    // kabhi land nahi hoti thi). Ek baar per (song,pos,dur).
+    private String lastPositionSentKey = "";
 
     private void reportProgress() {
         if (FlutePlaybackService.isWebEngineActive()) return;
@@ -1581,16 +1614,26 @@ public class MainActivity extends Activity {
                 // (Let Me Go 220s) was adopted by the tapped song
                 // whose metadata duration was 0. Web now only
                 // accepts a duration naming its current song.
+                MediaItem item = mediaController.getCurrentMediaItem();
+                String vid = item != null && item.mediaId != null
+                        ? FlutePlaybackService.videoIdOf(item.mediaId) : "";
                 if (dur > 0) {
-                    MediaItem item = mediaController.getCurrentMediaItem();
-                    String vid = item != null && item.mediaId != null
-                            ? FlutePlaybackService.videoIdOf(item.mediaId) : "";
                     String key = vid + ":" + dur;
                     if (!key.equals(lastDurationSentKey)) {
                         lastDurationSentKey = key;
                         callJs("window.__fluteNativeDuration && window.__fluteNativeDuration("
                                 + dur + ", '" + vid + "')");
                     }
+                }
+                // Aakhri position bhi land karo (alag callback:
+                // purani cached web ise playing nahi samjhegi).
+                long pos = mediaController.getCurrentPosition();
+                if (pos < 0) pos = 0;
+                String posKey = vid + ":" + pos + ":" + dur;
+                if (!posKey.equals(lastPositionSentKey)) {
+                    lastPositionSentKey = posKey;
+                    callJs("window.__fluteNativePosition && window.__fluteNativePosition("
+                            + pos + "," + dur + ",'" + vid + "')");
                 }
                 return;
             }

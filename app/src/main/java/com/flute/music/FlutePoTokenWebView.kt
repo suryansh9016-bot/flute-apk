@@ -410,6 +410,23 @@ class FlutePoTokenWebView private constructor(
         private val httpClient = OkHttpClient.Builder()
             .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+            // Data-usage ginti: PoToken/BotGuard HTTP bytes
+            // extraction hisse me (Content-Length wire size;
+            // body padha nahi jata, mint raasta untouched).
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                try {
+                    val reqBytes = chain.request().body?.contentLength() ?: 0L
+                    val resBytes = response.body?.contentLength() ?: 0L
+                    if (reqBytes > 0) {
+                        FluteDataUsage.noteVisitorBytes(reqBytes)
+                    }
+                    if (resBytes > 0) {
+                        FluteDataUsage.noteVisitorBytes(resBytes)
+                    }
+                } catch (_: Throwable) {}
+                response
+            }
             .build()
 
         // BotGuard timeouts (20-audit native): init (page load +

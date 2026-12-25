@@ -49,6 +49,11 @@ final class NewPipeFallback {
     // with a logged reason, cleared in extract()'s finally on
     // success AND failure so a pooled thread never inherits it.
     private static final ThreadLocal<Long> DEADLINE_AT_MS = new ThreadLocal<>();
+    // Per-job kharch (2026-12-25): is extraction ne kitni
+    // request, kitne bytes, sabse badi request kaunsi — page
+    // size ka saboot log me, andaaz nahi.
+    private static final ThreadLocal<long[]> JOB_STATS = new ThreadLocal<>();
+    private static final ThreadLocal<String> JOB_BIGGEST = new ThreadLocal<>();
     static final long DEFAULT_DEADLINE_MS = 10_000L;
     private static final Object ACTIVE_LOCK = new Object();
     private static final Map<String, Set<HttpURLConnection>> ACTIVE_CALLS = new HashMap<>();
@@ -129,6 +134,8 @@ final class NewPipeFallback {
         long boundedMs = Math.max(1_000L, deadlineMs);
         ACTIVE_VIDEO_ID.set(videoId);
         DEADLINE_AT_MS.set(started + boundedMs);
+        JOB_STATS.set(new long[]{0L, 0L, 0L});
+        JOB_BIGGEST.set("");
         try {
             if (!init()) {
                 out.error = "NewPipeExtractor not initialized";
@@ -184,14 +191,17 @@ final class NewPipeFallback {
                     if (da != db) return da ? 1 : -1;
                     int ta = audioTrackTier(a), tb = audioTrackTier(b);
                     if (ta != tb) return Integer.compare(ta, tb);
-                    if (preferClass != null && !preferClass.isEmpty()) {
+                    if (preferClass != null && !preferClass.isEmpty()
+                            && !FluteAudioQuality.ULTRA.equals(
+                                    FluteAudioQuality.get(null))) {
                         int ca = classTier(a, preferClass), cb = classTier(b, preferClass);
                         if (ca != cb) return Integer.compare(ca, cb);
                     }
-                    int ra = InnerTubeClient.formatRank(a.getItag(), mimeOf(a));
-                    int rb = InnerTubeClient.formatRank(b.getItag(), mimeOf(b));
-                    if (ra != rb) return Integer.compare(ra, rb);
-                    return Long.compare(b.getBitrate(), a.getBitrate());
+                    double ra = InnerTubeClient.qualityRank(
+                            a.getItag(), a.getBitrate(), mimeOf(a));
+                    double rb = InnerTubeClient.qualityRank(
+                            b.getItag(), b.getBitrate(), mimeOf(b));
+                    return Double.compare(ra, rb);
                 }
             });
             sorted.removeIf(s -> s.getUrl() == null || s.getUrl().isEmpty());
@@ -234,7 +244,14 @@ final class NewPipeFallback {
             out.mintedAtMs = started;
             out.freshExtraction = true;
             DiagnosticsLog.log("ENGINE", "NewPipeExtractor OK \"" + videoId + "\": "
-                    + out.formatClass + " itag=" + out.itag + " in "
+                    + out.formatClass + " itag=" + out.itag
+                    + " bitrate=" + (out.bitrate / 1000) + "kbps quality="
+                    + FluteAudioQuality.get(null)
+                    + (FluteAudioQuality.ULTRA.equals(
+                            FluteAudioQuality.get(null))
+                            && out.bitrate <= 160_000
+                            ? " (ultra source me nahi, actual yahi hai)" : "")
+                    + " in "
                     + (System.currentTimeMillis() - started) + "ms");
             return out;
         } catch (Throwable e) {
@@ -246,8 +263,20 @@ final class NewPipeFallback {
             Log.w(TAG, "extract " + videoId + " failed", e);
             return out;
         } finally {
+            try {
+                long[] st = JOB_STATS.get();
+                if (st != null && st[0] > 0) {
+                    DiagnosticsLog.log("ENGINE",
+                            "NewPipe kharch \"" + videoId + "\": "
+                            + st[0] + " request, " + st[1]
+                            + " bytes (decompressed), sabse badi "
+                            + st[2] + "B " + JOB_BIGGEST.get());
+                }
+            } catch (Throwable ignored) {}
             ACTIVE_VIDEO_ID.remove();
             DEADLINE_AT_MS.remove();
+            JOB_STATS.remove();
+            JOB_BIGGEST.remove();
         }
     }
 
@@ -344,8 +373,23 @@ final class NewPipeFallback {
                         readDeadline = Math.min(readDeadline, overall);
                     }
                     body = readAll(in, readDeadline);
-                    FluteDataUsage.noteExtractionBytes(
-                            body.getBytes(StandardCharsets.UTF_8).length);
+                    long bodyBytes = body.getBytes(
+                            StandardCharsets.UTF_8).length;
+                    FluteDataUsage.noteExtractionNewPipeRequest(bodyBytes);
+                    try {
+                        long[] st = JOB_STATS.get();
+                        if (st != null) {
+                            st[0]++;
+                            st[1] += bodyBytes;
+                            if (bodyBytes > st[2]) {
+                                st[2] = bodyBytes;
+                                java.net.URL u = new java.net.URL(
+                                        request.url());
+                                JOB_BIGGEST.set(u.getHost()
+                                        + u.getPath());
+                            }
+                        }
+                    } catch (Throwable ignored) {}
                     fullyRead = true;
                 } else {
                     fullyRead = true;

@@ -427,9 +427,42 @@ public final class FluteAudioCache {
                     .getSharedPreferences(PREFS_FORMAT_NAME,
                             Context.MODE_PRIVATE)
                     .getString(videoId, "");
-            return v == null ? "" : v;
+            if (v == null) return "";
+            int colon = v.indexOf(':');
+            return colon > 0 ? v.substring(0, colon) : v;
         } catch (Exception ignored) {
             return "";
+        }
+    }
+
+    /** Disk spans kis itag ke hain (0 = pata nahi, purana
+     *  record sirf class rakhta tha). Quality badalne par
+     *  ek hi class ke alag itag (249 vs 251) ke spans mix
+     *  na hon, isliye itag bhi yaad rakha jata hai. */
+    public static int recordedHeadItag(Context ctx, String videoId) {
+        if (videoId == null || videoId.isEmpty()) return 0;
+        try {
+            String v = ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_FORMAT_NAME,
+                            Context.MODE_PRIVATE)
+                    .getString(videoId, "");
+            if (v == null) return 0;
+            int colon = v.indexOf(':');
+            if (colon < 0) return 0;
+            return Integer.parseInt(v.substring(colon + 1));
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private static int itagOfUrl(String url) {
+        if (url == null) return 0;
+        try {
+            String v = android.net.Uri.parse(url)
+                    .getQueryParameter("itag");
+            return v == null ? 0 : Integer.parseInt(v);
+        } catch (Exception ignored) {
+            return 0;
         }
     }
 
@@ -441,7 +474,9 @@ public final class FluteAudioCache {
             android.content.SharedPreferences prefs =
                     ctx.getApplicationContext().getSharedPreferences(
                             PREFS_FORMAT_NAME, Context.MODE_PRIVATE);
-            if (cls.equals(prefs.getString(videoId, ""))) return;
+            int itag = itagOfUrl(url);
+            String stored = itag > 0 ? cls + ":" + itag : cls;
+            if (stored.equals(prefs.getString(videoId, ""))) return;
             android.content.SharedPreferences.Editor ed = prefs.edit();
             java.util.Map<String, ?> allFormats = prefs.getAll();
             if (allFormats.size() > 256
@@ -452,7 +487,7 @@ public final class FluteAudioCache {
                     if (!k.equals(videoId)) ed.remove(k);
                 }
             }
-            ed.putString(videoId, cls).apply();
+            ed.putString(videoId, stored).apply();
         } catch (Exception ignored) {
         }
     }
@@ -480,7 +515,18 @@ public final class FluteAudioCache {
             // Fast path (40-audit): recorded format already matches
             // — no SimpleCache index query needed. If spans were
             // evicted the writer simply rewrites the same format.
-            if (cls.equals(recordedHeadFormat(ctx, videoId))) return true;
+            if (cls.equals(recordedHeadFormat(ctx, videoId))) {
+                int recItag = recordedHeadItag(ctx, videoId);
+                int urlItag = itagOfUrl(url);
+                if (recItag == 0 || urlItag == 0 || recItag == urlItag) {
+                    return true;
+                }
+                // Alag itag ke spans par likhna mix karega —
+                // precache skip, playback guard faisla karega.
+                if (getCachedBytes(ctx, videoId) > 0) return false;
+                noteHeadFormat(ctx, videoId, url, cls);
+                return true;
+            }
             // Hunt 2026-12-23: head-only check missed tail spans
             // left after LRU evicted the head — writing the other
             // format over them mixed formats under one key.
@@ -520,7 +566,14 @@ public final class FluteAudioCache {
             // playback format — spans (if any) are coherent, skip the
             // disk index queries on the playback-open path. Evicted
             // spans just stream the same format and re-note it.
-            if (cls.equals(recordedHeadFormat(ctx, videoId))) return true;
+            if (cls.equals(recordedHeadFormat(ctx, videoId))) {
+                int recItag = recordedHeadItag(ctx, videoId);
+                int urlItag = itagOfUrl(url);
+                if (recItag == 0 || urlItag == 0
+                        || recItag == urlItag) return true;
+                // Quality badli: partial spans purane itag ke,
+                // playback naye itag ka — neeche evict raasta.
+            }
             synchronized (LOCK) {
                 long cached = getCachedBytes(ctx, videoId);
                 if (cached <= 0) {
@@ -532,7 +585,11 @@ public final class FluteAudioCache {
                     return true;
                 }
                 String recorded = recordedHeadFormat(ctx, videoId);
-                if (cls.equals(recorded)) return true;
+                int recItag2 = recordedHeadItag(ctx, videoId);
+                int urlItag2 = itagOfUrl(url);
+                if (cls.equals(recorded)
+                        && (recItag2 == 0 || urlItag2 == 0
+                            || recItag2 == urlItag2)) return true;
                 Cache cache = getCache(ctx);
                 if (cache != null) cache.removeResource(videoId);
                 clearHeadFormat(ctx, videoId);

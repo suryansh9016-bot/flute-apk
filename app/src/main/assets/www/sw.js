@@ -18,6 +18,24 @@
 // the app before the background cache put landed).
 const CACHE_NAME = 'flute-msc-v4';
 const SHELL_URLS = ['./', './index.html', './manifest.json'];
+// Cover cache cap (2026-12-25, Gemini prompt gap): HD cover
+// permanent cache tha par seema nahi — saalo me phone storage
+// bhar sakta tha, quota par naya cover cache hona band ho jata.
+// ~900 cover x ~50KB ≈ 45MB cap. Sirf cover entries udte hain,
+// shell/bundle kabhi nahi. Har 50 naye cover par ek halki safai,
+// sabse purane pehle (keys insertion order me aate hain).
+const COVER_CACHE_MAX = 900;
+let coverPutsSinceTrim = 0;
+async function trimCoverCache(cache) {
+  if (++coverPutsSinceTrim < 50) return;
+  coverPutsSinceTrim = 0;
+  try {
+    const keys = await cache.keys();
+    const covers = keys.filter((r) => r.url.includes('flute-cover-size='));
+    const excess = covers.length - COVER_CACHE_MAX;
+    for (let i = 0; i < excess; i++) await cache.delete(covers[i]);
+  } catch { /* safai fail = cover phir bhi dikhega */ }
+}
 
 self.addEventListener('install', (e) => {
   // v1.9.44: cache each shell URL individually — addAll rejects
@@ -116,18 +134,77 @@ self.addEventListener('fetch', (e) => {
     // on every app-open/tab-switch remount — up to MBs of repeat
     // downloads for pictures already on the phone. Hit = serve
     // from cache, zero network. Miss = fetch once and store.
-    e.respondWith(
-      caches.match(e.request).then((hit) => {
-        if (hit) return hit;
-        return fetch(e.request).then((res) => {
-          if (res.ok || res.type === 'opaque') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(e.request, copy)).catch(() => {});
-          }
-          return res;
-        });
-      })
-    );
+    //
+    // HD permanent cache (2026-12-25 cover audit): ek hi photo ke
+    // size-variant (180/360/544, mq/hq, 100/600) pehle alag-alag
+    // download hote the. Ab variant ek base par map hote hain:
+    // cached BADI variant chhoti request ko serve karti hai
+    // (zero network, sharp), cached chhoti variant badi request
+    // ko KABHI nahi (low quality permanent na ho) — badi ek baar
+    // download hokar permanent ho jati hai, koi expiry/
+    // revalidation nahi. Logic src/lib/cover.ts coverCacheInfo
+    // ka mirror hai, test dono ko bandhta hai.
+    const coverInfo = (u) => {
+      const href = u.href;
+      if (href.includes('lh3.googleusercontent.com')
+        || href.includes('yt3.ggpht.com')
+        || href.includes('yt3.googleusercontent.com')) {
+        const m = href.match(/=w(\d+)-h\d+/) || href.match(/=s(\d+)/);
+        if (!m) return null;
+        return { base: href.replace(/=[sw]\d+(-h\d+)?.*$/, ''), size: parseInt(m[1], 10) };
+      }
+      if (href.includes('mzstatic.com')) {
+        const m = href.match(/(\d+)x\d+bb\.(jpg|png|webp)/);
+        if (!m) return null;
+        return { base: href.replace(/\d+x\d+bb\.(jpg|png|webp)/, 'cover.$1'), size: parseInt(m[1], 10) };
+      }
+      if (href.includes('i.ytimg.com')) {
+        const m = href.match(/\/(default|mqdefault|hqdefault|sddefault|maxresdefault)\.jpg$/);
+        if (!m) return null;
+        const size = m[1] === 'maxresdefault' ? 1280
+          : m[1] === 'sddefault' ? 640
+          : m[1] === 'hqdefault' ? 480
+          : m[1] === 'mqdefault' ? 320 : 120;
+        return { base: href.replace(/\/(default|mqdefault|hqdefault|sddefault|maxresdefault)\.jpg$/, '/cover.jpg'), size };
+      }
+      return null;
+    };
+    const info = coverInfo(url);
+    e.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME);
+      if (info) {
+        // Badi-se-chhoti candidate key: pehla hit jo request se
+        // bada/barabar ho, wahi serve. Size list cover sizes +
+        // ytimg/iTunes asal size dono cover karti hai.
+        const candidates = [1280, 640, 600, 544, 480, 360, 320, 180, 120, 100]
+          .filter((n) => n >= info.size);
+        for (const n of candidates) {
+          const hit = await cache.match(`${info.base}?flute-cover-size=${n}`);
+          if (hit) return hit;
+        }
+        // Purani exact-URL entry (is update se pehle ki): sirf
+        // tab jab woh khud request jitni badi ho.
+        const exact = await cache.match(e.request);
+        if (exact) return exact;
+        const res = await fetch(e.request);
+        if (res.ok || res.type === 'opaque') {
+          try {
+            await cache.put(
+              `${info.base}?flute-cover-size=${info.size}`, res.clone());
+            trimCoverCache(cache);
+          } catch { /* quota: photo phir bhi dikhegi */ }
+        }
+        return res;
+      }
+      const hit = await cache.match(e.request);
+      if (hit) return hit;
+      const res = await fetch(e.request);
+      if (res.ok || res.type === 'opaque') {
+        const copy = res.clone();
+        cache.put(e.request, copy).catch(() => {});
+      }
+      return res;
+    })());
     return;
   }
 

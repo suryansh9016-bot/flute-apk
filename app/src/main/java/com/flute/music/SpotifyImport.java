@@ -95,6 +95,7 @@ public final class SpotifyImport {
             if (code < 200 || code >= 300) return null;
             InputStream in = conn.getInputStream();
             byte[] body = readUpTo(in, MAX_BODY_BYTES);
+            FluteDataUsage.noteOtherNativeBytes(body.length);
             String html = new String(body, StandardCharsets.UTF_8);
             return parseEmbedHtml(html);
         } catch (Exception ignored) {

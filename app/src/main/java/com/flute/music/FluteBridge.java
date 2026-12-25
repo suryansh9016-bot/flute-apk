@@ -806,6 +806,7 @@ public class FluteBridge {
                 int n;
                 while ((n = reader.read(buf)) > 0) body.append(buf, 0, n);
             }
+            FluteDataUsage.noteSearchHomeBytes(body.length());
             JSONArray data = new JSONObject(body.toString())
                     .optJSONArray("data");
             if (data == null) return "";
@@ -2727,6 +2728,19 @@ public class FluteBridge {
     @JavascriptInterface
     public boolean getShakeNext() {
         return FlutePlaybackService.isShakeNext(appContext);
+    }
+
+    /** Audio quality (Settings): bajta gaana nahi rukta, agla
+     *  gaana nayi quality par extract hota hai (link cache
+     *  quality-stamped hai). */
+    @JavascriptInterface
+    public void setAudioQuality(final String quality) {
+        FluteAudioQuality.set(appContext, quality);
+    }
+
+    @JavascriptInterface
+    public String getAudioQuality() {
+        return FluteAudioQuality.get(appContext);
     }
 
     /** Half Volume toggle: persist + reapply live gains. */
