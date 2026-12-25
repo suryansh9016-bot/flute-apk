@@ -32,6 +32,15 @@ final class FluteAudioQuality {
                 || HIGH.equals(q) || ULTRA.equals(q);
     }
 
+    // User 2026-12-25: sirf Low/High. Purana medium->low,
+    // ultra->high, native me bhi (web akela map kare to
+    // extraction purani quality par chalta rehta).
+    static String normalize(String q) {
+        if (MEDIUM.equals(q)) return LOW;
+        if (ULTRA.equals(q)) return HIGH;
+        return isValid(q) ? q : HIGH;
+    }
+
     /** Process me ek baar prefs se; uske baad volatile hi sach. */
     static String get(Context ctx) {
         if (!sLoaded && ctx != null) {
@@ -39,7 +48,7 @@ final class FluteAudioQuality {
                 String v = ctx.getApplicationContext()
                         .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                         .getString(KEY, HIGH);
-                if (isValid(v)) sQuality = v;
+                sQuality = normalize(v);
             } catch (Throwable ignored) {
             }
             sLoaded = true;
@@ -50,6 +59,7 @@ final class FluteAudioQuality {
     /** Bridge se set. Galat value = purani hi rehti hai. */
     static String set(Context ctx, String q) {
         if (!isValid(q)) return get(ctx);
+        q = normalize(q);
         sQuality = q;
         sLoaded = true;
         try {

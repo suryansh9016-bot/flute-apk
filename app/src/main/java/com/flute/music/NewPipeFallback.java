@@ -57,6 +57,11 @@ final class NewPipeFallback {
     static final long DEFAULT_DEADLINE_MS = 10_000L;
     private static final Object ACTIVE_LOCK = new Object();
     private static final Map<String, Set<HttpURLConnection>> ACTIVE_CALLS = new HashMap<>();
+    // Extraction cache (2026-12-25 log): Co2 ek hi gaana 10s me
+    // 4 baar extract hua, har baar /next page ~500KB. Streams
+    // list 5min cache, reuse max 3 — alternate format wahi
+    // info se, fir fresh extraction (dead URL loop na bane).
+    private static final Map<String, Object[]> INFO_CACHE = new HashMap<>();
 
     private NewPipeFallback() {}
 
@@ -145,8 +150,26 @@ final class NewPipeFallback {
             }
             DiagnosticsLog.log("ENGINE", "NewPipeExtractor v0.27.1 running for \""
                     + videoId + "\" (urgent race / fallback)");
-            StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube,
-                    "https://www.youtube.com/watch?v=" + videoId);
+            StreamInfo info = null;
+            synchronized (INFO_CACHE) {
+                Object[] c = INFO_CACHE.get(videoId);
+                if (c != null && System.currentTimeMillis() - (Long) c[1] < 5 * 60_000L
+                        && (Integer) c[2] < 3) {
+                    c[2] = (Integer) c[2] + 1;
+                    info = (StreamInfo) c[0];
+                    DiagnosticsLog.log("ENGINE", "NewPipeExtractor cache hit \"" + videoId + "\" — page dobara download nahi");
+                } else if (c != null) {
+                    INFO_CACHE.remove(videoId);
+                }
+            }
+            if (info == null) {
+                info = StreamInfo.getInfo(ServiceList.YouTube,
+                        "https://www.youtube.com/watch?v=" + videoId);
+                synchronized (INFO_CACHE) {
+                    if (INFO_CACHE.size() > 32) INFO_CACHE.clear();
+                    INFO_CACHE.put(videoId, new Object[]{info, System.currentTimeMillis(), 0});
+                }
+            }
             if (System.currentTimeMillis() > started + boundedMs) {
                 out.error = "NewPipeExtractor overall deadline "
                         + boundedMs + "ms exceeded";
