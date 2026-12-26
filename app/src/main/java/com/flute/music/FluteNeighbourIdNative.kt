@@ -70,6 +70,11 @@ object FluteNeighbourIdNative {
         fun onMatch(candidate: Candidate, videoId: String, score: Int)
     }
 
+    fun interface FailCallback {
+        /** Main thread par. Urgent match pakka fail hua. */
+        fun onFail(candidate: Candidate)
+    }
+
     private const val MAX_ATTEMPTS = 3
     private const val NEGATIVE_TTL_MS = 10 * 60 * 1000L
     private const val MIN_ATTEMPT_GAP_MS = 4_000L
@@ -124,7 +129,47 @@ object FluteNeighbourIdNative {
         }
     }
 
-    private fun runMatch(key: String, c: Candidate, cb: MatchCallback) {
+    private val urgentInFlight = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * Explicit tap / placeholder par land: user isi gaane ko
+     * sunna chahta hai — negative park aur attempt-gap bypass,
+     * fail par callback pakka (caller tabhi skip karega).
+     * Background attempts gin-ti nahi badhti: tap ka fail
+     * neighbour ko 10min park nahi karega. Ek key par ek hi
+     * urgent; dusra tap usi ke result ka intezaar karega
+     * (caller ka hold timer terminal hai).
+     */
+    @JvmStatic
+    fun ensureUrgent(c: Candidate?, offlineNow: Boolean,
+                     cb: MatchCallback?, failCb: FailCallback?) {
+        if (c == null || cb == null || c.title.isBlank()) {
+            if (c != null) failCb?.onFail(c)
+            return
+        }
+        if (offlineNow) {
+            failCb?.onFail(c)
+            return
+        }
+        val key = keyOf(c)
+        if (!urgentInFlight.add(key)) return
+        try {
+            executor.execute {
+                try {
+                    runMatch(key, c, cb, urgent = true, failCb = failCb)
+                } finally {
+                    urgentInFlight.remove(key)
+                }
+            }
+        } catch (t: Throwable) {
+            urgentInFlight.remove(key)
+            mainHandler.post { failCb?.onFail(c) }
+        }
+    }
+
+    private fun runMatch(key: String, c: Candidate, cb: MatchCallback,
+                         urgent: Boolean = false,
+                         failCb: FailCallback? = null) {
         try {
             val expectedSec = if (c.durationMs > 0) c.durationMs / 1000 else 0
             val queries = listOf(
@@ -137,7 +182,7 @@ object FluteNeighbourIdNative {
             var bestTitle = ""
             var bestArtist = ""
             for (query in queries) {
-                val rows = searchBothLegs(query)
+                val rows = searchSongsFirst(query, c, expectedSec)
                 for (row in rows) {
                     val videoId = row.optString("videoId", "")
                     if (videoId.isEmpty()) continue
@@ -177,6 +222,10 @@ object FluteNeighbourIdNative {
                     try { cb.onMatch(c, bestId, bestScore) }
                     catch (_: Throwable) {}
                 }
+            } else if (urgent) {
+                DiagnosticsLog.log("ENGINE",
+                    "native urgent match fail \"${c.title}\" — caller skip/park decide karega")
+                mainHandler.post { failCb?.onFail(c) }
             } else {
                 noteFailure(key, c)
             }
@@ -184,7 +233,11 @@ object FluteNeighbourIdNative {
             DiagnosticsLog.log("ENGINE",
                 "native neighbour id match fail \"${c.title}\": " +
                 t.javaClass.simpleName)
-            noteFailure(key, c)
+            if (urgent) {
+                mainHandler.post { failCb?.onFail(c) }
+            } else {
+                noteFailure(key, c)
+            }
         } finally {
             inFlight.remove(key)
         }
@@ -208,9 +261,35 @@ object FluteNeighbourIdNative {
         }
     }
 
-    /** Songs + videos leg saath, dono ka jawab ya bounded wait. */
-    private fun searchBothLegs(query: String): List<JSONObject> {
-        val latch = CountDownLatch(2)
+    /**
+     * Songs leg pehle; videos sirf tab jab songs me 60+ match
+     * na mile (2026-12-26 data: har lazy-match dono leg parallel
+     * chalata tha, Search/Home 21MB). Aam gaana songs me mil
+     * jata hai — videos ka poora jawab download hi nahi hoga.
+     * Videos fallback waisa hi hai (remix/edit wahan milte
+     * hain), sirf order badla.
+     */
+    private fun searchSongsFirst(query: String, c: Candidate,
+                                 expectedSec: Long): List<JSONObject> {
+        val songs = searchOneLeg(query, videos = false)
+        val hasMatch = songs.any { row ->
+            val vid = row.optString("videoId", "")
+            vid.isNotEmpty()
+                && adLikeReason(row.optString("title", ""),
+                    row.optString("artist", ""),
+                    row.optLong("duration", 0),
+                    expectedSec, c.title) == null
+                && matchVideoScore(row.optString("title", ""),
+                    row.optString("artist", ""),
+                    c.title, c.artist) >= 60
+        }
+        if (hasMatch) return songs
+        return songs + searchOneLeg(query, videos = true)
+    }
+
+    private fun searchOneLeg(query: String,
+                             videos: Boolean): List<JSONObject> {
+        val latch = CountDownLatch(1)
         val rows = java.util.Collections.synchronizedList(
             ArrayList<JSONObject>())
         val collect = { payload: String ->
@@ -227,8 +306,8 @@ object FluteNeighbourIdNative {
         // offlineNow=false: ensure() ne pehle hi offline gate
         // laga diya hai; leg ka apna offline fast-fail yahan
         // dobara check karne ki zaroorat nahi.
-        FluteSearchNative.searchSongs(query, false) { collect(it) }
-        FluteSearchNative.searchVideos(query, false) { collect(it) }
+        if (videos) FluteSearchNative.searchVideos(query, false) { collect(it) }
+        else FluteSearchNative.searchSongs(query, false) { collect(it) }
         try {
             latch.await(LEG_WAIT_MS, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {

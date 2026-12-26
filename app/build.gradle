@@ -39,8 +39,8 @@ android {
         // v1.6: native Kotlin playback engine +
         // ExoPlayer (ad-free, no 1-sec YT.Player stop). The YT iframe
         // stays only as the fallback / browser path.
-        versionCode 107
-        versionName "1.8.89"
+        versionCode 108
+        versionName "1.8.90"
         // Lightweight (2026-12-24): app UI English/Hinglish
         // hardcoded hai; library (media3/firebase/androidx) ki
         // saari locale strings resources.arsc me jaati thi.

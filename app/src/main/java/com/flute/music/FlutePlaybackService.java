@@ -2435,6 +2435,16 @@ public class FlutePlaybackService extends MediaSessionService {
      *  the stale-sync guard must not block web syncs forever. */
     private static volatile long sPendingAdvanceAtMs = 0;
 
+    /** Placeholder hold (2026-12-26 Little Dark Age): AUTO/SEEK
+     *  placeholder par land ho to turant skip nahi — urgent
+     *  match (negative park bypass) ka intezaar, match mile to
+     *  wahi gaana, pakka fail/timeout par hi skip. Generation
+     *  har naye hold/transport par badhta hai taaki purana
+     *  match naye pointer par na land kare. ON: hold start,
+     *  OFF: match/fail/timeout/pointer-move check. */
+    private volatile int placeholderHoldGen = 0;
+    private volatile int placeholderHoldIndex = -1;
+
     private static void clearPendingAdvance() {
         sPendingAdvanceIndex = -1;
         sPendingAdvanceVideoId = "";
@@ -3200,6 +3210,29 @@ public class FlutePlaybackService extends MediaSessionService {
                     if (!inst.isEmpty() && !vid.isEmpty()) {
                         nativeFilledIds.put(inst, vid);
                     }
+                }
+                // Little Dark Age 2026-12-26: Search tap matched
+                // + playing (singleton timeline), par queue store
+                // me wo entry abhi placeholder thi — agla sync
+                // placeholder laya, merge ko id mila hi nahi,
+                // reconcile ne bajta gaana stale entry se badal
+                // diya (403 -> skip). Bajta item khud sabse pakka
+                // saboot hai: uska instance->videoId bhi merge me.
+                try {
+                    FlutePlaybackService svcCur = sInstance;
+                    MediaItem curItem = svcCur != null
+                            && svcCur.player != null
+                            ? svcCur.player.getCurrentMediaItem() : null;
+                    if (curItem != null && curItem.mediaId != null
+                            && !FluteQueueTimeline.isPlaceholderMediaId(
+                                    curItem.mediaId)) {
+                        String curInst = instanceIdOf(curItem.mediaId);
+                        String curVid = videoIdOf(curItem.mediaId);
+                        if (!curInst.isEmpty() && !curVid.isEmpty()) {
+                            nativeFilledIds.put(curInst, curVid);
+                        }
+                    }
+                } catch (Throwable ignored) {
                 }
                 if (!nativeFilledIds.isEmpty()) {
                     for (JSONObject e : next) {
@@ -4782,17 +4815,19 @@ public class FlutePlaybackService extends MediaSessionService {
             // precache bytes already defer the same way.
             // 2026-12-25 4x-data target: metered par +2
             // extraction 20s defer — rapid-skip me +2 gaana
-            // aksar bajta hi nahi, extraction barbaad. Gaana
-            // 20s chale to +2 garam (double-Next ready),
-            // pehle skip ho to generation mar jata hai.
-            // Unmetered par turant (data muft, speed pehle).
-            if (remaining == 1 && deferAttempts == 0
-                    && FluteDataUsage.isMetered(getApplicationContext())) {
+            // aksar bajta hi nahi, extraction barbaad.
+            // 2026-12-26: Wi-Fi par bhi wahi kharch log me
+            // dikha (extraction 9.78MB) — +2 ab sab network
+            // par 15s defer. Gaana 15s chale to +2 garam
+            // (double-Next ready), pehle skip ho to
+            // generation mar jata hai, extraction bachta hai.
+            // +1 hamesha turant — Next instant waisa hi.
+            if (remaining == 1 && deferAttempts == 0) {
                 mainHandler.postDelayed(() -> {
                     if (generation != queuePrefetchGeneration) return;
                     prefetchQueueNeighbourAt(fromIndex, step, remaining,
                             generation, 100);
-                }, 20_000L);
+                }, 15_000L);
                 return;
             }
             if (remaining <= 2 && isBufferingCurrent() && deferAttempts < 10) {
@@ -5484,6 +5519,25 @@ public class FlutePlaybackService extends MediaSessionService {
             synchronized (sNativeQueueLock) {
                 if (!sNativeQueueSynced) return false;
                 if (sNativeQueue.isEmpty()) {
+                    // Queue sync bajta gaana kabhi na mare
+                    // (2026-12-26 PLAYLIST_CHANGED -> (none)):
+                    // explicit tap ka singleton baj raha ho aur
+                    // purana/khaali sync peeche se aaye to wipe
+                    // gaana maar deta tha. Clear-queue ka apna
+                    // explicit stop raasta hai; sync sirf list
+                    // hai, stop command nahi.
+                    MediaItem playingItem = player.getCurrentMediaItem();
+                    if (seekIndex < 0 && !startPlaying
+                            && player.getPlayWhenReady()
+                            && playingItem != null
+                            && playingItem.mediaId != null
+                            && !FluteQueueTimeline.isPlaceholderMediaId(
+                                    playingItem.mediaId)) {
+                        DiagnosticsLog.log("STATE",
+                                "queue sync empty — bajta gaana preserve ("
+                                + reason + ")");
+                        return false;
+                    }
                     // Synced-empty: old timeline must not keep
                     // auto-advancing a cleared queue.
                     if (player.getMediaItemCount() > 0) {
@@ -5523,6 +5577,30 @@ public class FlutePlaybackService extends MediaSessionService {
             long positionMs = Math.max(0, player.getCurrentPosition());
             FluteQueueTimeline.Plan plan = FluteQueueTimeline.plan(
                     currentIds, targetIds, currentIndex, targetPointer);
+            // Queue sync bajta gaana kabhi na mare (2026-12-26):
+            // sync/reconcile (seekIndex<0, startPlaying=false)
+            // par REBUILD matlab bajta item target queue me hai
+            // hi nahi — ye purana sync hai jo explicit tap ke
+            // peeche aaya (cache-hit tap sync se pehle land ho
+            // gaya), ya user ne bajta gaana queue se hataya.
+            // Dono me gaana chalta rahe; agla sahi sync (tap
+            // wali queue) PRESERVE_CURRENT se timeline bana
+            // dega. Explicit play/seek (seekIndex>=0 ya
+            // startPlaying) aur paused restore par purana
+            // REBUILD waisa hi.
+            if (plan.action == FluteQueueTimeline.PlanAction.REBUILD
+                    && seekIndex < 0 && !startPlaying
+                    && wasPlayWhenReady && current != null
+                    && current.mediaId != null
+                    && !FluteQueueTimeline.isPlaceholderMediaId(
+                            current.mediaId)) {
+                DiagnosticsLog.log("STATE",
+                        "queue sync desync — bajta gaana preserve, "
+                        + "rebuild roka (" + reason + ") current="
+                        + current.mediaId + " pointer="
+                        + targetPointer);
+                return false;
+            }
             switch (plan.action) {
                 case NONE:
                     break;
@@ -7831,6 +7909,13 @@ public class FlutePlaybackService extends MediaSessionService {
                                 dir < 0 ? sNativeQueue.size() - 1 : 0, dir);
                     }
                 }
+                // Little Dark Age 2026-12-26: placeholder par
+                // land = gaana skip nahi. Urgent match pehle
+                // (park bypass); match mile to wahi gaana
+                // bajega, pakka fail par hi neeche wala skip.
+                if (holdPlaceholderAndMatch(timelineIndex, target)) {
+                    return;
+                }
                 DiagnosticsLog.log("STATE", "placeholder at index "
                         + timelineIndex + " — skipping to " + target);
                 if (target >= 0 && target != timelineIndex) {
@@ -7935,6 +8020,96 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         }
     };
+
+    /** Placeholder hold (2026-12-26): entry ka title hai to
+     *  urgent match chalao, player pause rakho (card waisa hi),
+     *  match par wahi entry bajao; fail/12s timeout par skip
+     *  target / radio refill / park — purana terminal raasta.
+     *  Pointer beech me badal jaye (user Next/tap) to hold
+     *  chup-chaap mar jata hai, match sirf id bhar deta hai.
+     *  Title hi na ho to false — caller purana skip karega. */
+    private boolean holdPlaceholderAndMatch(final int index,
+                                            final int skipTarget) {
+        try {
+            final FluteNeighbourIdNative.Candidate candidate;
+            synchronized (sNativeQueueLock) {
+                if (index < 0 || index >= sNativeQueue.size()) {
+                    return false;
+                }
+                JSONObject e = sNativeQueue.get(index);
+                if (e == null
+                        || !e.optString("videoId", "").isEmpty()
+                        || e.optString("title", "").trim().isEmpty()) {
+                    return false;
+                }
+                candidate = new FluteNeighbourIdNative.Candidate(
+                        e.optString("instanceId", ""),
+                        e.optString("title", ""),
+                        e.optString("artist", ""),
+                        e.optLong("durationMs", 0), index);
+                sNativeQueueIndex = index;
+                persistNativeQueueLocked(getApplicationContext());
+            }
+            final int gen = ++placeholderHoldGen;
+            placeholderHoldIndex = index;
+            try { if (player != null) player.pause(); }
+            catch (Throwable ignored) {}
+            ensureCardPosted("placeholder hold");
+            DiagnosticsLog.log("STATE", "placeholder hold index="
+                    + index + " \"" + candidate.title
+                    + "\" — urgent match, skip nahi");
+            final Runnable terminal = () -> {
+                if (gen != placeholderHoldGen) return;
+                placeholderHoldGen++;
+                placeholderHoldIndex = -1;
+                // Pointer badal gaya = user aage badh gaya,
+                // hold ka skip us par nahi chalega.
+                if (player == null
+                        || player.getCurrentMediaItemIndex() != index) {
+                    return;
+                }
+                DiagnosticsLog.log("STATE",
+                        "placeholder match fail — skip to "
+                        + skipTarget);
+                if (skipTarget >= 0 && skipTarget != index) {
+                    playQueueEntryAt(skipTarget, +1);
+                } else if (tryNativeRadioRefill()) {
+                    DiagnosticsLog.log("STATE",
+                            "placeholder at queue end — radio refill");
+                } else {
+                    schedulePausedForegroundHold(true);
+                }
+            };
+            mainHandler.postDelayed(terminal, 12_000L);
+            FluteNeighbourIdNative.ensureUrgent(candidate,
+                    isOfflineNow(),
+                    (cand, videoId, score) -> {
+                        mainHandler.removeCallbacks(terminal);
+                        applyNativeNeighbourId(cand, videoId);
+                        if (gen != placeholderHoldGen) return;
+                        placeholderHoldGen++;
+                        placeholderHoldIndex = -1;
+                        if (player == null
+                                || player.getCurrentMediaItemIndex()
+                                        != index) {
+                            return;
+                        }
+                        DiagnosticsLog.log("STATE",
+                                "placeholder match mil gaya — wahi gaana index="
+                                + index);
+                        playQueueEntryAt(index, +1);
+                    },
+                    cand -> {
+                        mainHandler.removeCallbacks(terminal);
+                        terminal.run();
+                    });
+            return true;
+        } catch (Throwable t) {
+            DiagnosticsLog.log("ENGINE",
+                    "placeholder hold skipped: " + t);
+            return false;
+        }
+    }
 
     /**
      * v1.8.14: natural-end auto-advance, fully native. Repeat-one
@@ -9155,7 +9330,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 // hai, bufferForPlayback 300ms unchanged.
                 .setLoadControl(new DefaultLoadControl.Builder()
                         .setBufferDurationsMs(20_000, 30_000, 300, 2_500)
-                        .setBackBuffer(30_000, true)
+                        // 2026-12-26: back-buffer 30s -> 10s.
+                        // Aage ka 30s cushion (never-stop) waisa
+                        // hi; peeche ka hissa sirf chhota seek-
+                        // back kaam aata hai, 30s rakhna kul
+                        // buffered 60s+ dikhata/kharchta tha.
+                        .setBackBuffer(10_000, true)
                         .build())
                 .setAudioAttributes(
                         new AudioAttributes.Builder()
