@@ -12,6 +12,7 @@ import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.Cache;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.ContentMetadata;
+import androidx.media3.datasource.cache.ContentMetadataMutations;
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
 
@@ -660,6 +661,62 @@ public final class FluteAudioCache {
             }
         });
         return out;
+    }
+
+    /** Premature-EOF repair (2026-12-27 auto-jump): a neighbour
+     *  precache head (128KB/64KB) must never be served as the
+     *  whole song. If the cache content-length metadata was
+     *  recorded from a bounded head response, playback EOFs at
+     *  ~2-9s and ExoPlayer AUTO-advances mid-song with no error.
+     *  Pin the metadata to the stream's real clen after a head
+     *  write, and evict a partial head (never a full download)
+     *  when a premature AUTO proves the spans/metadata poisoned.
+     *  Guard ON: precache write / premature AUTO; clear: metadata
+     *  = clen / spans gone, next open resolves fresh upstream. */
+    public static void pinContentLength(Context ctx, String videoId,
+                                        long contentLength) {
+        if (videoId == null || videoId.isEmpty()
+                || contentLength <= 0) return;
+        try {
+            SimpleCache cache = getCache(ctx);
+            if (cache == null) return;
+            long recorded = ContentMetadata.getContentLength(
+                    cache.getContentMetadata(videoId));
+            if (recorded == contentLength) return;
+            ContentMetadataMutations mutations =
+                    new ContentMetadataMutations();
+            ContentMetadataMutations.setContentLength(
+                    mutations, contentLength);
+            cache.applyContentMetadataMutations(videoId, mutations);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Evict partial spans for a premature-EOF song. A fully
+     *  downloaded song is never evicted (its EOF is real). */
+    public static boolean evictPartialHead(Context ctx,
+                                           String videoId) {
+        if (videoId == null || videoId.isEmpty()) return false;
+        synchronized (LOCK) {
+            try {
+                DownloadEntry dl = getDownload(ctx, videoId);
+                if (dl != null && isFullyCached(ctx, videoId, dl.bytes)) {
+                    return false;
+                }
+                long cached = getCachedBytes(ctx, videoId);
+                SimpleCache cache = getCache(ctx);
+                if (cache == null || cached <= 0) return false;
+                cache.removeResource(videoId);
+                clearHeadFormat(ctx, videoId);
+                DiagnosticsLog.log("CACHE",
+                        "premature-EOF partial head evicted \""
+                        + videoId + "\" cached=" + cached
+                        + "B — fresh upstream resolve hoga");
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
     }
 
     /** Remove a download: its spans from the cache AND its registry

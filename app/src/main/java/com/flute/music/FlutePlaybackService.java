@@ -2445,6 +2445,28 @@ public class FlutePlaybackService extends MediaSessionService {
     private volatile int placeholderHoldGen = 0;
     private volatile int placeholderHoldIndex = -1;
 
+    /** Premature AUTO guard (2026-12-27 19:57 auto-jump):
+     *  QKThr (145s) 7s, alan watts 2s, Space II (170s) 9s —
+     *  bina Next, bina ERROR/403 line, PAUSED ke baad seedha
+     *  agla gaana. Manual/session/terminal/placeholder sab
+     *  SEEK transition + log karte hain; chup-chaap advance
+     *  sirf ExoPlayer AUTO (item EOF) hai — precache head
+     *  (128KB~7s / 64KB~3s) poora gaana samajh kar EOF.
+     *  Landing yahan note hoti hai (har transition), AUTO
+     *  15s ke andar + duration 60s se zyada ho to premature:
+     *  partial head evict + fresh link, wahi gaana 0 se.
+     *  Bounded: ek videoId par 10min me ek hi rescue, dusri
+     *  baar advance jaane do (loop nahi). User seek-to-end
+     *  par eligibility band (onPositionDiscontinuity). */
+    private volatile int sLandingIndex = -1;
+    private volatile String sLandingVideoId = "";
+    private volatile long sLandingAtMs = 0;
+    private volatile long sLandingDurationMs = 0;
+    private volatile boolean sLandingGuardEligible = false;
+    private static final java.util.Map<String, Long>
+            sPrematureAutoRescueAtMs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private static void clearPendingAdvance() {
         sPendingAdvanceIndex = -1;
         sPendingAdvanceVideoId = "";
@@ -4726,6 +4748,23 @@ public class FlutePlaybackService extends MediaSessionService {
                                 30_000L);
                         try {
                             writer.cache();
+                            // Head write ke baad content-length
+                            // metadata asal clen par pin karo —
+                            // bounded head response ka length
+                            // record ho jaye to playback 128KB
+                            // par EOF karke AUTO jump karta hai
+                            // (2026-12-27 19:57).
+                            try {
+                                String clen = Uri.parse(url)
+                                        .getQueryParameter("clen");
+                                if (clen != null) {
+                                    FluteAudioCache.pinContentLength(
+                                            getApplicationContext(),
+                                            videoId,
+                                            Long.parseLong(clen));
+                                }
+                            } catch (Throwable ignored) {
+                            }
                         } finally {
                             mainHandler.removeCallbacks(
                                     precacheDeadline);
@@ -7831,6 +7870,24 @@ public class FlutePlaybackService extends MediaSessionService {
         }
 
         @Override
+        public void onPositionDiscontinuity(
+                Player.PositionInfo oldPosition,
+                Player.PositionInfo newPosition, int reason) {
+            // User ne khud end ke paas seek kiya to agli AUTO
+            // asal end hai — premature guard eligibility band.
+            try {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK
+                        && sLandingDurationMs > 60_000L
+                        && newPosition != null
+                        && newPosition.positionMs
+                                > sLandingDurationMs - 20_000L) {
+                    sLandingGuardEligible = false;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
         public void onMediaItemTransition(@Nullable MediaItem mediaItem, int reason) {
             if (sWebEngineActive) {
                 // Placeholder/retained native item transition:
@@ -7861,6 +7918,83 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
             }
             DiagnosticsLog.log("STATE", "native transition to " + id + " reason=" + reasonName);
+            // Premature AUTO guard (2026-12-27 19:57): dekho
+            // sLanding* fields. AUTO + landing ke 15s andar +
+            // duration 60s+ = EOF asal end nahi (precache head
+            // poora gaana bana). Wahi gaana fresh link se 0 par,
+            // ek videoId par 10min me ek hi rescue.
+            {
+                long nowMs = System.currentTimeMillis();
+                int newIndex = player != null
+                        ? player.getCurrentMediaItemIndex() : -1;
+                boolean prematureAuto =
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                        && sLandingGuardEligible
+                        && sLandingIndex >= 0
+                        && !sLandingVideoId.isEmpty()
+                        && newIndex == sLandingIndex + 1
+                        && sLandingDurationMs > 60_000L
+                        && sLandingAtMs > 0
+                        && nowMs - sLandingAtMs < 15_000L;
+                if (prematureAuto) {
+                    Long lastRescue = sPrematureAutoRescueAtMs
+                            .get(sLandingVideoId);
+                    if (lastRescue == null
+                            || nowMs - lastRescue > 600_000L) {
+                        sPrematureAutoRescueAtMs.put(
+                                sLandingVideoId, nowMs);
+                        if (sPrematureAutoRescueAtMs.size() > 64) {
+                            sPrematureAutoRescueAtMs.entrySet()
+                                    .removeIf(e -> nowMs - e.getValue()
+                                            > 600_000L);
+                        }
+                        int rescueIndex = sLandingIndex;
+                        String rescueVid = sLandingVideoId;
+                        DiagnosticsLog.log("STATE",
+                                "premature AUTO roka: \"" + rescueVid
+                                + "\" sirf "
+                                + ((nowMs - sLandingAtMs) / 1000)
+                                + "s me EOF, duration="
+                                + (sLandingDurationMs / 1000)
+                                + "s — partial head evict, fresh link, wahi gaana");
+                        FluteAudioCache.evictPartialHead(
+                                getApplicationContext(), rescueVid);
+                        FluteStreamResolver.markStreamFailed(rescueVid);
+                        sLandingGuardEligible = false;
+                        if (!seekTimelineToQueueIndex(
+                                rescueIndex, +1, 0)) {
+                            playQueueEntryAt(rescueIndex, +1);
+                        }
+                        return;
+                    }
+                    DiagnosticsLog.log("STATE",
+                            "premature AUTO dusri baar \"" + sLandingVideoId
+                            + "\" — rescue budget khatam, advance jaane diya");
+                }
+                // Har asal landing note karo (placeholder nahi):
+                // agli AUTO ka premature faisla isi se hoga.
+                if (mediaItem != null && mediaItem.mediaId != null
+                        && !FluteQueueTimeline.isPlaceholderMediaId(
+                                mediaItem.mediaId)
+                        && newIndex >= 0) {
+                    long durMs = 0;
+                    synchronized (sNativeQueueLock) {
+                        if (newIndex < sNativeQueue.size()) {
+                            durMs = sNativeQueue.get(newIndex)
+                                    .optLong("durationMs", 0);
+                        }
+                    }
+                    if (durMs <= 0 && mediaItem.mediaMetadata != null
+                            && mediaItem.mediaMetadata.durationMs != null) {
+                        durMs = mediaItem.mediaMetadata.durationMs;
+                    }
+                    sLandingIndex = newIndex;
+                    sLandingVideoId = videoIdOf(mediaItem.mediaId);
+                    sLandingAtMs = nowMs;
+                    sLandingDurationMs = durMs;
+                    sLandingGuardEligible = durMs > 60_000L;
+                }
+            }
             // Data-usage ginti: asal naya gaana shuru (AUTO/
             // SEEK/REPEAT, placeholder nahi). Pehla gaana
             // PLAYLIST_CHANGED se aata hai, wo isPlaying wala
