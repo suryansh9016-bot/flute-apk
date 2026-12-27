@@ -42,9 +42,9 @@ import java.util.concurrent.TimeUnit
  * - inFlight key: ON ensure() accept par, clear success/fail/
  *   exception teeno par (finally). Reader: ensure() dedupe.
  *   Ek gaane ki do search kabhi saath nahi.
- * - attempts: ON har fail par +1, clear success par ya negative
- *   park lagne par. 3 fail ke baad negative park.
- * - negativeUntil: ON 3rd fail par (10 min, web wala TTL),
+ * - attempts: background sirf 1 attempt, fail par negative park.
+ *   Urgent is gin-ti se bahar hai.
+ * - negativeUntil: ON background fail par (10 min, web wala TTL),
  *   clear expiry par (ensure me prune) ya success par. Reader:
  *   ensure() — park ke dauraan search nahi, gaana placeholder
  *   hi rehta hai (skip behaviour purana wala, galat id nahi).
@@ -75,7 +75,11 @@ object FluteNeighbourIdNative {
         fun onFail(candidate: Candidate)
     }
 
-    private const val MAX_ATTEMPTS = 3
+    // Background lazy-match: sirf 1 attempt (2026-12-27 user
+    // confirm — 3 attempt x 3 query x songs+videos data khata
+    // tha). Fail par 10min park; gaana baari par aaye to urgent
+    // hold-match pura raasta chalata hai, skip nahi hota.
+    private const val MAX_ATTEMPTS = 1
     private const val NEGATIVE_TTL_MS = 10 * 60 * 1000L
     private const val MIN_ATTEMPT_GAP_MS = 4_000L
     private const val LEG_WAIT_MS = 6_000L
@@ -172,17 +176,20 @@ object FluteNeighbourIdNative {
                          failCb: FailCallback? = null) {
         try {
             val expectedSec = if (c.durationMs > 0) c.durationMs / 1000 else 0
-            val queries = listOf(
+            // Background: 1 query, songs leg only (neeche).
+            // Urgent (tap/land): 3 query, songs fir videos.
+            val queries = if (urgent) listOf(
                 "${c.title} ${c.artist} official audio",
                 "${c.title} ${c.artist}",
                 "${c.artist} ${c.title} audio",
-            )
+            ) else listOf("${c.title} ${c.artist}")
             var bestId = ""
             var bestScore = 0
             var bestTitle = ""
             var bestArtist = ""
             for (query in queries) {
-                val rows = searchSongsFirst(query, c, expectedSec)
+                val rows = searchSongsFirst(query, c, expectedSec,
+                    songsOnly = !urgent)
                 for (row in rows) {
                     val videoId = row.optString("videoId", "")
                     if (videoId.isEmpty()) continue
@@ -270,8 +277,11 @@ object FluteNeighbourIdNative {
      * hain), sirf order badla.
      */
     private fun searchSongsFirst(query: String, c: Candidate,
-                                 expectedSec: Long): List<JSONObject> {
+                                 expectedSec: Long,
+                                 songsOnly: Boolean = false): List<JSONObject> {
         val songs = searchOneLeg(query, videos = false)
+        // Background: videos leg kabhi nahi (2026-12-27).
+        if (songsOnly) return songs
         val hasMatch = songs.any { row ->
             val vid = row.optString("videoId", "")
             vid.isNotEmpty()
@@ -306,8 +316,9 @@ object FluteNeighbourIdNative {
         // offlineNow=false: ensure() ne pehle hi offline gate
         // laga diya hai; leg ka apna offline fast-fail yahan
         // dobara check karne ki zaroorat nahi.
-        if (videos) FluteSearchNative.searchVideos(query, false) { collect(it) }
-        else FluteSearchNative.searchSongs(query, false) { collect(it) }
+        // Lazy client alag (2026-12-27): user search supersede na ho.
+        if (videos) FluteSearchNative.searchVideosLazy(query) { collect(it) }
+        else FluteSearchNative.searchSongsLazy(query) { collect(it) }
         try {
             latch.await(LEG_WAIT_MS, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {

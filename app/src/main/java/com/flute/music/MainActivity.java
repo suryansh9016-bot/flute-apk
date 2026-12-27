@@ -1519,6 +1519,20 @@ public class MainActivity extends Activity {
             }
         }
 
+        private String lastTransitionReason = "";
+
+        @Override
+        public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+            // 2026-12-27: AUTO = gaana poora baj kar agla —
+            // web ko reason mile to taste 'finished' gine,
+            // skipped-early nahi. Metadata callback iske
+            // turant baad aata hai, wahi reason bhejta hai.
+            lastTransitionReason = reason
+                    == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ? "AUTO"
+                    : reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                    ? "SEEK" : "";
+        }
+
         @Override
         public void onMediaMetadataChanged(MediaMetadata metadata) {
             if (FlutePlaybackService.isWebEngineActive()) return;
@@ -1535,7 +1549,9 @@ public class MainActivity extends Activity {
                 int idx = mediaController != null
                         ? mediaController.getCurrentMediaItemIndex() : -1;
                 callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
-                        + vid + "', '" + inst + "', " + idx + ")");
+                        + vid + "', '" + inst + "', " + idx + ", '"
+                        + lastTransitionReason + "')");
+                lastTransitionReason = "";
             }
         }
 

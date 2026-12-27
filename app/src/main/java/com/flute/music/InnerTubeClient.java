@@ -120,7 +120,7 @@ public class InnerTubeClient {
        one slow request. Cached pool = each call runs on its own thread. */
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 8000;
-    private static final long SEARCH_DEADLINE_MS = 20000;
+    private static final long SEARCH_DEADLINE_MS = 9000; // 2026-12-27: 20s deadline 12s watchdog se bada tha — jawab hamesha timeout. 9s = ladder dono client, watchdog ke andar asal jawab/error.
     private static final long PLAYER_DEADLINE_MS = 25000;
     // Native-bacha batch: web similar timeout is 9s and native
     // iTunes enrich races 2s after radio, so radio itself must

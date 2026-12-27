@@ -283,6 +283,12 @@ object FluteStreamResolver {
     @JvmStatic
     fun markStreamFailed(videoId: String?, failedClass: String?): String {
         if (videoId.isNullOrEmpty()) return ""
+        // 403 fresh guarantee (2026-12-27 confirm): format class
+        // pehchan me na aaye tab bhi URL + NewPipe page cache
+        // girao — warna retry cache-hit wahi mare URL deta tha.
+        // Dead-mark sirf pehchane format par, cache-girana hamesha.
+        Cache.invalidate(videoId)
+        NewPipeFallback.invalidateInfoCache(videoId)
         val cls = if (failedClass.isNullOrEmpty()) lastChosen[videoId] ?: return ""
                   else failedClass
         if (cls != FORMAT_OPUS && cls != FORMAT_M4A) return ""
@@ -299,7 +305,8 @@ object FluteStreamResolver {
         }
         failedUntil[failedKey(videoId, cls)] =
             System.currentTimeMillis() + FAILED_FORMAT_MS
-        Cache.invalidate(videoId)
+        // Cache upar hi gir chuka hai (Drifter trap + class-
+        // unknown raasta dono).
         DiagnosticsLog.log("ENGINE",
             "format health: $cls failed for \"$videoId\" — alternate first for 30m (per-video only)")
         return cls

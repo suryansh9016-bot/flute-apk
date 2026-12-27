@@ -106,6 +106,18 @@ final class FluteSearchNative {
             new InnerTubeClient();
     private static final InnerTubeClient ARTIST_CLIENT =
             new InnerTubeClient();
+    // Lazy-match alag client (2026-12-27): pehle neighbour
+    // lazy-match user search wale SONGS/VIDEOS client par
+    // chalta tha — uska searchGen badh kar user search ka
+    // callback supersede kar deta tha, jawab kabhi aata hi
+    // nahi, 12s watchdog timeout. Alag generation = user
+    // search priority, lazy peeche apna kaam kare.
+    private static final InnerTubeClient LAZY_SONGS_CLIENT =
+            new InnerTubeClient();
+    private static final InnerTubeClient LAZY_VIDEOS_CLIENT =
+            new InnerTubeClient();
+    static final String LAZY_SONGS = "lazy-songs";
+    static final String LAZY_VIDEOS = "lazy-videos";
 
     /** Answer-timeout watchdog; one daemon thread is enough —
      *  tasks are tiny (drain + deliver an error payload). */
@@ -162,6 +174,14 @@ final class FluteSearchNative {
     static void searchVideos(String query, boolean offlineNow,
                              Callback cb) {
         request(VIDEOS, query, offlineNow, cb);
+    }
+
+    static void searchSongsLazy(String query, Callback cb) {
+        request(LAZY_SONGS, query, false, cb);
+    }
+
+    static void searchVideosLazy(String query, Callback cb) {
+        request(LAZY_VIDEOS, query, false, cb);
     }
 
     static void searchArtists(String query, boolean offlineNow,
@@ -295,6 +315,23 @@ final class FluteSearchNative {
     private static void startInnerTubeFetch(String kind, String query,
                                             FetchDone done) {
         switch (kind) {
+            case LAZY_SONGS:
+                LAZY_SONGS_CLIENT.search(query, (tracks, clientUsed, error) ->
+                        done.onDone(tracksPayload(tracks, clientUsed,
+                                        error),
+                                tracks == null || tracks.isEmpty(),
+                                error != null && !error.isEmpty()));
+                break;
+            case LAZY_VIDEOS:
+                LAZY_VIDEOS_CLIENT.searchVideos(query,
+                        (tracks, clientUsed, error) ->
+                                done.onDone(tracksPayload(tracks,
+                                                clientUsed, error),
+                                        tracks == null
+                                                || tracks.isEmpty(),
+                                        error != null
+                                                && !error.isEmpty()));
+                break;
             case SONGS:
                 SONGS_CLIENT.search(query, (tracks, clientUsed, error) ->
                         done.onDone(tracksPayload(tracks, clientUsed,

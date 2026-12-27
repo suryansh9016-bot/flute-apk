@@ -65,6 +65,15 @@ final class NewPipeFallback {
 
     private NewPipeFallback() {}
 
+    /** 403 trap fix (2026-12-27 Drifter): cached page ke dono
+     *  format 403 de chuke hon to retry cache-hit wahi mare
+     *  URL deta tha — terminal loop. Stream-failed par page
+     *  cache girao, agli extraction fresh page layegi. */
+    static void invalidateInfoCache(String videoId) {
+        if (videoId == null || videoId.isEmpty()) return;
+        synchronized (INFO_CACHE) { INFO_CACHE.remove(videoId); }
+    }
+
     /** Disconnect active NewPipe downloader sockets for a superseded song. */
     static void cancel(String videoId) {
         if (videoId == null || videoId.isEmpty()) return;
@@ -153,7 +162,9 @@ final class NewPipeFallback {
             StreamInfo info = null;
             synchronized (INFO_CACHE) {
                 Object[] c = INFO_CACHE.get(videoId);
-                if (c != null && System.currentTimeMillis() - (Long) c[1] < 5 * 60_000L
+                boolean bothDead = FluteStreamResolver.isFormatDeadForVideo(videoId, "opus")
+                        && FluteStreamResolver.isFormatDeadForVideo(videoId, "m4a");
+                if (c != null && !bothDead && System.currentTimeMillis() - (Long) c[1] < 5 * 60_000L
                         && (Integer) c[2] < 3) {
                     c[2] = (Integer) c[2] + 1;
                     info = (StreamInfo) c[0];

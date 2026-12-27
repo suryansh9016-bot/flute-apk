@@ -8011,7 +8011,8 @@ public class FlutePlaybackService extends MediaSessionService {
                         int idx = player != null
                                 ? player.getCurrentMediaItemIndex() : -1;
                         a.callJs("window.__fluteNativeTrackChanged && window.__fluteNativeTrackChanged('"
-                                + vid + "', '" + inst + "', " + idx + ")");
+                                + vid + "', '" + inst + "', " + idx + ", '"
+                                + reasonName + "')");
                     } else {
                         DiagnosticsLog.log("STATE", "native transition backstop skipped — no activity");
                     }
