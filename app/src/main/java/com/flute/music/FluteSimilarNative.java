@@ -98,7 +98,7 @@ final class FluteSimilarNative {
     private static final int RADIO_CACHE_MAX = 32;
     private static final int MAX_WAITERS_PER_SEED = 32;
 
-    private static final int ENRICH_CAP = 12; // web enrichRadioTracks cap
+    private static final int ENRICH_CAP = 3; // GPT audit: 12 iTunes enrich/radio data waste, top3 hi
     // Radio deadline 6.5s + this 2s race = 8.5s < web 9s timeout.
     private static final long ENRICH_RACE_MS = 2000L;
     private static final long ENRICH_TTL_MS = 30L * 60L * 1000L;
@@ -688,6 +688,7 @@ final class FluteSimilarNative {
             conn.setConnectTimeout(ITUNES_CONNECT_MS);
             conn.setReadTimeout(ITUNES_READ_MS);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Accept-Encoding", "gzip");
             // WebView-class UA: the web leg reaches iTunes from the
             // WebView with this shape; a bare Dalvik UA is the one
             // most likely to be rate-limit-rejected. Unverified on
@@ -707,9 +708,10 @@ final class FluteSimilarNative {
             if (code != 200) {
                 throw new Exception("iTunes HTTP " + code);
             }
-            String body = readCapped(conn.getInputStream());
-            FluteDataUsage.noteSearchHomeBytes(
-                    body.getBytes(StandardCharsets.UTF_8).length);
+            long[] wire = new long[1];
+            String body = readCappedWire(conn,
+                    conn.getInputStream(), wire);
+            FluteDataUsage.noteSearchHomeBytes(wire[0]);
             JSONArray results =
                     new JSONObject(body).optJSONArray("results");
             if (results == null) return null;
@@ -757,10 +759,13 @@ final class FluteSimilarNative {
         }
     }
 
-    private static String readCapped(InputStream in) throws Exception {
+    private static String readCappedWire(HttpURLConnection conn,
+            InputStream in, long[] wireOut) throws Exception {
+        FluteDataUsage.WireReader wire =
+                FluteDataUsage.openWire(conn, in);
         StringBuilder sb = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                new InputStreamReader(wire.stream, StandardCharsets.UTF_8))) {
             char[] buf = new char[8192];
             int n;
             while ((n = reader.read(buf)) != -1) {
@@ -770,6 +775,7 @@ final class FluteSimilarNative {
                 }
             }
         }
+        if (wireOut != null) wireOut[0] = wire.wireBytes();
         return sb.toString();
     }
 

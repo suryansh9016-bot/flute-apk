@@ -55,6 +55,7 @@ final class FluteNotificationIcon {
     // ON: first largeIcon() call. Clear: never (process lifetime,
     // ~0.7MB). Reader: every notification builder below.
     private static volatile Bitmap cachedLargeIcon;
+    private static volatile Bitmap cachedBigPictureLogo;
     private static volatile Bitmap cachedCoverPlaceholder;
     private static volatile boolean decodeFailedLogged;
 
@@ -126,6 +127,70 @@ final class FluteNotificationIcon {
         return bmp;
     }
 
+    /** Original Flute note logo for the expanded engagement
+     *  notification (2026-12-29, user pointed at
+     *  flute-logo-current.png: "Ye wala"). Drawn from shapes
+     *  because binary art cannot ride the UTF-8 snapshot push.
+     *  The canvas is deliberately WIDE (1024x512, the shape
+     *  Android's BigPicture area crops to) with the whole note
+     *  inside the central height and black space at the sides,
+     *  so nothing is cut at the top or bottom — the previous
+     *  square bold-circle art lost its top and bottom there.
+     *  ON: first call. Clear: memory trim. Reader:
+     *  EngagementNotifications BigPicture fallback (no cover). */
+    static Bitmap bigPictureLogo() {
+        Bitmap cached = cachedBigPictureLogo;
+        if (cached != null) return cached;
+        int w = 1024;
+        int h = 512;
+        Bitmap bmp = Bitmap.createBitmap(w, h,
+                Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        canvas.drawColor(0xFF000000);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xFFFFFFFF);
+        // Note geometry mirrors the original logo: two stems,
+        // a beam sloping down to the right, two oval heads.
+        // Whole mark spans y 56..456 of 512 — fully inside.
+        float leftStemX = w * 0.452f;
+        float rightStemX = w * 0.588f;
+        float stemW = w * 0.030f;
+        float beamTopLeft = h * 0.110f;
+        float beamTopRight = h * 0.195f;
+        float beamH = h * 0.135f;
+        float leftHeadCx = w * 0.425f;
+        float rightHeadCx = w * 0.562f;
+        float leftHeadCy = h * 0.790f;
+        float rightHeadCy = h * 0.835f;
+        float headRx = w * 0.068f;
+        float headRy = h * 0.090f;
+        // Stems first, heads and beam over their ends.
+        canvas.drawRect(leftStemX, beamTopLeft,
+                leftStemX + stemW, leftHeadCy, paint);
+        canvas.drawRect(rightStemX, beamTopRight,
+                rightStemX + stemW, rightHeadCy, paint);
+        android.graphics.Path beam = new android.graphics.Path();
+        beam.moveTo(leftStemX, beamTopLeft);
+        beam.lineTo(rightStemX + stemW, beamTopRight);
+        beam.lineTo(rightStemX + stemW, beamTopRight + beamH);
+        beam.lineTo(leftStemX, beamTopLeft + beamH);
+        beam.close();
+        canvas.drawPath(beam, paint);
+        canvas.save();
+        canvas.rotate(-16f, leftHeadCx, leftHeadCy);
+        canvas.drawOval(leftHeadCx - headRx, leftHeadCy - headRy,
+                leftHeadCx + headRx, leftHeadCy + headRy, paint);
+        canvas.restore();
+        canvas.save();
+        canvas.rotate(-16f, rightHeadCx, rightHeadCy);
+        canvas.drawOval(rightHeadCx - headRx, rightHeadCy - headRy,
+                rightHeadCx + headRx, rightHeadCy + headRy, paint);
+        canvas.restore();
+        cachedBigPictureLogo = bmp;
+        return bmp;
+    }
+
     /** No-cover face for the media card: plain dark tile, grey
      *  music note drawn from shapes (no logo, no bansuri, no
      *  feather). Explicit bitmap, never null — a null large icon
@@ -188,6 +253,7 @@ final class FluteNotificationIcon {
      *  photo rakhta hai, gaana/card design chhua nahi. */
     static void dropCachedBitmapsForTrim() {
         cachedLargeIcon = null;
+        cachedBigPictureLogo = null;
         cachedCoverPlaceholder = null;
     }
 

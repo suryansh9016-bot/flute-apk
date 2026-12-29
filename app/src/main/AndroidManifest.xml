@@ -81,6 +81,24 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <!-- External link (2026-12-29): YouTube / Spotify link
+                 khule to Flute option aaye, gaana/playlist yahin
+                 chale. BROWSABLE zaroori hai browser link ke liye. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/watch" />
+                <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/shorts/" />
+                <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/live/" />
+                <data android:scheme="https" android:host="m.youtube.com" android:pathPrefix="/watch" />
+                <data android:scheme="https" android:host="music.youtube.com" android:pathPrefix="/watch" />
+                <data android:scheme="https" android:host="youtu.be" />
+                <data android:scheme="https" android:host="open.spotify.com" android:pathPrefix="/track/" />
+                <data android:scheme="https" android:host="open.spotify.com" android:pathPrefix="/playlist/" />
+                <data android:scheme="https" android:host="open.spotify.com" android:pathPrefix="/album/" />
+                <data android:scheme="spotify" />
+            </intent-filter>
             <!-- v1.7: "Open with Flute" for exported Spotify .csv files.
                  Some file managers report text/csv, others
                  text/comma-separated-values, some nothing at all — the

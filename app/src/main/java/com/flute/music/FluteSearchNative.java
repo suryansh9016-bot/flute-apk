@@ -97,7 +97,7 @@ final class FluteSearchNative {
     private static final int MAX_WAITERS_PER_KEY = 16;
     private static final int MAX_QUERY_CHARS = 200;
     /** Web native-leg timeout is 15 s; answer inside it. */
-    private static final long ANSWER_TIMEOUT_MS = 12_000L;
+    private static final long ANSWER_TIMEOUT_MS = 10_000L; // deadline 9s + 1s, web 9s ke aas-paas
 
     // One client per generation family (see class comment #1).
     private static final InnerTubeClient SONGS_CLIENT =

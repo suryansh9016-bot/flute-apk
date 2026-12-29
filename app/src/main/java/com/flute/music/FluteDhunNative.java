@@ -365,10 +365,11 @@ final class FluteDhunNative {
 
     // ================= dhunTuning.ts helpers =================
 
+    // Web parity + user rule: slowed/sped/reverb/nightcore
+    // alag gaane, identity se kabhi strip nahi. Sirf
+    // official/lyrics jaise upload label strip.
     private static final String VARIANT_TAG =
-        "(?:super" + WS + "+slowed|slowed(?:" + WS + "*\\+" + WS
-        + "*reverb)?|sped" + WS + "+up|speed" + WS + "+up|reverb|nightcore"
-        + "|daycore|official(?:" + WS + "+(?:music" + WS
+        "(?:official(?:" + WS + "+(?:music" + WS
         + "+)?(?:video|audio))?|lyrics?|visualizer|audio|video"
         + "|remaster(?:ed)?|topic)";
     private static final Pattern BRACKET_VARIANT = Pattern.compile(
@@ -379,9 +380,8 @@ final class FluteDhunNative {
     private static final Pattern OFFICIAL_TAG = Pattern.compile(
         "\\bofficial" + WS + "+(?:music" + WS + "+)?(?:video|audio)\\b");
 
-    /** baseTitleKey: slowed/sped/reverb/official decorations
-     *  stripped so versions of one song share an identity. The
-     *  songs themselves are never filtered — dedupe only. */
+    /** baseTitleKey: sirf official/lyrics upload label strip.
+     *  Slowed/sped/reverb variant identity me rehte hain. */
     static String baseTitleKey(String title) {
         String cleaned = (title == null ? "" : title)
             .toLowerCase(Locale.ROOT);
@@ -392,8 +392,12 @@ final class FluteDhunNative {
     }
 
     static String songBaseKey(String title, String artist) {
-        String base = baseTitleKey(title);
-        return base.isEmpty() ? "" : base + "::" + tuningArtistKey(artist);
+        // User rule: slowed/sped-up/reverb alag gaane — exact
+        // variant identity, sirf official decoration same.
+        String exact = normArtistName(OFFICIAL_TAG.matcher(
+            (title == null ? "" : title).toLowerCase(Locale.ROOT))
+            .replaceAll(" "));
+        return exact.isEmpty() ? "" : exact + "::" + tuningArtistKey(artist);
     }
 
     private static final Pattern NON_MUSIC_RE = Pattern.compile(
@@ -765,7 +769,7 @@ final class FluteDhunNative {
         for (T t : pool) {
             if (out.size() >= room) break;
             if (!creditedArtistKeys(t.artist).contains(want)) continue;
-            String base = baseTitleKey(t.title);
+            String base = baseTitleKey(t.title); // official strip, variant alag gaana
             if (!base.isEmpty() && seenBase.contains(base)) continue;
             if (!t.id.isEmpty() && seenId.contains(t.id)) continue;
             if (!t.youtubeId.isEmpty() && seenVideo.contains(t.youtubeId)) continue;

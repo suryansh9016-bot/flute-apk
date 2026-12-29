@@ -380,6 +380,29 @@ final class NewPipeFallback {
                 conn.setRequestMethod(method);
                 conn.setRequestProperty("User-Agent", USER_AGENT);
                 conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+                // Sachha hisaab (2026-12-28): khud gzip mango,
+                // body openWire kholega, counter wire bytes
+                // lega — decompressed page 500KB ginne se
+                // extraction breakdown kul se upar jata tha.
+                // Request ka apna Accept-Encoding ho to wahi
+                // jeetega (neeche headers loop overwrite karega
+                // nahi — addRequestProperty jodta hai, isliye
+                // sirf tab lagao jab request me na ho).
+                boolean reqHasEncoding = false;
+                try {
+                    Map<String, List<String>> rh = request.headers();
+                    if (rh != null) {
+                        for (String k : rh.keySet()) {
+                            if (k != null && k.equalsIgnoreCase(
+                                    "Accept-Encoding")) {
+                                reqHasEncoding = true;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                if (!reqHasEncoding) {
+                    conn.setRequestProperty("Accept-Encoding", "gzip");
+                }
                 Map<String, List<String>> headers = request.headers();
                 if (headers != null) {
                     for (Map.Entry<String, List<String>> e : headers.entrySet()) {
@@ -406,9 +429,9 @@ final class NewPipeFallback {
                     if (overall != null) {
                         readDeadline = Math.min(readDeadline, overall);
                     }
-                    body = readAll(in, readDeadline);
-                    long bodyBytes = body.getBytes(
-                            StandardCharsets.UTF_8).length;
+                    long[] wire = new long[1];
+                    body = readAllWire(conn, in, readDeadline, wire);
+                    long bodyBytes = wire[0];
                     FluteDataUsage.noteExtractionNewPipeRequest(bodyBytes);
                     try {
                         long[] st = JOB_STATS.get();
@@ -450,13 +473,17 @@ final class NewPipeFallback {
             }
         }
 
-        private static String readAll(InputStream in, long deadlineMs) throws IOException {
+        private static String readAllWire(HttpURLConnection conn,
+                InputStream in, long deadlineMs, long[] wireOut)
+                throws IOException {
+            FluteDataUsage.WireReader wire =
+                    FluteDataUsage.openWire(conn, in);
             StringBuilder sb = new StringBuilder();
             char[] buf = new char[8192];
             // try-with-resources closes the stream: required for
             // the keep-alive pool to reuse the socket.
             try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    new InputStreamReader(wire.stream, StandardCharsets.UTF_8))) {
                 int n;
                 while ((n = r.read(buf)) != -1) {
                     if (Thread.currentThread().isInterrupted()) {
@@ -470,6 +497,7 @@ final class NewPipeFallback {
                     }
                 }
             }
+            if (wireOut != null) wireOut[0] = wire.wireBytes();
             return sb.toString();
         }
     }

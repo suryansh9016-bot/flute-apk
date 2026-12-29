@@ -819,7 +819,7 @@ object FluteStreamResolver {
                 var waitMs = waitDeadline - System.currentTimeMillis()
                 if (waitMs <= 0) break
                 if (!newPipeStarted) {
-                    val untilGrace = 700L
+                    val untilGrace = 1400L // GPT audit: InnerTube 900-1400ms jeet par NewPipe page waste na ho; fail par turant start waisa hi
                         - (System.currentTimeMillis() - started)
                     if (untilGrace <= 0) {
                         startNewPipe()

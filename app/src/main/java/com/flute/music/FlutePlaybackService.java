@@ -272,11 +272,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 // WebView is alive its own interval stops the
                 // iframe within a second, if it is dead the audio
                 // is already gone with it.
+                setUserPaused(true, "sleep timer web");
                 setWebEnginePlaying(false, true);
                 return;
             }
             cancelPendingLoad("sleep timer");
-            clearRecoveryIntent("sleep timer");
+            setUserPaused(true, "sleep timer");
             if (player != null) player.pause();
             syncWifiLock("sleep timer");
             persistPlaybackIntentFromPlayer();
@@ -541,14 +542,20 @@ public class FlutePlaybackService extends MediaSessionService {
             boolean retryInFlight = !sErrorRetryInFlightMediaId.isEmpty()
                     && sErrorRetryStartedAtMs > 0
                     && nowMs - sErrorRetryStartedAtMs < 60_000L;
-            boolean desired = isWebEnginePlaying()
+            // User-pause latch ON = lock turant chhute
+            // (2026-12-28 log: pause ke baad pending-advance
+            // flag WifiLock 86s tak rakhe raha — battery/radio
+            // bina wajah jaga). Advance/retry landing latch
+            // par pehle se gated hai, lock rakhne ka kaam nahi.
+            boolean desired = !sUserPaused
+                    && (isWebEnginePlaying()
                     || advanceInFlight
                     || retryInFlight
                     || (player != null && player.getPlayWhenReady()
                             && (player.getPlaybackState()
                                     == Player.STATE_READY
                                 || player.getPlaybackState()
-                                    == Player.STATE_BUFFERING));
+                                    == Player.STATE_BUFFERING)));
             if (desired == wifiLockDesired
                     && (!desired
                         || (wifiLock != null && wifiLock.isHeld()))) {
@@ -1265,13 +1272,14 @@ public class FlutePlaybackService extends MediaSessionService {
         try {
             if (player == null || player.getCurrentMediaItem() == null) return;
             int state = player.getPlaybackState();
-            boolean wasPlaying = (player.getPlayWhenReady()
+            boolean wasPlaying = !sUserPaused
+                    && ((player.getPlayWhenReady()
                     && state != Player.STATE_ENDED
                     && state != Player.STATE_IDLE)
                     // Error/IDLE pal me kill ho to bhi sach
                     // was-playing hai — restart wahi se resume.
                     || recoveryIntentActiveFor(
-                            player.getCurrentMediaItem().mediaId);
+                            player.getCurrentMediaItem().mediaId));
             long position = state == Player.STATE_ENDED
                     ? 0 : player.getCurrentPosition();
             persistPlaybackIntent(sNativePlaying, wasPlaying, position);
@@ -1428,6 +1436,7 @@ public class FlutePlaybackService extends MediaSessionService {
             try {
                 if (sInstance != FlutePlaybackService.this) return;
                 playing = player != null && player.isPlaying();
+                checkPausedCardExpiry("heartbeat");
                 if (playing) persistPlaybackIntentFromPlayer();
                 syncWifiLock("heartbeat");
                 runCardWatchdog();
@@ -1672,7 +1681,25 @@ public class FlutePlaybackService extends MediaSessionService {
                 idx = found;
             }
             if (idx < 0) return false;
-            boolean wasPlaying = getSharedPreferences(
+            sUserPaused = persistedUserPaused();
+            if (sUserPaused) {
+                long expiry = getSharedPreferences(
+                        NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                        .getLong(KEY_PAUSED_CARD_EXPIRY_MS, 0L);
+                if (expiry > 0
+                        && System.currentTimeMillis() >= expiry) {
+                    DiagnosticsLog.log("NOTIF",
+                            "restart restore roka — paused card expiry nikal gayi");
+                    NotificationManager nm = getSystemService(
+                            NotificationManager.class);
+                    if (nm != null) nm.cancel(
+                            DefaultMediaNotificationProvider
+                                    .DEFAULT_NOTIFICATION_ID);
+                    return false;
+                }
+            }
+            boolean wasPlaying = !sUserPaused
+                    && getSharedPreferences(
                     NATIVE_QUEUE_PREFS, MODE_PRIVATE)
                     .getBoolean(KEY_WAS_PLAYING, false);
             long positionMs = persistedPositionMs();
@@ -1821,6 +1848,106 @@ public class FlutePlaybackService extends MediaSessionService {
     private static volatile long sRecoveryUntilMs = 0;
     private static volatile int sRecoveryReasserts = 0;
     private static final long RECOVERY_INTENT_MS = 90_000;
+    /** User-pause latch (2026-12-28, pocket me khud baja):
+     *  user ne pause kiya = pakka pause, koi auto raasta
+     *  (recovery watchdog, 2004 retry landing, network-park
+     *  resume, refill recovery, queue sync, restart restore,
+     *  focus regain) khud play nahi karega. ON: har user pause
+     *  surface (ACTION_PAUSE/STOP, toggle pause, session
+     *  COMMAND_PAUSE/STOP, SessionPlayer.pause, sleep timer,
+     *  headphone noisy). OFF: sirf explicit play (ACTION_PLAY/
+     *  RESUME, toggle play, SessionPlayer.play, Next/Prev tap,
+     *  engage tap = ACTION_PLAY). Persisted KEY_USER_PAUSED
+     *  taaki kill/restart bhi paused restore kare. Readers:
+     *  armRecoveryIntent, watchdog, retry landings, park
+     *  resume, refill recovery, ENDED repeat, applyTimeline,
+     *  persist/restore intent, shake, premature rescue. */
+    private static volatile boolean sUserPaused = false;
+    private static final String KEY_USER_PAUSED = "user_paused";
+    private static final String KEY_PAUSED_CARD_EXPIRY_MS = "paused_card_expiry_ms";
+    // 2026-12-29: paused stale card hamesha upar nahi rahega
+    // (screenshot: "addiction Slowed 1 hour ago alerting").
+    // User-pause ke 10min baad bhi paused ho to card cancel +
+    // service band; queue/latch persisted hai, app kholkar
+    // explicit play se hi wapas ayega, khud nahi bajega.
+    // ON: setUserPaused(true) schedule, OFF: explicit play
+    // (setUserPaused false) cancel. Ek hi runnable, loop nahi.
+    private final Runnable stalePausedCardRunnable = () -> {
+        try {
+            if (!sUserPaused) return;
+            // GPT check2: latch ON hote hue gaana khud baj raha
+            // ho to cleanup return nahi karega — pehle pause
+            // enforce, fir card cancel (khud-bajna + stale card
+            // dono band).
+            if (player != null && player.getPlayWhenReady()) {
+                DiagnosticsLog.log("NOTIF",
+                        "paused stale card: latch ON par playWhenReady — pause enforce");
+                try { player.pause(); } catch (Throwable ignored) {}
+            }
+            DiagnosticsLog.log("NOTIF",
+                    "paused stale card 10min — card cancel, service band");
+            cancelPausedForegroundHold();
+            persistPlaybackIntent(false, false, 0);
+            sNativePlaying = false;
+            try { stopForeground(true); } catch (Throwable ignored) {}
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(
+                    DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID);
+            try { getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                    .edit().remove(KEY_PAUSED_CARD_EXPIRY_MS).apply();
+            } catch (Throwable ignored) {}
+            stopSelf();
+        } catch (Throwable ignored) {}
+    };
+    private void setUserPaused(boolean paused, String why) {
+        if (sUserPaused != paused) DiagnosticsLog.log("STATE",
+                "user-pause latch " + (paused ? "ON" : "OFF")
+                + " (" + why + ")");
+        sUserPaused = paused;
+        try { getSharedPreferences(NATIVE_QUEUE_PREFS, MODE_PRIVATE)
+                .edit().putBoolean(KEY_USER_PAUSED, paused)
+                .putLong(KEY_PAUSED_CARD_EXPIRY_MS,
+                        paused ? System.currentTimeMillis()
+                                + 10 * 60 * 1000L : 0L)
+                .apply();
+        } catch (Throwable ignored) {}
+        if (paused) {
+            clearRecoveryIntent("user pause: " + why);
+            parkedForNetwork = false;
+            parkedWasPlaying = false;
+            mainHandler.removeCallbacks(stalePausedCardRunnable);
+            mainHandler.postDelayed(stalePausedCardRunnable, 10 * 60 * 1000L);
+        } else {
+            mainHandler.removeCallbacks(stalePausedCardRunnable);
+        }
+        // WifiLock latch ke saath turant sync: pause par
+        // chhute (pending flag 86s na rakhe), explicit play
+        // par buffering se pehle wapas lage.
+        syncWifiLock("user-pause latch " + (paused ? "ON" : "OFF"));
+    }
+    private boolean persistedUserPaused() {
+        try { return getSharedPreferences(NATIVE_QUEUE_PREFS,
+                MODE_PRIVATE).getBoolean(KEY_USER_PAUSED, false);
+        } catch (Throwable ignored) { return sUserPaused; }
+    }
+    /** GPT check2: paused-card expiry persistent hai — process
+     *  kill ho jaye to Handler runnable mar jata tha, card
+     *  hamesha reh sakta tha. Heartbeat + restart-restore par
+     *  timestamp check: expiry nikal gayi aur latch ON hai to
+     *  wahi stale cleanup chalao. Expiry 0 = purana build /
+     *  explicit play, kuch nahi. */
+    private void checkPausedCardExpiry(String why) {
+        try {
+            if (!sUserPaused) return;
+            long expiry = getSharedPreferences(NATIVE_QUEUE_PREFS,
+                    MODE_PRIVATE).getLong(KEY_PAUSED_CARD_EXPIRY_MS, 0L);
+            if (expiry > 0 && System.currentTimeMillis() >= expiry) {
+                DiagnosticsLog.log("NOTIF",
+                        "paused card expiry nikal gayi (" + why + ")");
+                stalePausedCardRunnable.run();
+            }
+        } catch (Throwable ignored) {}
+    }
     private static final int MAX_RECOVERY_REASSERTS = 6;
     /** Play-landing generation: har asal play landing (ACTION_PLAY,
      *  advance landing, timeline seek) bump. pauseForExplicitPlay /
@@ -1902,6 +2029,12 @@ public class FlutePlaybackService extends MediaSessionService {
     /** Recovery intent ON + watchdog arm. Main thread. */
     private void armRecoveryIntent(String mediaId, long posMs,
                                    String why) {
+        if (sUserPaused) {
+            DiagnosticsLog.log("RECONNECT",
+                    "recovery intent roka — user pause latch ON ("
+                    + why + ")");
+            return;
+        }
         if (mediaId == null || mediaId.isEmpty()) return;
         boolean fresh = !mediaId.equals(sRecoveryMediaId)
                 || System.currentTimeMillis() >= sRecoveryUntilMs;
@@ -1939,6 +2072,10 @@ public class FlutePlaybackService extends MediaSessionService {
     private final Runnable recoveryWatchdogRunnable = new Runnable() {
         @Override public void run() {
             try {
+                if (sUserPaused) {
+                    clearRecoveryIntent("user pause latch");
+                    return;
+                }
                 if (sInstance != FlutePlaybackService.this
                         || sWebEngineActive || player == null
                         || sRecoveryMediaId.isEmpty()) return;
@@ -2157,7 +2294,7 @@ public class FlutePlaybackService extends MediaSessionService {
                             mainHandler.post(() -> {
                                 // Sirf bajte gaane par Next; paused
                                 // par jeb ka shake gaana shuru na kare.
-                                if (player != null
+                                if (!sUserPaused && player != null
                                         && player.getPlayWhenReady()
                                         && player.isPlaying()) {
                                     DiagnosticsLog.log("ENGINE",
@@ -4181,6 +4318,27 @@ public class FlutePlaybackService extends MediaSessionService {
         // hijack the advance, even back to the same mediaId).
         cancelErrorRetry(step > 0 ? "advance next" : "advance prev");
         noteExplicitPlaySuperseded(step > 0 ? "next" : "prev");
+        // GPT check2: manually selected id-less entry skip nahi
+        // hoga — exact wahi entry urgent match, wahi index.
+        // (findPlayableIndexLocked use chhodkar agla baja deta
+        // tha, tap galat gaane par jata tha.)
+        try {
+            boolean idLess;
+            int skipTarget;
+            synchronized (sNativeQueueLock) {
+                JSONObject e = (targetIndex >= 0
+                        && targetIndex < sNativeQueue.size())
+                        ? sNativeQueue.get(targetIndex) : null;
+                idLess = e != null
+                        && e.optString("videoId", "").isEmpty()
+                        && !e.optString("title", "").trim().isEmpty();
+                skipTarget = findPlayableIndexLocked(
+                        targetIndex + (step < 0 ? -1 : 1),
+                        step < 0 ? -1 : 1);
+            }
+            if (idLess && holdPlaceholderAndMatch(
+                    targetIndex, skipTarget)) return;
+        } catch (Throwable ignored) {}
         // Timeline: timeline seek (resolver loads just-in-time).
         if (seekTimelineToQueueIndex(targetIndex, step, 0)) return;
         // Timeline seek failed (queue not synced): silence old song
@@ -4193,6 +4351,15 @@ public class FlutePlaybackService extends MediaSessionService {
     private void playQueueEntryAt(final int targetIndex, final int step,
                                   final int skipsLeft,
                                   final long startPositionMs) {
+        // User pause latch: auto advance/terminal/refill landing
+        // khud nahi bajayegi. Explicit tap/play pehle latch
+        // kholta hai (Next/Prev/toggle/ACTION_PLAY/RESUME).
+        if (sUserPaused) {
+            DiagnosticsLog.log("NOTIF",
+                    "queue play roka — user pause latch ON index="
+                    + targetIndex);
+            return;
+        }
         // A queue play (advance / terminal skip / toggle reload /
         // restore) supersedes any 2004 retry still extracting.
         cancelErrorRetry("queue play");
@@ -5164,6 +5331,12 @@ public class FlutePlaybackService extends MediaSessionService {
                 }
                 return;
             }
+            if (sUserPaused) {
+                DiagnosticsLog.log("ENGINE",
+                        "advance landing roka — user pause latch ON");
+                clearPendingAdvance();
+                return;
+            }
             if (result == null || result.url == null || result.url.isEmpty()) {
                 DiagnosticsLog.log("ENGINE", "native advance FAILED for \"" + videoId
                         + "\" (" + (result == null || result.error == null
@@ -5705,9 +5878,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     && plan.action != FluteQueueTimeline.PlanAction.REBUILD) {
                 player.seekTo(targetPointer, seekPositionMs);
             }
-            if (startPlaying || (wasPlayWhenReady
+            if (!sUserPaused && (startPlaying || (wasPlayWhenReady
                     && plan.action
-                            == FluteQueueTimeline.PlanAction.REBUILD)) {
+                            == FluteQueueTimeline.PlanAction.REBUILD))) {
                 player.play();
             }
             updateCustomLayout(startPlaying || wasPlayWhenReady);
@@ -6208,11 +6381,14 @@ public class FlutePlaybackService extends MediaSessionService {
                     return false;
                 }
                 JSONObject entry = sNativeQueue.get(queueIndex);
-                if (entry == null || entry.optString("videoId", "").isEmpty()) {
+                if (entry == null) {
                     DiagnosticsLog.log("ENGINE", "native bridge advance miss: empty queue entry "
                             + queueIndex);
                     return false;
                 }
+                // GPT audit: id-less selected entry reject hota tha
+                // — advanceToQueueIndex placeholder hold+urgent
+                // match karta hai, wahi raasta do.
                 String actualInstance = entry.optString("instanceId", "");
                 if (instanceId != null && !instanceId.isEmpty()
                         && !instanceId.equals(actualInstance)) {
@@ -6225,6 +6401,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // FluteStreamResolver/Media3 inside the native service if the
             // target is not already buffered; no JS resolve-and-play fallback
             // is needed merely because the timeline item is a placeholder.
+            s.setUserPaused(false, "web bridge advance explicit");
             s.advanceToQueueIndex(queueIndex, step < 0 ? -1 : +1);
             return true;
         } catch (Throwable t) {
@@ -6660,8 +6837,8 @@ public class FlutePlaybackService extends MediaSessionService {
                 // card, headset stop) pauses; it does not end the
                 // session. Deny the command so ExoPlayer never
                 // reaches STATE_IDLE with an empty timeline.
+                setUserPaused(true, "session stop");
                 cancelPendingLoad("session stop -> pause");
-                clearRecoveryIntent("session stop");
                 if (player != null) player.pause();
                 persistPlaybackIntentFromPlayer();
                 // A swipe-dismiss while already paused fires no
@@ -6751,7 +6928,11 @@ public class FlutePlaybackService extends MediaSessionService {
                         } else if (sRepeatAll && wrapRepeatAll()) {
                             DiagnosticsLog.log("NOTIF", "session next — refill unavailable, repeat-all wrap");
                         } else {
-                            DiagnosticsLog.log("NOTIF", "session next — end of native queue, doing nothing");
+                            // GPT audit: explicit Next dead click na
+                            // lage — refill na mile to wahi gaana
+                            // restart, asar dikhe, purity waisi hi.
+                            DiagnosticsLog.log("NOTIF", "session next — queue end, refill nahi, wahi gaana restart");
+                            restartCurrentForRepeat("session next queue end");
                         }
                         return SessionResult.RESULT_ERROR_NOT_SUPPORTED;
                     }
@@ -7003,6 +7184,7 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void play() {
+            setUserPaused(false, "session player play explicit");
             if (sWebEngineActive) {
                 if (!sWebEnginePlaying) routeWebTransport("toggle");
                 return;
@@ -7012,6 +7194,15 @@ public class FlutePlaybackService extends MediaSessionService {
 
         @Override
         public void pause() {
+            // Pocket-bug asal raasta (2026-12-28): lockscreen/
+            // headphone/assistant pause yahin seedha aata hai
+            // (COMMAND_PLAY_PAUSE intercept se alag) — pehle
+            // recovery intent, network park, pending advance
+            // zinda rehte the, fir watchdog/park-resume/advance
+            // landing bina click gaana baja deta tha.
+            setUserPaused(true, "session player pause");
+            clearParkedForNetwork("session player pause");
+            cancelPendingLoad("session player pause");
             if (sWebEngineActive) {
                 if (sWebEnginePlaying) routeWebTransport("toggle");
                 return;
@@ -7038,6 +7229,7 @@ public class FlutePlaybackService extends MediaSessionService {
          *  the app runs — pause instead, card stays. */
         @Override
         public void stop() {
+            setUserPaused(true, "session player stop");
             if (sWebEngineActive) {
                 if (sWebEnginePlaying) routeWebTransport("toggle");
                 else setWebEnginePlaying(false, true);
@@ -7125,6 +7317,21 @@ public class FlutePlaybackService extends MediaSessionService {
         @Override
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
             lastPlayWhenReadyReason = reason;
+            // GPT check2 central guard: user-pause latch ON hai
+            // aur playWhenReady khud ON ho gaya = khud-bajna,
+            // turant reject. Explicit Play/Next/Prev/toggle/
+            // session-play pehle latch kholta hai, isliye asal
+            // tap kabhi nahi rukta. pauseForTapSilence latch
+            // ON nahi karta, landing play safe hai.
+            if (playWhenReady && sUserPaused) {
+                DiagnosticsLog.log("STATE",
+                        "khud-bajna roka — latch ON par playWhenReady reason="
+                        + reason);
+                try { if (player != null) player.pause(); }
+                catch (Throwable ignored) {}
+                schedulePausedForegroundHold(false);
+                return;
+            }
             if (!playWhenReady) {
                 // PAUSED kisne kiya — reason hamesha log me:
                 // 1=user 2=focus-loss 3=noisy 4=remote 5=ended.
@@ -7152,7 +7359,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
                     // Headphone nikla = user-ish pause, recovery
                     // speaker par nahi bajayegi.
-                    clearRecoveryIntent("audio becoming noisy");
+                    setUserPaused(true, "headphone noisy");
                 }
             }
             syncWifiLock("playWhenReady=" + playWhenReady);
@@ -7936,16 +8143,25 @@ public class FlutePlaybackService extends MediaSessionService {
                         && sLandingDurationMs > 60_000L
                         && sLandingAtMs > 0
                         && nowMs - sLandingAtMs < 15_000L;
-                if (prematureAuto) {
+                if (prematureAuto && !sUserPaused) {
                     Long lastRescue = sPrematureAutoRescueAtMs
                             .get(sLandingVideoId);
-                    if (lastRescue == null
-                            || nowMs - lastRescue > 600_000L) {
-                        sPrematureAutoRescueAtMs.put(
-                                sLandingVideoId, nowMs);
+                    // GPT audit: dusri premature par advance jaane
+                    // dena galat — rescue 3 baar/10min, fir wahi
+                    // gaana park (auto-next kabhi nahi).
+                    int rescueCount = lastRescue == null ? 0
+                            : (int) (lastRescue % 10);
+                    long rescueAt = lastRescue == null ? 0
+                            : lastRescue / 10;
+                    if (rescueAt == 0 || nowMs - rescueAt > 600_000L
+                            || rescueCount < 3) {
+                        sPrematureAutoRescueAtMs.put(sLandingVideoId,
+                                nowMs * 10 + (rescueAt == 0
+                                        || nowMs - rescueAt > 600_000L
+                                        ? 1 : rescueCount + 1));
                         if (sPrematureAutoRescueAtMs.size() > 64) {
                             sPrematureAutoRescueAtMs.entrySet()
-                                    .removeIf(e -> nowMs - e.getValue()
+                                    .removeIf(e -> nowMs - e.getValue() / 10
                                             > 600_000L);
                         }
                         int rescueIndex = sLandingIndex;
@@ -7968,8 +8184,16 @@ public class FlutePlaybackService extends MediaSessionService {
                         return;
                     }
                     DiagnosticsLog.log("STATE",
-                            "premature AUTO dusri baar \"" + sLandingVideoId
-                            + "\" — rescue budget khatam, advance jaane diya");
+                            "premature AUTO rescue budget khatam \""
+                            + sLandingVideoId
+                            + "\" — wahi gaana park, auto-next nahi");
+                    sLandingGuardEligible = false;
+                    if (!seekTimelineToQueueIndex(
+                            sLandingIndex, +1, 0)) {
+                        playQueueEntryAt(sLandingIndex, +1);
+                    }
+                    if (player != null) player.pause();
+                    return;
                 }
                 // Har asal landing note karo (placeholder nahi):
                 // agli AUTO ka premature faisla isi se hoga.
@@ -8163,6 +8387,22 @@ public class FlutePlaybackService extends MediaSessionService {
      *  Pointer beech me badal jaye (user Next/tap) to hold
      *  chup-chaap mar jata hai, match sirf id bhar deta hai.
      *  Title hi na ho to false — caller purana skip karega. */
+    /** Hold ab bhi wahi entry par hai? Timeline path me player
+     *  index = queue index; manual tap path me player purane
+     *  gaane par hota hai, queue pointer hi sach hai. User aage
+     *  badha to pointer badal jayega, hold mar jayega. */
+    private boolean placeholderStillCurrent(int index) {
+        try {
+            if (player != null
+                    && player.getCurrentMediaItemIndex() == index) {
+                return true;
+            }
+            synchronized (sNativeQueueLock) {
+                return sNativeQueueIndex == index;
+            }
+        } catch (Throwable ignored) { return false; }
+    }
+
     private boolean holdPlaceholderAndMatch(final int index,
                                             final int skipTarget) {
         try {
@@ -8199,8 +8439,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 placeholderHoldIndex = -1;
                 // Pointer badal gaya = user aage badh gaya,
                 // hold ka skip us par nahi chalega.
-                if (player == null
-                        || player.getCurrentMediaItemIndex() != index) {
+                if (!placeholderStillCurrent(index)) {
                     return;
                 }
                 DiagnosticsLog.log("STATE",
@@ -8224,9 +8463,7 @@ public class FlutePlaybackService extends MediaSessionService {
                         if (gen != placeholderHoldGen) return;
                         placeholderHoldGen++;
                         placeholderHoldIndex = -1;
-                        if (player == null
-                                || player.getCurrentMediaItemIndex()
-                                        != index) {
+                        if (!placeholderStillCurrent(index)) {
                             return;
                         }
                         DiagnosticsLog.log("STATE",
@@ -8298,7 +8535,7 @@ public class FlutePlaybackService extends MediaSessionService {
             if (sRepeatMode == Player.REPEAT_MODE_ONE) {
                 if (player != null && player.getCurrentMediaItem() != null) {
                     player.seekTo(0);
-                    player.play();
+                    if (!sUserPaused) player.play();
                     DiagnosticsLog.log("STATE", "native ENDED -> restart (repeat-" + sRepeatModeName + ")");
                     return;
                 }
@@ -8419,6 +8656,11 @@ public class FlutePlaybackService extends MediaSessionService {
      *  hi rehta hai, sirf play state theek hota hai. */
     private void refillFailedRecovery(String why) {
         try {
+            if (sUserPaused) {
+                DiagnosticsLog.log("REFILL",
+                        "refill recovery roka — user pause latch ON");
+                return;
+            }
             DiagnosticsLog.log("REFILL", "refill recovery: " + why);
             if (sRepeatAll && wrapRepeatAll()) return;
             // Purana gaana loaded hai (tap-silence se paused ya
@@ -8888,6 +9130,16 @@ public class FlutePlaybackService extends MediaSessionService {
             advanceToQueueIndex(target, +1);
             return;
         }
+        // Repeat-2 playlist rule (2026-12-29): playlist/pure queue
+        // khatam ho to wahi gaana ruke/repeat ho — poori playlist
+        // wrap nahi, radio refill nahi. Sirf search/radio session
+        // me queue-end refill chalega.
+        if (sQueueIsPlaylist || sQueueNoRefillAtEnd) {
+            DiagnosticsLog.log("NOTIF", surface
+                    + " — repeat-2 queue end playlist, wahi gaana restart (no wrap/refill)");
+            restartCurrentForRepeat(surface);
+            return;
+        }
         DiagnosticsLog.log("NOTIF", surface + " — repeat-2 second Next within 5s at queue end, radio refill");
         if (tryNativeRadioRefill()) return;
         restartCurrentForRepeat(surface);
@@ -8914,6 +9166,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // resume the old song under the new title.
             if (sPendingAdvanceIndex >= 0
                     && !player.getPlayWhenReady()) {
+                setUserPaused(true, "toggle during advance");
                 cancelPendingLoad("notification toggle during advance");
                 player.pause();
                 return;
@@ -8927,6 +9180,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // Play must restart instead of poking an ENDED
                 // player. Cancel any radio refill still fetching
                 // so it cannot hijack the restart when it lands.
+                setUserPaused(false, "toggle restart explicit");
                 cancelPendingLoad("notification toggle restart");
                 player.seekTo(0);
                 player.play();
@@ -8941,9 +9195,11 @@ public class FlutePlaybackService extends MediaSessionService {
                     // paused, play lets it land playing. Reloading
                     // the queue entry would compete with the retry.
                     if (player.getPlayWhenReady()) {
+                        setUserPaused(true, "toggle pause retry");
                         cancelPendingLoad("notification toggle pause");
                         player.pause();
                     } else {
+                        setUserPaused(false, "toggle play retry");
                         player.play();
                     }
                     return;
@@ -8953,6 +9209,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 // (fresh resolve, same as ACTION_RESUME).
                 int idx;
                 synchronized (sNativeQueueLock) { idx = sNativeQueueIndex; }
+                setUserPaused(false, "toggle play reload");
                 DiagnosticsLog.log("STATE", "toggle play with nothing playable loaded — loading queue index " + idx);
                 playQueueEntryAt(idx, +1);
             } else if (player.getPlayWhenReady()) {
@@ -8961,9 +9218,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 // play() (a no-op) and a buffering song could not
                 // be paused from the notification at all.
                 // Item 9: pausing cancels a pending advance load.
+                setUserPaused(true, "toggle pause");
                 cancelPendingLoad("notification toggle pause");
                 player.pause();
             } else {
+                setUserPaused(false, "toggle play explicit");
                 player.play();
                 // Resume warms the neighbour (see ACTION_RESUME).
                 scheduleQueueNeighbourPrefetch(
@@ -8974,6 +9233,7 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void onNotificationNext() {
+        setUserPaused(false, "next tap explicit");
         // v1.8.14: NATIVE QUEUE OWNERSHIP — this tap never reaches the
         // WebView any more. Repeat-one still restarts the current song
         // first (v1.9.18 rule, user 2026-12-06: "even if i click next
@@ -9039,7 +9299,10 @@ public class FlutePlaybackService extends MediaSessionService {
             } else if (sRepeatAll && wrapRepeatAll()) {
                 DiagnosticsLog.log("NOTIF", "notification next — refill unavailable, repeat-all wrap");
             } else {
-                DiagnosticsLog.log("NOTIF", "notification next — end of native queue, doing nothing");
+                // Session Next jaisa: dead click nahi, wahi
+                // gaana restart, asar dikhe.
+                DiagnosticsLog.log("NOTIF", "notification next — queue end, refill nahi, wahi gaana restart");
+                restartCurrentForRepeat("notification next queue end");
             }
             return;
         }
@@ -9048,6 +9311,7 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     private void onNotificationPrev() {
+        setUserPaused(false, "prev tap explicit");
         // v1.8.14: NATIVE QUEUE OWNERSHIP — same as onNotificationNext:
         // no forwardToWeb anywhere in this path. The 3s restart rule
         // is unchanged (position > 3000ms -> seekTo(0)); otherwise the
@@ -9874,8 +10138,9 @@ public class FlutePlaybackService extends MediaSessionService {
                         // Recovery intent: stale pause se
                         // playWhenReady gira ho tab bhi baje;
                         // user pause intent saaf kar chuka hota.
-                        if (player.getPlayWhenReady()
-                                || recoveryIntentActiveFor(failedMediaId)) {
+                        if (!sUserPaused
+                                && (player.getPlayWhenReady()
+                                || recoveryIntentActiveFor(failedMediaId))) {
                             player.play();
                         }
                         DiagnosticsLog.log("RECONNECT",
@@ -9913,8 +10178,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     ensureCardPosted("2004 alternate landing");
                     player.seekTo(index, resumePosMs);
                     player.prepare();
-                    if (player.getPlayWhenReady()
-                            || recoveryIntentActiveFor(failedMediaId)) {
+                    if (!sUserPaused
+                            && (player.getPlayWhenReady()
+                            || recoveryIntentActiveFor(failedMediaId))) {
                         player.play();
                     }
                     DiagnosticsLog.log("RECONNECT", "2004 instant alternate for \""
@@ -10128,8 +10394,9 @@ public class FlutePlaybackService extends MediaSessionService {
                     // focus flap) — wahi position se baje.
                     // Conversely a play tapped during it is
                     // honoured even if paused when it errored.
-                    if (player.getPlayWhenReady()
-                            || recoveryIntentActiveFor(failedMediaId)) {
+                    if (!sUserPaused
+                            && (player.getPlayWhenReady()
+                            || recoveryIntentActiveFor(failedMediaId))) {
                         player.play();
                     }
                     DiagnosticsLog.log("RECONNECT", "2004 retry playing \""
@@ -10223,7 +10490,7 @@ public class FlutePlaybackService extends MediaSessionService {
             // #4: remember playing intent BEFORE pausing, so
             // onAvailable can auto-resume. A song the user had
             // already paused never auto-starts.
-            parkedWasPlaying = player != null
+            parkedWasPlaying = !sUserPaused && player != null
                     && (player.getPlayWhenReady()
                         || (player.getCurrentMediaItem() != null
                             && recoveryIntentActiveFor(
@@ -10268,6 +10535,13 @@ public class FlutePlaybackService extends MediaSessionService {
      *  a fresh network error re-parks and re-arms. */
     private void resumeParkedForNetwork() {
         try {
+            if (sUserPaused) {
+                parkedForNetwork = false;
+                parkedWasPlaying = false;
+                DiagnosticsLog.log("NETWORK",
+                        "park resume roka — user pause latch ON");
+                return;
+            }
             if (!parkedForNetwork || !parkedWasPlaying) return;
             parkedForNetwork = false;
             parkedWasPlaying = false;
@@ -10323,6 +10597,17 @@ public class FlutePlaybackService extends MediaSessionService {
      *  surfaces on their next Play. */
     private void handleTerminalError(String detail) {
         if (sWebEngineActive) return;
+        // User-paused gaana terminal par kabhi skip nahi —
+        // recovery-intent stale ho tab bhi latch hi sach hai.
+        // (Auto-skip sirf bajte gaane par, retries ke baad,
+        // cap 5: user rule gaana rukna nahi chahiye.)
+        if (sUserPaused) {
+            schedulePausedForegroundHold(true);
+            ensureCardPosted("terminal-paused");
+            DiagnosticsLog.log("ERROR",
+                    "terminal error, latch ON — staying: " + detail);
+            return;
+        }
         // Audit batch B: network error / provably offline parks
         // here — forwarding to the web started its skip chain
         // and the no-web path skipped natively, both burning
@@ -10639,9 +10924,11 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     public static void startPause(Context ctx) {
-        // Item 9: a pending advance must be cancellable even if
-        // sNativePlaying already dropped (service-restart advance).
-        if (!sNativePlaying && sPendingAdvanceIndex < 0) return;
+        // Item 9 + GPT audit: WebEngine mode me sNativePlaying
+        // false hota hai, pause drop ho jata tha, latch nahi
+        // lagta tha — khud bajne ka raasta.
+        if (!sNativePlaying && !sWebEngineActive
+                && sPendingAdvanceIndex < 0) return;
         safeStartService(ctx,
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_PAUSE));
     }
@@ -10660,7 +10947,8 @@ public class FlutePlaybackService extends MediaSessionService {
     }
 
     public static void startStop(Context ctx) {
-        if (!sNativePlaying && sPendingAdvanceIndex < 0) return; // never started: do not start it just to stop it
+        if (!sNativePlaying && !sWebEngineActive
+                && sPendingAdvanceIndex < 0) return; // never started
         safeStartService(ctx,
                 new Intent(ctx, FlutePlaybackService.class).setAction(ACTION_STOP));
     }
@@ -11002,6 +11290,7 @@ public class FlutePlaybackService extends MediaSessionService {
                     || ACTION_WARM_UP.equals(intent.getAction()))) {
             switch (intent.getAction()) {
                 case ACTION_PLAY: {
+                    setUserPaused(false, "ACTION_PLAY explicit");
                     clearParkedForNetwork("explicit play");
                     // Explicit play supersedes a 2004 retry still
                     // extracting (even for the same song: the URL
@@ -11167,19 +11456,25 @@ public class FlutePlaybackService extends MediaSessionService {
                     break;
                 }
                 case ACTION_PAUSE:
+                    setUserPaused(true, "ACTION_PAUSE");
                     clearParkedForNetwork("manual pause");
+                    // GPT check2: WebEngine return se pehle pending
+                    // native advance cancel — warna landing
+                    // player.play() pause ke baad khud baja deta tha.
+                    cancelPendingLoad("ACTION_PAUSE");
                     if (sWebEngineActive) {
                         setWebEnginePlaying(false, false);
                         break;
                     }
                     // Item 9: pause (incl. web sleep timer via
-                    // bridge pause) cancels a pending load.
-                    cancelPendingLoad("ACTION_PAUSE");
+                    // bridge pause) cancels a pending load
+                    // (upar, WebEngine return se pehle).
                     player.pause();
                     persistPlaybackIntentFromPlayer();
                     schedulePausedForegroundHold(false);
                     break;
                 case ACTION_RESUME:
+                    setUserPaused(false, "ACTION_RESUME explicit");
                     // Same deadline guard as ACTION_PLAY: known
                     // card promotes now (extraction reload below
                     // can outlast the deadline); failure paths
@@ -11271,7 +11566,9 @@ public class FlutePlaybackService extends MediaSessionService {
                             player.getPlayWhenReady(), seekPosMs);
                     break;
                 case ACTION_STOP:
+                    setUserPaused(true, "ACTION_STOP");
                     clearParkedForNetwork("manual stop");
+                    cancelPendingLoad("ACTION_STOP");
                     if (sWebEngineActive) {
                         setWebEnginePlaying(false, true);
                         break;
@@ -11288,7 +11585,6 @@ public class FlutePlaybackService extends MediaSessionService {
                     // guards pass, and notification/lockscreen/
                     // headset Play-Prev-Next keep working. Only
                     // task removal / app kill ends the session.
-                    cancelPendingLoad("ACTION_STOP");
                     player.pause();
                     syncWifiLock("ACTION_STOP");
                     persistPlaybackIntentFromPlayer();
@@ -11691,22 +11987,14 @@ public class FlutePlaybackService extends MediaSessionService {
      */
     @Override
     public void onTaskRemoved(@Nullable Intent rootIntent) {
-        // 2026-12-23 user: recents swipe par gaana+card bane rahen.
-        // Loaded song (native queue / web engine / mix) ho to kuch
-        // band nahi — service, player, card sab zinda. Sirf khaali
-        // service teardown hota hai. Playback engine untouched.
-        boolean loaded = sWebEngineActive
-                || (MixSongPlayer.peek() != null
-                    && MixSongPlayer.peek().isActive())
-                || (player != null && player.getMediaItemCount() > 0);
-        if (loaded) {
-            syncWifiLock("task removed, loaded");
-            armPositionHeartbeat();
-            try { flushNativeQueuePersist(); } catch (Throwable ignored) {}
-            DiagnosticsLog.log("TASK",
-                "task removed from recents — song loaded, keeping playback+card");
-            return;
-        }
+        // 2026-12-29 user (2026-12-23 wala rule ulta): app recents
+        // se hataya to gaana + kaali notification background se
+        // chale jayen, jab tak woh khud app kholkar play na kare
+        // kuch upar na rahe, khud na baje. Isliye loaded ho ya
+        // khaali, hamesha teardown: user-pause latch ON (persisted,
+        // explicit play hi kholega), intent false, card cancel.
+        // Background/lock par ye nahi chalta, sirf swipe-away par.
+        setUserPaused(true, "task removed swipe-away");
         try {
             cancelAllPrecache("task removed");
             flushNativeQueuePersist();
@@ -11724,6 +12012,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 player.stop();
                 player.clearMediaItems();
             }
+        } catch (Throwable ignored) {
+        }
+        try { stopForeground(true); } catch (Throwable ignored) {}
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(
+                    DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID);
         } catch (Throwable ignored) {
         }
         try {

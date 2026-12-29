@@ -201,6 +201,7 @@ public class MainActivity extends Activity {
     private boolean mainFrameLoadFailed = false;
     private String pendingSpotifyUrl = null;
     private String pendingSpotifyTracksJson = null;
+    private String pendingExternalLink = null;
 
     /** Engagement notifications: true while the activity is started
      *  (on screen / unlocked). An alarm due while Flute is on screen
@@ -1728,6 +1729,24 @@ public class MainActivity extends Activity {
         deliverPendingSpotifyImports();
     }
 
+    /** Queue an external YouTube/Spotify link for the web app. */
+    void deliverExternalLink(String url) {
+        pendingExternalLink = url;
+        deliverPendingSpotifyImports();
+    }
+
+    private static boolean isExternalMusicLink(String text) {
+        if (text == null) return false;
+        String t = text.toLowerCase();
+        return t.contains("youtube.com/watch") || t.contains("youtube.com/shorts/")
+                || t.contains("youtube.com/live/") || t.contains("youtu.be/")
+                || t.contains("open.spotify.com/track/")
+                || t.contains("open.spotify.com/playlist/")
+                || t.contains("open.spotify.com/album/")
+                || t.contains("spotify:track:") || t.contains("spotify:playlist:")
+                || t.contains("spotify:album:");
+    }
+
     /** Flush queued Spotify imports once the page (and its
      *  __fluteImport* handlers) exists. Safe to call any time. */
     private void deliverPendingSpotifyImports() {
@@ -1736,6 +1755,12 @@ public class MainActivity extends Activity {
             String url = pendingSpotifyUrl;
             pendingSpotifyUrl = null;
             callJs("window.__fluteImportSpotifyUrl && window.__fluteImportSpotifyUrl("
+                    + jsSingleQuoted(url) + ")");
+        }
+        if (pendingExternalLink != null) {
+            String url = pendingExternalLink;
+            pendingExternalLink = null;
+            callJs("window.__fluteOpenExternalLink && window.__fluteOpenExternalLink("
                     + jsSingleQuoted(url) + ")");
         }
         if (pendingSpotifyTracksJson != null) {
@@ -1791,18 +1816,20 @@ public class MainActivity extends Activity {
                     && "text/plain".equals(intent.getType())) {
                 String text = intent.getStringExtra(Intent.EXTRA_TEXT);
                 if (text == null || text.isEmpty()) return;
-                if (SpotifyImport.extractPlaylistId(text) == null) {
+                if (!isExternalMusicLink(text)) {
                     Toast.makeText(this,
-                            "That doesn't look like a Spotify playlist link",
+                            "That doesn't look like a YouTube or Spotify link",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
-                // The web app resolves the link (native embed fetch)
-                // and saves the playlist into the Library.
-                deliverSpotifyUrl(text);
+                deliverExternalLink(text);
             } else if (Intent.ACTION_VIEW.equals(action)) {
                 Uri uri = intent.getData();
                 if (uri == null) return;
+                if (isExternalMusicLink(uri.toString())) {
+                    deliverExternalLink(uri.toString());
+                    return;
+                }
                 String type = intent.getType();
                 if (type == null) {
                     try { type = getContentResolver().getType(uri); } catch (Exception ignored) {}

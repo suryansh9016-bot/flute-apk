@@ -7,7 +7,12 @@ import android.os.Process;
 
 import org.json.JSONObject;
 
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.GZIPInputStream;
 
 /**
  * Data-usage diagnostics counters (2026-12-24 data audit).
@@ -57,10 +62,11 @@ final class FluteDataUsage {
     // radio/search/browse, bundle download aur WebView ka saara
     // traffic (Firestore/photo/search/bundle) "Baaki" me girta
     // tha. Ab har native HTTP leg apni category me ginta hai.
-    // Dhyaan: JSON/HTML body bytes DECOMPRESSED hain
-    // (HttpURLConnection transparent gzip) — wire bytes inse kam
-    // hote hain, isliye breakdown ka jod TrafficStats total se
-    // upar ja sakta hai; web report ye label karke dikhata hai.
+    // JSON/HTML legs wire bytes ginte hain (openWire —
+    // caller Accept-Encoding: gzip bhejta hai, body yahin
+    // khulta hai), isliye breakdown ka jod TrafficStats
+    // total ke andar rehta hai (2026-12-28, pehle
+    // decompressed ginne se radio 378% dikha tha).
     private static final AtomicLong sExtractionInnerTubeBytes = new AtomicLong();
     private static final AtomicLong sExtractionInnerTubeCount = new AtomicLong();
     private static final AtomicLong sExtractionNewPipeBytes = new AtomicLong();
@@ -93,6 +99,50 @@ final class FluteDataUsage {
     private static String sLastCountedSongId = "";
 
     private FluteDataUsage() {}
+
+    // Sachha hisaab (2026-12-28): JSON/HTML body pehle
+    // DECOMPRESSED gina jata tha (transparent gzip) — radio
+    // breakdown kul data ka 378% dikha. Ab caller khud
+    // "Accept-Encoding: gzip" bhejta hai (transparent gzip
+    // band), body yahan khulta hai aur counter me sirf
+    // wire par aaye compressed bytes jate hain. Gzip na
+    // mile to counting stream wahi bytes ginta hai jo aaye.
+    static final class WireReader {
+        final InputStream stream;
+        private final CountingStream counting;
+        WireReader(InputStream stream, CountingStream counting) {
+            this.stream = stream;
+            this.counting = counting;
+        }
+        long wireBytes() { return counting.count; }
+    }
+    private static final class CountingStream extends FilterInputStream {
+        long count = 0;
+        CountingStream(InputStream in) { super(in); }
+        @Override public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) count++;
+            return b;
+        }
+        @Override public int read(byte[] buf, int off, int len)
+                throws IOException {
+            int n = super.read(buf, off, len);
+            if (n > 0) count += n;
+            return n;
+        }
+    }
+    /** conn par Accept-Encoding: gzip pehle se set ho to
+     *  Content-Encoding dekh kar gunzip; warna stream waisa
+     *  hi (transparent gzip pehle hi khol chuka hoga). */
+    static WireReader openWire(HttpURLConnection conn, InputStream raw)
+            throws IOException {
+        CountingStream counting = new CountingStream(raw);
+        String enc = conn == null ? null : conn.getContentEncoding();
+        InputStream stream = enc != null
+                && enc.toLowerCase(java.util.Locale.ROOT).contains("gzip")
+                ? new GZIPInputStream(counting) : counting;
+        return new WireReader(stream, counting);
+    }
 
     /** Process start par ek baar. Baseline yahi pakda jata hai. */
     static synchronized void init(Context ctx) {

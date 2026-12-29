@@ -66,6 +66,13 @@ public final class SpotifyImport {
     public static String extractPlaylistId(String text) {
         if (text == null) return null;
         if (LIKED_URL.matcher(text).find()) return "liked";
+        Matcher tm = Pattern.compile(
+                "open\\.spotify\\.com/(?:[^/\\s]+/)?(track|album)/([A-Za-z0-9]{22})",
+                Pattern.CASE_INSENSITIVE).matcher(text);
+        if (tm.find()) return tm.group(1).toLowerCase() + ":" + tm.group(2);
+        tm = Pattern.compile("spotify:(track|album):([A-Za-z0-9]{22})",
+                Pattern.CASE_INSENSITIVE).matcher(text);
+        if (tm.find()) return tm.group(1).toLowerCase() + ":" + tm.group(2);
         Matcher m = PLAYLIST_URL.matcher(text);
         if (m.find()) return m.group(1);
         m = PLAYLIST_URI.matcher(text);
@@ -80,9 +87,17 @@ public final class SpotifyImport {
      *  had an og:image), or null on any failure. */
     public static JSONObject fetchEmbedPlaylist(String playlistId) {
         if (playlistId == null || playlistId.isEmpty() || "liked".equals(playlistId)) return null;
+        // External link (2026-12-29): "track:ID" / "album:ID" bhi aata
+        // hai — embed page teeno ki ek jaisi, sirf path badalta hai.
+        String type = "playlist";
+        if (playlistId.startsWith("track:") || playlistId.startsWith("album:")) {
+            type = playlistId.substring(0, playlistId.indexOf(':'));
+            playlistId = playlistId.substring(playlistId.indexOf(':') + 1);
+            if (!playlistId.matches("[A-Za-z0-9]{22}")) return null;
+        }
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("https://open.spotify.com/embed/playlist/" + playlistId);
+            URL url = new URL("https://open.spotify.com/embed/" + type + "/" + playlistId);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);

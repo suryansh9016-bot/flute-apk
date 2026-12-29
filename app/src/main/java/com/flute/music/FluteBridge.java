@@ -793,20 +793,23 @@ public class FluteBridge {
         conn.setConnectTimeout(4000);
         conn.setReadTimeout(4000);
         conn.setRequestProperty("Accept", "application/json");
+        conn.setRequestProperty("Accept-Encoding", "gzip");
         try {
             if (conn.getResponseCode() != 200) {
                 throw new java.io.IOException(
                         "deezer http " + conn.getResponseCode());
             }
             StringBuilder body = new StringBuilder();
+            FluteDataUsage.WireReader wire = FluteDataUsage.openWire(
+                    conn, conn.getInputStream());
             try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(conn.getInputStream(),
+                    new InputStreamReader(wire.stream,
                             java.nio.charset.StandardCharsets.UTF_8))) {
                 char[] buf = new char[4096];
                 int n;
                 while ((n = reader.read(buf)) > 0) body.append(buf, 0, n);
             }
-            FluteDataUsage.noteSearchHomeBytes(body.length());
+            FluteDataUsage.noteSearchHomeBytes(wire.wireBytes());
             JSONArray data = new JSONObject(body.toString())
                     .optJSONArray("data");
             if (data == null) return "";

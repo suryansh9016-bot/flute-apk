@@ -967,8 +967,15 @@ final class EngagementNotifications {
                             : NotificationCompat.CATEGORY_RECOMMENDATION)
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
             if (alert) {
+                // 2026-12-29 user: expanded picture me original
+                // note logo, pura dikhe. Cover ho to cover hi
+                // badi photo; cover na ho (test/fallback) to
+                // wide-canvas logo — square art BigPicture me
+                // upar-neeche kat jata tha.
+                Bitmap big = cover != null ? cover
+                        : FluteNotificationIcon.bigPictureLogo();
                 builder.setStyle(new NotificationCompat.BigPictureStyle()
-                        .bigPicture(large)
+                        .bigPicture(big)
                         .bigLargeIcon((Bitmap) null)
                         .setSummaryText(body));
             } else {

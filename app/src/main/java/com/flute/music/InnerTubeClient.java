@@ -317,6 +317,11 @@ public class InnerTubeClient {
     // waiting Future. Search/artist requests are deliberately not tracked.
     private final Object playerCallsLock = new Object();
     private final Map<String, Set<HttpURLConnection>> activePlayerCalls = new HashMap<>();
+    // GPT audit: purani search query ki HTTP asal me cancel ho,
+    // sirf callback suppress nahi. Har client apna set rakhta hai
+    // (songs/videos/artist alag client, parallel safe).
+    private final Set<HttpURLConnection> activeSearchCalls =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
     // Typing cancellation: a newer search/artist/browse request
     // supersedes older in-flight ones; stale results never callback.
@@ -695,7 +700,7 @@ public class InnerTubeClient {
     // ------------------------------------------------------------------
 
     public void search(final String query, final SearchCallback cb) {
-        final int gen = searchGen.incrementAndGet();
+        final int gen = searchGen.incrementAndGet(); cancelActiveSearchCalls();
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             List<Track> out = null;
@@ -741,7 +746,7 @@ public class InnerTubeClient {
      *  search() (tracks, clientUsed, error). The existing search()
      *  is untouched — the web side still uses it for Songs. */
     public void searchVideos(final String query, final SearchCallback cb) {
-        final int gen = searchGen.incrementAndGet();
+        final int gen = searchGen.incrementAndGet(); cancelActiveSearchCalls();
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             List<Track> out = null;
@@ -789,7 +794,7 @@ public class InnerTubeClient {
      *  navigationEndpoint browseId ("UC...") and a thumbnail. First
      *  non-empty shelf wins; same callback shape as search(). */
     public void searchArtists(final String query, final ArtistCallback cb) {
-        final int gen = artistGen.incrementAndGet();
+        final int gen = artistGen.incrementAndGet(); cancelActiveSearchCalls();
         executor.execute(() -> {
             long start = System.currentTimeMillis();
             List<Artist> out = null;
@@ -2044,6 +2049,7 @@ public class InnerTubeClient {
                     conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
                     conn.setReadTimeout(READ_TIMEOUT_MS);
                     conn.setRequestProperty("User-Agent", WEB_REMIX.userAgent);
+                    conn.setRequestProperty("Accept-Encoding", "gzip");
                     if (conn.getResponseCode() == 200) {
                         // Scrape into LOCALS first: nothing is
                         // committed unless the VD itself scrapes,
@@ -2072,9 +2078,12 @@ public class InnerTubeClient {
                                 }
                             }
                         } catch (Throwable ignored) {}
-                        String html = readAll(conn.getInputStream());
-                        FluteDataUsage.noteVisitorBytes(
-                                html.getBytes(StandardCharsets.UTF_8).length);
+                        long[] visitorWire = new long[1];
+                        String html = readAllWire(conn,
+                                conn.getInputStream(),
+                                System.currentTimeMillis() + 60_000,
+                                visitorWire);
+                        FluteDataUsage.noteVisitorBytes(visitorWire[0]);
                         // Fully read+closed: keep-alive pool reuse
                         // instead of disconnect in finally.
                         conn = null;
@@ -2226,6 +2235,15 @@ public class InnerTubeClient {
         return body;
     }
 
+    private void cancelActiveSearchCalls() {
+        synchronized (activeSearchCalls) {
+            for (HttpURLConnection c : activeSearchCalls) {
+                try { c.disconnect(); } catch (Throwable ignored) {}
+            }
+            activeSearchCalls.clear();
+        }
+    }
+
     private JSONObject post(String endpoint, JSONObject body, ClientDef c, long deadlineMs) throws Exception {
         long start = System.currentTimeMillis();
         Exception last = null;
@@ -2278,6 +2296,7 @@ public class InnerTubeClient {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            if ("search".equals(endpoint)) activeSearchCalls.add(conn);
             if (playerVideoId != null) {
                 registerPlayerCall(playerVideoId, conn);
                 if (Thread.currentThread().isInterrupted()) {
@@ -2289,6 +2308,7 @@ public class InnerTubeClient {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept-Encoding", "gzip");
             conn.setRequestProperty("User-Agent", c.userAgent);
             conn.setRequestProperty("X-YouTube-Client-Name", c.clientNameHeader);
             conn.setRequestProperty("X-YouTube-Client-Version",
@@ -2327,11 +2347,14 @@ public class InnerTubeClient {
                 String errBody = "";
                 try {
                     InputStream es = conn.getErrorStream();
-                    if (es != null) errBody = readAll(es, deadlineAbsMs);
-                    noteEndpointBytes(endpoint, errBody);
+                    long[] errWire = new long[1];
+                    if (es != null) errBody = readAllWire(conn, es,
+                            deadlineAbsMs, errWire);
+                    noteEndpointBytes(endpoint, errWire[0]);
                     // Error body fully read+closed: socket can go
                     // back to the keep-alive pool (see success path).
                     if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
+                    activeSearchCalls.remove(conn);
                     conn = null;
                 } catch (Exception ignored) {}
                 if (errBody.length() > 200) errBody = errBody.substring(0, 200);
@@ -2344,9 +2367,10 @@ public class InnerTubeClient {
             // full budget after connect/write/response-code had
             // already spent part of it, so a slow host could hold
             // the call past its overall deadline.
-            String responseBody = readAll(conn.getInputStream(),
-                    deadlineAbsMs);
-            noteEndpointBytes(endpoint, responseBody);
+            long[] wire = new long[1];
+            String responseBody = readAllWire(conn,
+                    conn.getInputStream(), deadlineAbsMs, wire);
+            noteEndpointBytes(endpoint, wire[0]);
             JSONObject parsed = new JSONObject(responseBody);
             // First-song cold fix: body fully read + stream closed
             // (readAll), so do NOT disconnect — the socket returns
@@ -2356,11 +2380,13 @@ public class InnerTubeClient {
             // Interrupted/error reads still disconnect in finally;
             // cancelPlayerRequests disconnect is untouched.
             if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
+            activeSearchCalls.remove(conn);
             conn = null;
             return parsed;
         } finally {
             if (conn != null) {
                 if (playerVideoId != null) unregisterPlayerCall(playerVideoId, conn);
+                activeSearchCalls.remove(conn);
                 conn.disconnect();
             }
         }
@@ -2368,11 +2394,11 @@ public class InnerTubeClient {
 
     /** Data-usage ginti endpoint se (2026-12-25 Baaki audit):
      *  player=extraction, next=radio, search/browse=searchHome.
-     *  Body decompressed hai (transparent gzip) — wire isse kam. */
-    private static void noteEndpointBytes(String endpoint, String body) {
+     *  Bytes WIRE hain (2026-12-28 openWire) — decompressed
+     *  body nahi, warna breakdown kul se 378% ho jata tha. */
+    private static void noteEndpointBytes(String endpoint, long bytes) {
         try {
-            if (body == null || body.isEmpty()) return;
-            long bytes = body.getBytes(StandardCharsets.UTF_8).length;
+            if (bytes <= 0) return;
             if ("player".equals(endpoint)) {
                 FluteDataUsage.noteExtractionInnerTubeBytes(bytes);
             } else if ("next".equals(endpoint)) {
@@ -2394,13 +2420,24 @@ public class InnerTubeClient {
      *  checked between hosts/clients. The read now stops at the
      *  absolute deadline and at an 8M-char body cap. */
     private static String readAll(InputStream in, long deadlineMs) throws Exception {
+        return readAllWire(null, in, deadlineMs, null);
+    }
+
+    /** readAll + wire ginti: conn par Accept-Encoding: gzip
+     *  set ho to body yahin khulta hai aur wireOut[0] me
+     *  compressed bytes aate hain (sachha hisaab). */
+    private static String readAllWire(HttpURLConnection conn,
+            InputStream in, long deadlineMs, long[] wireOut)
+            throws Exception {
+        FluteDataUsage.WireReader wire =
+                FluteDataUsage.openWire(conn, in);
         StringBuilder sb = new StringBuilder();
         // First-song cold fix: close the stream (it never was) —
         // a fully-read + closed body returns the socket to the
         // keep-alive pool instead of disconnect() forcing fresh
         // DNS+TLS on the next request to the same host.
         try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                new InputStreamReader(wire.stream, StandardCharsets.UTF_8))) {
             String line;
             while ((line = r.readLine()) != null) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -2413,6 +2450,7 @@ public class InnerTubeClient {
                 }
             }
         }
+        if (wireOut != null) wireOut[0] = wire.wireBytes();
         return sb.toString();
     }
 
