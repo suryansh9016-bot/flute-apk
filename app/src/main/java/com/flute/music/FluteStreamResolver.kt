@@ -51,6 +51,20 @@ object FluteStreamResolver {
     private const val NEWPIPE_JOINED_URGENT_DEADLINE_MS = 6_000L
     private const val RACE_WAIT_AFTER_INNERTUBE_FAIL_MS = 9_000L
     private const val FAILED_FORMAT_MS = 30 * 60 * 1000L
+    // UNPLAYABLE negative cache (2026-12-30, native owner):
+    // InnerTube ne UNPLAYABLE kaha aur NewPipe bhi fail hua
+    // to us videoId par 20m extraction band — neighbour
+    // prefetch, repeat-one reload, watchdog retry, sync
+    // re-arm, koi bhi InnerTube/NewPipe dobara hammer nahi
+    // karega. Caller ko turant UNPLAYABLE error milta hai,
+    // iframe fallback (web) ya agla gaana (native) wahi
+    // purana raasta leta hai, bas extraction ka kharch/time
+    // bachta hai. Disk/cache hit is gate se PEHLE caller
+    // side par hai (resolveQueueStream/bridge), isliye
+    // downloaded gaana isse nahi rukta. ON: resolve() dono
+    // leg fail + UNPLAYABLE saboot, expiry: 20m ya success
+    // par clear, reader: extractAudioInternal gate.
+    private const val UNPLAYABLE_NEGATIVE_MS = 20 * 60 * 1000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = InnerTubeClient()
     @Volatile private var initialized = false
@@ -126,6 +140,8 @@ object FluteStreamResolver {
 
     private val inFlight = ConcurrentHashMap<String, InFlight>()
     private val failedUntil = ConcurrentHashMap<String, Long>()
+    private val unplayableUntil = ConcurrentHashMap<String, Long>()
+    private val unplayableLogAt = ConcurrentHashMap<String, Long>()
     private val lastChosen = ConcurrentHashMap<String, String>()
     // One-shot alternate stash: the other direct stream from the
     // same /player response, kept only while fresh so a 403 retry
@@ -324,6 +340,32 @@ object FluteStreamResolver {
         }
     }
 
+    /** UNPLAYABLE negative cache bacha hai kya (20m). */
+    @JvmStatic
+    fun isUnplayableNegativeCached(videoId: String?): Boolean {
+        if (videoId.isNullOrEmpty()) return false
+        val until = unplayableUntil[videoId] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        unplayableUntil.remove(videoId, until)
+        return false
+    }
+
+    private fun markUnplayable(videoId: String) {
+        val now = System.currentTimeMillis()
+        if (unplayableUntil.size > 256) {
+            unplayableUntil.entries.removeIf { it.value <= now }
+            while (unplayableUntil.size > 256) {
+                val oldest = unplayableUntil.entries
+                    .minByOrNull { it.value } ?: break
+                unplayableUntil.remove(oldest.key)
+            }
+        }
+        unplayableUntil[videoId] = now + UNPLAYABLE_NEGATIVE_MS
+        DiagnosticsLog.log("ENGINE",
+            "UNPLAYABLE negative cache ON 20m \"$videoId\" — " +
+            "InnerTube/NewPipe extraction band, iframe/agla raasta")
+    }
+
     @JvmStatic
     fun noteChosenFormat(videoId: String?, formatClass: String?) {
         if (videoId.isNullOrEmpty() || formatClass.isNullOrEmpty()) return
@@ -452,6 +494,29 @@ object FluteStreamResolver {
         if (cb == null) return
         if (videoId.isNullOrEmpty()) {
             val failed = AudioResult().apply { error = "no video id" }
+            mainHandler.post { try { cb.onResult(failed) } catch (_: Throwable) {} }
+            return
+        }
+        // UNPLAYABLE gate: extraction shuru hi mat karo.
+        // Urgent tap bhi yahi se turant iframe/agla raasta
+        // lega — 20m ke andar wahi UNPLAYABLE jawab pakka
+        // hai, hammer sirf data/time khata tha. Log 1/min
+        // per video, warna neighbour schedule spam karega.
+        if (isUnplayableNegativeCached(videoId)) {
+            val nowMs = System.currentTimeMillis()
+            val lastLog = unplayableLogAt[videoId] ?: 0L
+            if (nowMs - lastLog >= 60_000L) {
+                unplayableLogAt[videoId] = nowMs
+                val leftMin = ((unplayableUntil[videoId] ?: nowMs)
+                    - nowMs + 59_999L) / 60_000L
+                DiagnosticsLog.log("ENGINE",
+                    "UNPLAYABLE negative cache hit \"$videoId\" — " +
+                    "extraction band, ~${leftMin}m baki")
+            }
+            val failed = AudioResult().apply {
+                error = "UNPLAYABLE negative-cache (20m) — " +
+                    "extraction band"
+            }
             mainHandler.post { try { cb.onResult(failed) } catch (_: Throwable) {} }
             return
         }
@@ -772,8 +837,19 @@ object FluteStreamResolver {
                 }
                 return np
             }
+            val innerErr = client.consumeStreamFailure(videoId)
+            if (innerErr.contains("UNPLAYABLE")
+                || np.error.contains("UNPLAYABLE")) {
+                markUnplayable(videoId)
+            }
             return AudioResult().apply {
-                error = np.error.ifEmpty { "InnerTube + NewPipeExtractor failed" }
+                error = when {
+                    innerErr.contains("UNPLAYABLE") ->
+                        "UNPLAYABLE (InnerTube: $innerErr) + " +
+                            "NewPipe: ${np.error}"
+                    np.error.isNotEmpty() -> np.error
+                    else -> "InnerTube + NewPipeExtractor failed"
+                }
             }
         }
         // Urgent (tap/Next/retry): InnerTube + NewPipe race, pehla
@@ -892,12 +968,30 @@ object FluteStreamResolver {
                 try { NewPipeFallback.cancel(videoId) } catch (_: Throwable) {}
             }
         }
+        val innerErr = client.consumeStreamFailure(videoId)
+        if (innerErr.contains("UNPLAYABLE")
+            || lastError.contains("UNPLAYABLE")) {
+            markUnplayable(videoId)
+        }
         return AudioResult().apply {
-            error = lastError.ifEmpty { "InnerTube + NewPipeExtractor failed" }
+            error = when {
+                innerErr.contains("UNPLAYABLE") ->
+                    "UNPLAYABLE (InnerTube: $innerErr) + " +
+                    "NewPipe: $lastError"
+                lastError.isNotEmpty() -> lastError
+                else -> "InnerTube + NewPipeExtractor failed"
+            }
         }
     }
 
     private fun finish(holder: InFlight, result: AudioResult) {
+        // Success = UNPLAYABLE saboot purana tha; negative
+        // cache aur bacha hua failure note dono saaf.
+        if (result.url.isNotEmpty()) {
+            unplayableUntil.remove(holder.videoId)
+            try { client.consumeStreamFailure(holder.videoId) }
+            catch (_: Throwable) {}
+        }
         val waiters: List<AudioCallback>
         synchronized(holder) {
             if (holder.done) return
@@ -1284,6 +1378,10 @@ object FluteStreamResolver {
             }
             val failedBefore = failedUntil.size
             failedUntil.entries.removeIf { it.value <= now }
+            unplayableUntil.entries.removeIf { it.value <= now }
+            unplayableLogAt.entries.removeIf {
+                !unplayableUntil.containsKey(it.key)
+            }
             val removed = urls + (stashBefore - alternateStash.size) +
                 (failedBefore - failedUntil.size)
             if (removed > 0) {

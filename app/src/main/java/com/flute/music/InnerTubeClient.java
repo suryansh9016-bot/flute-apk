@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -328,6 +329,37 @@ public class InnerTubeClient {
     private final AtomicInteger searchGen = new AtomicInteger();
     private final AtomicInteger artistGen = new AtomicInteger();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    // UNPLAYABLE negative-cache saboot (2026-12-30): fast path
+    // fail par null deta tha, playability status sirf log me
+    // reh jata tha — resolver ko pata hi nahi chalta tha ki
+    // video UNPLAYABLE hai ya network mara, isliye har
+    // neighbour/prefetch/repeat wahi extraction dobara
+    // hammer karta tha. Ab aakhri fast failure per-video
+    // yahan rakho; resolver consume karke 20m negative cache
+    // lagata hai (sirf tab jab NewPipe bhi fail ho). ON:
+    // getStreamFastSync/token leg failure, clear: consume ya
+    // agli koshish ki shuruaat, reader: FluteStreamResolver.
+    private final ConcurrentHashMap<String, String>
+            lastStreamFailureByVideo = new ConcurrentHashMap<>();
+
+    /** Aakhri fast-path failure padho aur hatao (ek baar). */
+    public String consumeStreamFailure(String videoId) {
+        if (videoId == null) return "";
+        String err = lastStreamFailureByVideo.remove(videoId);
+        return err == null ? "" : err;
+    }
+
+    private void noteStreamFailure(String videoId, String err) {
+        if (videoId == null || videoId.isEmpty()
+                || err == null || err.isEmpty()) return;
+        if (lastStreamFailureByVideo.size() > 128) {
+            lastStreamFailureByVideo.clear();
+        }
+        lastStreamFailureByVideo.merge(videoId, err,
+                (oldErr, newErr) -> oldErr.contains("UNPLAYABLE")
+                        ? oldErr : newErr);
+    }
 
     // ------------------------------------------------------------------
     // Data
@@ -1388,6 +1420,7 @@ public class InnerTubeClient {
         // warna ladder poora deadline kha kar token leg ko budget
         // ke bahar dhakel deti thi. Degraded (chhota) budget me
         // reserve nahi — wahan fail-fast hi sahi hai.
+        lastStreamFailureByVideo.remove(videoId);
         long ladderDeadlineMs = deadlineMs >= 2500
                 ? deadlineMs - TOKEN_LEG_RESERVE_MS : deadlineMs;
         StringBuilder err = new StringBuilder();
@@ -1401,6 +1434,7 @@ public class InnerTubeClient {
         StreamResult withToken = runTokenLegWithinBudget(
                 videoId, preferClass, deadlineMs, start, false);
         if (withToken != null) return withToken;
+        noteStreamFailure(videoId, err.toString());
         DiagnosticsLog.log("ENGINE", "InnerTube fast path failed for \""
                 + videoId + "\" (" + err + ") in "
                 + (System.currentTimeMillis() - start) + "ms");
@@ -1518,6 +1552,10 @@ public class InnerTubeClient {
         }
         boolean unplayable =
                 tokenErr.toString().contains("UNPLAYABLE");
+        if (unplayable) {
+            noteStreamFailure(videoId,
+                    "WEB_REMIX: " + tokenErr.toString());
+        }
         // #17: backoff abhi nahi — pehle fresh retry ko ek
         // mauka (neeche). Backoff wahi lagta hai jahan retry
         // khatm hota hai aur result phir bhi UNPLAYABLE hai.

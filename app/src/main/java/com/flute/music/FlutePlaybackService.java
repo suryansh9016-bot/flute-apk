@@ -704,6 +704,7 @@ public class FlutePlaybackService extends MediaSessionService {
             webEngineMetadata = buildWebEngineMetadata();
             webEnginePositionUpdatedAtMs = now;
             sWebEngineActive = true;
+            FluteDataUsage.noteIframeActive(true);
             sWebEnginePlaying = playing;
             sNativePlaying = false;
             persistPlaybackIntent(false, false, 0);
@@ -812,6 +813,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private void clearWebEngineMode(String reason) {
         if (!sWebEngineActive) return;
         sWebEngineActive = false;
+        FluteDataUsage.noteIframeActive(false);
         sWebEnginePlaying = false;
         releaseWebEngineWakeLock(true);
         syncWifiLock("web engine clear: " + reason);
@@ -3646,6 +3648,69 @@ public class FlutePlaybackService extends MediaSessionService {
                         && clamped != intended
                         && !playingMatchesSync
                         && (sameQueue || intendedEntryIntact);
+                // Native index final (2026-12-30 ping-pong
+                // index0/1): staleSync ka 2s grace khatm hone
+                // ke baad bhi web sync bajte Exo item ka
+                // pointer wapas nahi le ja sakta. Queue
+                // content accept hota hai, sirf index override
+                // rukta hai. Player asal me native entry par
+                // ho aur wahi entry incoming queue me native
+                // index par intact ho, tabhi — queue edit se
+                // current hata/reorder hua to sync jeet-ta hai,
+                // iframe (web engine) me sync hi saboot hai,
+                // pending advance me intended pointer jeet-ta
+                // hai (staleSync upar). Rule: FluteQueueOwner.
+                boolean nativeEntryIntact = false;
+                boolean playerHoldsNative = false;
+                if (!sWebEngineActive && sPendingAdvanceIndex < 0
+                        && !mergeTail && clamped != sNativeQueueIndex
+                        && sNativeQueueIndex >= 0
+                        && sNativeQueueIndex < next.size()
+                        && sNativeQueueIndex < sNativeQueue.size()) {
+                    JSONObject incomingNative =
+                            next.get(sNativeQueueIndex);
+                    JSONObject storedNative =
+                            sNativeQueue.get(sNativeQueueIndex);
+                    String nVid = storedNative.optString("videoId", "");
+                    String nInst = storedNative.optString("instanceId", "");
+                    nativeEntryIntact = !nVid.isEmpty()
+                            && nVid.equals(incomingNative
+                                    .optString("videoId", ""))
+                            && (nInst.isEmpty() || nInst.equals(
+                                    incomingNative.optString(
+                                            "instanceId", "")));
+                    if (nativeEntryIntact) {
+                        try {
+                            FlutePlaybackService svcHold = sInstance;
+                            MediaItem held = svcHold != null
+                                    && svcHold.player != null
+                                    ? svcHold.player
+                                            .getCurrentMediaItem()
+                                    : null;
+                            int heldState = svcHold != null
+                                    && svcHold.player != null
+                                    ? svcHold.player.getPlaybackState()
+                                    : Player.STATE_IDLE;
+                            playerHoldsNative = held != null
+                                    && held.mediaId != null
+                                    && heldState != Player.STATE_IDLE
+                                    && heldState != Player.STATE_ENDED
+                                    && nVid.equals(
+                                            videoIdOf(held.mediaId))
+                                    && (nInst.isEmpty() || nInst.equals(
+                                            instanceIdOf(held.mediaId)));
+                        } catch (Throwable ignored) {
+                            playerHoldsNative = false;
+                        }
+                    }
+                }
+                boolean nativeIndexFinal =
+                        FluteQueueOwner.nativeIndexFinal(
+                                sNativeQueueIndex, clamped,
+                                sWebEngineActive,
+                                sPendingAdvanceIndex >= 0, mergeTail,
+                                playingMatchesSync, nativeEntryIntact,
+                                playerHoldsNative);
                 // A sync that CONFIRMS the intended index/entry is
                 // not stale and must not discard the in-flight
                 // advance (generation bump) before it lands.
@@ -3698,6 +3763,16 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("STATE", "stale queue sync ignored — "
                             + "keeping advance index " + sNativeQueueIndex
                             + " (sync carried " + clamped + ")");
+                } else if (nativeIndexFinal) {
+                    // Pointer waisa hi; generation bump nahi
+                    // (advance discard nahi hua), card native
+                    // gaane ka hi hai. Signature incoming wali
+                    // rehti hai taaki wahi sync replay par
+                    // idempotent rahe, pointer fir bhi native.
+                    DiagnosticsLog.log("STATE",
+                            "native index final — web sync index "
+                            + clamped + " override roka, native index "
+                            + sNativeQueueIndex + " hi final");
                 } else if (confirmsAdvance) {
                     sNativeQueueIndex = clamped;
                 } else {
@@ -9118,30 +9193,48 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
-    /** v1.8.33 Repeat 2 double Next: advance to the next playable
-     *  entry (it then repeats — player stays REPEAT_MODE_ONE). At
-     *  the queue end the web's double Next runs the similar-songs
-     *  refill, so native does the same; if no refill can start,
-     *  restart current rather than stopping dead. The advance
-     *  fires TrackChanged, which syncs the web pointer — the web
-     *  double-tap handler is not involved, so no double-advance. */
+    /** v1.8.33 Repeat 2 double Next: the native queue owner
+     *  decides, the web only mirrors via TrackChanged. Advance
+     *  to the next playable entry (it then repeats — player
+     *  stays REPEAT_MODE_ONE, so natural end repeats that same
+     *  song, never the whole playlist). At the last song of a
+     *  playlist/pure queue the explicit second Next wraps to
+     *  the first playable entry of that same queue and repeats
+     *  it — before, it restarted the last song forever (Next
+     *  stuck there; the web path even paused/stopped). A
+     *  1-song playlist restarts itself. Search/radio queue end
+     *  runs the radio refill; if no refill can start, restart
+     *  current rather than stopping dead. Decision table:
+     *  FluteRepeatNative.advanceTarget. */
     private void repeat2AdvanceNext(String surface) {
         int target;
+        int current;
+        boolean pureQueue = sQueueIsPlaylist || sQueueNoRefillAtEnd;
         synchronized (sNativeQueueLock) {
-            target = findPlayableIndexLocked(sNativeQueueIndex + 1, +1);
+            current = sNativeQueueIndex;
+            boolean[] playable = new boolean[sNativeQueue.size()];
+            for (int i = 0; i < sNativeQueue.size(); i++) {
+                JSONObject e = sNativeQueue.get(i);
+                playable[i] = e != null
+                        && !e.optString("videoId", "").isEmpty();
+            }
+            target = FluteRepeatNative.advanceTarget(
+                    playable, current, pureQueue);
         }
-        if (target >= 0) {
-            DiagnosticsLog.log("NOTIF", surface + " — repeat-2 second Next within 5s, advancing to index " + target);
+        if (target >= 0 && target != current) {
+            DiagnosticsLog.log("NOTIF", surface
+                    + " — repeat-2 second Next within 5s, advancing to index "
+                    + target + (target < current
+                            ? " (playlist last -> first, wahi repeat hoga)"
+                            : ""));
             advanceToQueueIndex(target, +1);
             return;
         }
-        // Repeat-2 playlist rule (2026-12-29): playlist/pure queue
-        // khatam ho to wahi gaana ruke/repeat ho — poori playlist
-        // wrap nahi, radio refill nahi. Sirf search/radio session
-        // me queue-end refill chalega.
-        if (sQueueIsPlaylist || sQueueNoRefillAtEnd) {
+        if (target == current) {
+            // Lone playable entry of a pure queue: nowhere to
+            // advance, restart it (it keeps repeating).
             DiagnosticsLog.log("NOTIF", surface
-                    + " — repeat-2 queue end playlist, wahi gaana restart (no wrap/refill)");
+                    + " — repeat-2 second Next, ek hi gaana playlist me, wahi restart");
             restartCurrentForRepeat(surface);
             return;
         }
@@ -11919,6 +12012,7 @@ public class FlutePlaybackService extends MediaSessionService {
         releaseWebEngineWakeLock(true);
         sWebEnginePlaying = false;
         sWebEngineActive = false;
+        FluteDataUsage.noteIframeActive(false);
         cancelErrorRetry("onDestroy");
         disarmStallWatchdog(true);
         unregisterNetworkDiagnostics();

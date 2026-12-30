@@ -121,6 +121,27 @@ final class FluteDataUsage {
     private static final AtomicLong sPhotoWebBytes = new AtomicLong();
     private static final AtomicLong sPhotoCacheHits = new AtomicLong();
     private static final AtomicLong sPhotoCacheMisses = new AtomicLong();
+    // Iframe video hisaab (2026-12-30): Chromium iframe ke andar
+    // googlevideo stream karta hai, bytes kisi counter me nahi
+    // aate, TrafficStats me aate hain = Baaki. Iframe kitni der
+    // chala ye gin lo, web bacha hissa iframe line ko naam dega.
+    private static final AtomicLong sIframeActiveMs = new AtomicLong();
+    private static final AtomicLong sIframeSessions = new AtomicLong();
+    private static volatile long sIframeSinceMs = 0L;
+    static synchronized void noteIframeActive(boolean active) {
+        long now = System.currentTimeMillis();
+        if (active && sIframeSinceMs == 0L) {
+            sIframeSinceMs = now; sIframeSessions.incrementAndGet();
+        } else if (!active && sIframeSinceMs != 0L) {
+            sIframeActiveMs.addAndGet(Math.max(0L, now - sIframeSinceMs));
+            sIframeSinceMs = 0L;
+        }
+    }
+    static long iframeActiveMsNow() {
+        long v = sIframeActiveMs.get();
+        if (sIframeSinceMs != 0L) v += Math.max(0L, System.currentTimeMillis() - sIframeSinceMs);
+        return v;
+    }
 
     /** URL/host -> bucket index. Kabhi throw nahi. */
     static int hostBucketIndex(String urlOrHost) {
@@ -368,7 +389,7 @@ final class FluteDataUsage {
             if (url == null || url.isEmpty()) return;
             String u = url.toLowerCase(java.util.Locale.ROOT);
             int idx;
-            if (u.contains("googlevideo.com") || u.contains("/videoplayback")) idx = 0;
+            if (u.contains("googlevideo.com") || u.contains("/videoplayback")) idx = 4; // iframe video
             else if (u.contains("firestore.googleapis.com")
                     || u.contains("firebaseio.com")
                     || u.contains("identitytoolkit.googleapis.com")
@@ -484,6 +505,8 @@ final class FluteDataUsage {
             o.put("photoWebBytes", sPhotoWebBytes.get());
             o.put("photoCacheHits", sPhotoCacheHits.get());
             o.put("photoCacheMisses", sPhotoCacheMisses.get());
+            o.put("iframeActiveMs", iframeActiveMsNow());
+            o.put("iframeSessions", sIframeSessions.get());
             o.put("songsStarted", sSongsStarted.get());
             // Web parse contract (2026-12-24 Love Exit log: naam
             // alag the, web andaaz par gir gaya tha).

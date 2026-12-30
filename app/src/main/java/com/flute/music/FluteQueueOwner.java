@@ -135,6 +135,41 @@ public final class FluteQueueOwner {
     }
 
     /**
+     * Native index final (2026-12-30, ping-pong index0/1):
+     * playback/queue owner native ek hai, web sirf dikhaye.
+     * Web sync queue CONTENT author kar sakta hai (edit,
+     * refill, Dhun reorder), par bajte/load hue native item
+     * ka pointer sync se override nahi hoga. Pehle stale-sync
+     * guard sirf advance ke 2s grace tak tha: iframe index0
+     * khatm -> Exo index1 land -> der se aaya debounced web
+     * sync index0 le aaya -> pointer/reconcile wapas 0 ->
+     * UNPLAYABLE extraction/iframe -> fir 1, yahi ping-pong
+     * tha. Ab jab native player asal me usi entry par hai
+     * jo incoming queue me native index par waisi hi hai,
+     * sync ka alag index ignore hota hai — chahe kitni bhi
+     * der baad aaye. Asal web jump explicit play/seek se
+     * native item pehle badalta hai (landing pointer set
+     * karti hai), isliye woh is rule se nahi rukta; iframe
+     * (web engine) ke dauraan caller ye rule lagata hi nahi,
+     * wahan sync hi pointer ka saboot hai.
+     */
+    public static boolean nativeIndexFinal(
+            int nativeIndex, int syncIndex,
+            boolean webEngineActive, boolean advancePending,
+            boolean mergeTail, boolean playingMatchesSync,
+            boolean nativeEntryIntactInSync,
+            boolean playerHoldsNativeEntry) {
+        return nativeIndex >= 0
+                && syncIndex != nativeIndex
+                && !webEngineActive
+                && !advancePending
+                && !mergeTail
+                && !playingMatchesSync
+                && nativeEntryIntactInSync
+                && playerHoldsNativeEntry;
+    }
+
+    /**
      * Deterministic FNV-1a signature over canonical queue rows plus
      * pointer/session flags. The web computes the same shape of
      * signature to decide when its revision must increment; native

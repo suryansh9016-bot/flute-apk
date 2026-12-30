@@ -112,6 +112,41 @@ public final class FluteRepeatNative {
         return onTap(next, trackKey, System.currentTimeMillis());
     }
 
+    /**
+     * Target index for a Repeat-2 second-Next advance — the
+     * native queue owner decides, the web only mirrors (web
+     * fallback mirror: lib/repeat2.ts repeat2AdvanceTarget).
+     * Natural end never reaches here: REPEAT_MODE_ONE repeats
+     * the SAME song, last playlist song included, never the
+     * whole playlist and never stuck ENDED. This is only the
+     * explicit second Next within 5s: advance one playable
+     * entry and that song repeats; at the last song of a
+     * playlist/pure queue wrap to the FIRST playable entry of
+     * that same queue (explicit double-Next only), so Next is
+     * never a dead/stuck tap there; a 1-song playlist restarts
+     * itself; a search/radio queue end returns -1 so the radio
+     * refill decides (no wrap).
+     *
+     * @param playable    playable[i] = entry i has a videoId
+     * @param pureQueue   playlist / no-refill-at-end session
+     * @return advance/wrap index, currentIndex for a lone pure
+     *         entry (restart), or -1 for refill / none playable
+     */
+    public static int advanceTarget(boolean[] playable,
+                                    int currentIndex,
+                                    boolean pureQueue) {
+        if (playable == null || playable.length == 0) return -1;
+        for (int i = currentIndex + 1; i < playable.length; i++) {
+            if (playable[i]) return i;
+        }
+        if (!pureQueue) return -1;
+        for (int i = 0; i < playable.length; i++) {
+            if (playable[i] && i != currentIndex) return i;
+        }
+        return currentIndex >= 0 && currentIndex < playable.length
+                && playable[currentIndex] ? currentIndex : -1;
+    }
+
     /** Disarm both directions. Called when Repeat 2 is switched
      *  off (any other repeat mode), so re-entering Repeat 2 never
      *  inherits a half-armed double from before. */
