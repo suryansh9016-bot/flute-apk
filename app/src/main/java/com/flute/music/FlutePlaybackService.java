@@ -4893,8 +4893,13 @@ public class FlutePlaybackService extends MediaSessionService {
                         CacheWriter writer = new CacheWriter(cds, spec,
                                 null, (requestLength, bytesCached,
                                         newBytesCached) ->
-                                        FluteDataUsage.notePrecacheBytes(
-                                                newBytesCached));
+                                        {
+                                            FluteDataUsage.notePrecacheBytes(
+                                                    newBytesCached);
+                                            FluteDataUsage.noteHostBytesOnly(
+                                                    FluteDataUsage.hostBucketIndex(url),
+                                                    newBytesCached);
+                                        });
                         job.writer = writer;
                         if (job.cancelled) {
                             try { writer.cancel(); }

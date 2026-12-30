@@ -247,6 +247,7 @@ public final class FluteAudioCache {
 
     /** Upstream read bytes ginne wala patla wrapper. */
     private static final class CountingDataSource implements DataSource {
+        private int hostBucket = 3; // googlevideo default
         private final DataSource upstream;
         CountingDataSource(DataSource upstream) { this.upstream = upstream; }
         @Override public void addTransferListener(
@@ -255,12 +256,21 @@ public final class FluteAudioCache {
         }
         @Override public long open(DataSpec dataSpec)
                 throws java.io.IOException {
+            try {
+                String u = dataSpec.uri == null ? ""
+                        : dataSpec.uri.toString();
+                hostBucket = FluteDataUsage.hostBucketIndex(u);
+                FluteDataUsage.noteHostRequest(u);
+            } catch (Throwable ignored) {}
             return upstream.open(dataSpec);
         }
         @Override public int read(byte[] buffer, int offset, int length)
                 throws java.io.IOException {
             int n = upstream.read(buffer, offset, length);
-            if (n > 0) FluteDataUsage.noteAudioBytes(n);
+            if (n > 0) {
+                FluteDataUsage.noteAudioBytes(n);
+                FluteDataUsage.noteHostBytesOnly(hostBucket, n);
+            }
             return n;
         }
         @Override public Uri getUri() { return upstream.getUri(); }

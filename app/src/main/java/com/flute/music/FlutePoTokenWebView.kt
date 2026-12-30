@@ -423,6 +423,8 @@ class FlutePoTokenWebView private constructor(
                     }
                     if (resBytes > 0) {
                         FluteDataUsage.noteVisitorBytes(resBytes)
+                        FluteDataUsage.noteHostBytes(
+                            chain.request().url.toString(), resBytes)
                     }
                 } catch (_: Throwable) {}
                 response

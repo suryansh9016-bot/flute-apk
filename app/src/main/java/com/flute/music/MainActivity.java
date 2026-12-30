@@ -443,11 +443,27 @@ public class MainActivity extends Activity {
      * the worker is network-first for navigations, so once the HTTP
      * cache is gone the next load fetches fresh and re-caches that.
      */
-    /** #35: memory pressure — drop the WebView RAM cache
-     *  (clearCache(false): disk cache stays, page/playback
-     *  untouched). UI thread only. */
+    /** #35: memory pressure — drop the WebView RAM cache ONLY
+     *  (clearCache(false): disk HTTP cache + FlutePhotoCache
+     *  disk photo cache dono rehte hain, page/playback
+     *  untouched). UI thread only.
+     *  Baaki-34MB (2026-12-30): log me 6 minute me 15+ trim
+     *  aaye, Application + Service dono yahi bulate the — RAM
+     *  cache baar-baar udne se wahi cover photo dobara decode/
+     *  download hoti thi. Ab 5 minute me ek baar se zyada
+     *  nahi; disk cache trim par KABHI nahi udta (sirf
+     *  clearCacheOnUpdate, version badalne par ek baar). */
+    private static volatile long sLastTrimCacheDropMs = 0L;
     void dropWebViewCacheForTrim() {
+        long now = System.currentTimeMillis();
+        if (now - sLastTrimCacheDropMs < 5 * 60_000L) {
+            return;
+        }
+        sLastTrimCacheDropMs = now;
         try {
+            DiagnosticsLog.log("STATE",
+                    "trim: WebView RAM cache saaf (disk/photo"
+                    + " disk cache untouched, 5min throttle)");
             runOnUiThread(() -> {
                 try {
                     if (webView != null) webView.clearCache(false);
@@ -944,7 +960,15 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {}
                 WebResourceResponse local =
                         FluteWebBundle.intercept(MainActivity.this, request);
-                return local != null ? local
+                if (local != null) return local;
+                // Photo disk cache (2026-12-30 Baaki 34MB): cover/
+                // avatar photo native disk cache se, bytes host-
+                // wise gine jate hain, trim par disk nahi udta —
+                // wahi HD photo baar-baar net nahi khaati. Fail
+                // par null = WebView khud lata hai, photo dikhegi.
+                WebResourceResponse photo =
+                        FlutePhotoCache.intercept(MainActivity.this, request);
+                return photo != null ? photo
                         : super.shouldInterceptRequest(view, request);
             }
 

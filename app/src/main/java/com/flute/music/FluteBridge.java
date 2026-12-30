@@ -810,6 +810,7 @@ public class FluteBridge {
                 while ((n = reader.read(buf)) > 0) body.append(buf, 0, n);
             }
             FluteDataUsage.noteSearchHomeBytes(wire.wireBytes());
+            FluteDataUsage.noteHostBytes(url, wire.wireBytes());
             JSONArray data = new JSONObject(body.toString())
                     .optJSONArray("data");
             if (data == null) return "";

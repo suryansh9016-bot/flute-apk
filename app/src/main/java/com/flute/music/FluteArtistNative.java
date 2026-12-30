@@ -696,13 +696,23 @@ final class FluteArtistNative {
             conn.setConnectTimeout(Math.min(ms, 4000));
             conn.setReadTimeout(ms);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Accept-Encoding", "gzip");
             int status = conn.getResponseCode();
             // Overall leg deadline, not just per-read: a slow-
             // drip body must not outlive the web leg's abort.
             long deadline = System.currentTimeMillis() + ms;
-            String body = readBody(status >= 400
-                    ? conn.getErrorStream()
-                    : conn.getInputStream(), deadline);
+            // Wire bytes gino (2026-12-30 Baaki audit): ye leg
+            // pehle gina hi nahi jata tha.
+            FluteDataUsage.WireReader wire = FluteDataUsage.openWire(conn,
+                    status >= 400 ? conn.getErrorStream()
+                            : conn.getInputStream());
+            String body;
+            try {
+                body = readBody(wire.stream, deadline);
+            } finally {
+                FluteDataUsage.noteSearchHomeBytes(wire.wireBytes());
+            FluteDataUsage.noteHostBytes(url, wire.wireBytes());
+            }
             if (status < 200 || status >= 300) {
                 // An HTTP error is a FAILURE, not an empty result
                 // (web rule): a 429 body parsed as JSON has no

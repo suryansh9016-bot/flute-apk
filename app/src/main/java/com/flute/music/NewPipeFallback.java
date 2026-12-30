@@ -433,6 +433,7 @@ final class NewPipeFallback {
                     body = readAllWire(conn, in, readDeadline, wire);
                     long bodyBytes = wire[0];
                     FluteDataUsage.noteExtractionNewPipeRequest(bodyBytes);
+                    FluteDataUsage.noteHostBytes("youtube.com", bodyBytes);
                     try {
                         long[] st = JOB_STATS.get();
                         if (st != null) {

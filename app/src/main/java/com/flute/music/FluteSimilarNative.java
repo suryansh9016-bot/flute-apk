@@ -712,6 +712,7 @@ final class FluteSimilarNative {
             String body = readCappedWire(conn,
                     conn.getInputStream(), wire);
             FluteDataUsage.noteSearchHomeBytes(wire[0]);
+            FluteDataUsage.noteHostBytes("itunes.apple.com", wire[0]);
             JSONArray results =
                     new JSONObject(body).optJSONArray("results");
             if (results == null) return null;

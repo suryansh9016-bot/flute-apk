@@ -561,6 +561,7 @@ final class FluteWebBundle {
                 byte[] body = readAll(in, MAX_FILE_BYTES);
                 if (body == null) return null;
                 FluteDataUsage.noteBundleBytes(body.length);
+                FluteDataUsage.noteHostBytes("github.io", body.length);
                 return new IndexFetch(false, body, etag);
             }
         } catch (Throwable t) {
@@ -583,6 +584,7 @@ final class FluteWebBundle {
                 byte[] body = readAll(in, MAX_FILE_BYTES);
                 if (body != null) {
                     FluteDataUsage.noteBundleBytes(body.length);
+                FluteDataUsage.noteHostBytes("github.io", body.length);
                 }
                 return body;
             }

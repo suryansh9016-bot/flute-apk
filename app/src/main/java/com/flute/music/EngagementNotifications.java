@@ -817,6 +817,7 @@ final class EngagementNotifications {
             // me hain, isliye artworkBytes me sachhe gine jate
             // hain (notification loader wale sirf loads ginte).
             FluteDataUsage.noteArtworkBytes(bytes.length);
+            FluteDataUsage.noteHostBytes(url, bytes.length);
             FluteDataUsage.noteArtworkLoad();
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;

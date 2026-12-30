@@ -2084,6 +2084,7 @@ public class InnerTubeClient {
                                 System.currentTimeMillis() + 60_000,
                                 visitorWire);
                         FluteDataUsage.noteVisitorBytes(visitorWire[0]);
+                        FluteDataUsage.noteHostBytes("youtube.com", visitorWire[0]);
                         // Fully read+closed: keep-alive pool reuse
                         // instead of disconnect in finally.
                         conn = null;
@@ -2406,6 +2407,7 @@ public class InnerTubeClient {
             } else {
                 FluteDataUsage.noteSearchHomeBytes(bytes);
             }
+            FluteDataUsage.noteHostBytes("youtube.com", bytes);
         } catch (Throwable ignored) {
         }
     }

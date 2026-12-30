@@ -92,6 +92,101 @@ final class FluteDataUsage {
             sWebViewRequests[i] = new AtomicLong();
         }
     }
+    // Host/domain-wise hisaab (2026-12-30, Baaki 34MB): category
+    // se pata nahi chalta tha data kis URL par gaya. Ab har
+    // native leg + WebView photo intercept apne host bucket me
+    // wire bytes ginta hai; WebView request ginti bhi host se.
+    // Agle log me Baaki ka naam seedha dikhega: ytimg /
+    // googleusercontent / mzstatic photo, googlevideo audio,
+    // youtube extraction/search, github bundle, firestore sync.
+    static final String[] HOST_BUCKETS = {
+        "ytimg", "googleusercontent", "mzstatic", "googlevideo",
+        "youtube", "github", "firestore", "itunes", "spotify",
+        "other-host"
+    };
+    private static final AtomicLong[] sHostBytes = new AtomicLong[HOST_BUCKETS.length];
+    private static final AtomicLong[] sHostCounts = new AtomicLong[HOST_BUCKETS.length];
+    private static final AtomicLong[] sHostCacheHits = new AtomicLong[HOST_BUCKETS.length];
+    static {
+        for (int i = 0; i < HOST_BUCKETS.length; i++) {
+            sHostBytes[i] = new AtomicLong();
+            sHostCounts[i] = new AtomicLong();
+            sHostCacheHits[i] = new AtomicLong();
+        }
+    }
+    // WebView photo bytes jo FlutePhotoCache intercept par asal
+    // download hue (disk hit = 0 network, alag ginti). Pehle
+    // 114 photo ka size 0 gina jata tha (cross-origin
+    // transferSize chhupa), saara Baaki me girta tha.
+    private static final AtomicLong sPhotoWebBytes = new AtomicLong();
+    private static final AtomicLong sPhotoCacheHits = new AtomicLong();
+    private static final AtomicLong sPhotoCacheMisses = new AtomicLong();
+
+    /** URL/host -> bucket index. Kabhi throw nahi. */
+    static int hostBucketIndex(String urlOrHost) {
+        try {
+            String u = urlOrHost == null ? ""
+                    : urlOrHost.toLowerCase(java.util.Locale.ROOT);
+            if (u.contains("ytimg.com")) return 0;
+            if (u.contains("googleusercontent.com")
+                    || u.contains("ggpht.com")) return 1;
+            if (u.contains("mzstatic.com")) return 2;
+            if (u.contains("googlevideo.com")
+                    || u.contains("/videoplayback")) return 3;
+            if (u.contains("youtube.com") || u.contains("youtubei")
+                    || u.contains("youtu.be")) return 4;
+            if (u.contains("github.io")
+                    || u.contains("githubusercontent.com")) return 5;
+            if (u.contains("firestore.googleapis.com")
+                    || u.contains("firebaseio.com")
+                    || u.contains("identitytoolkit.googleapis.com")
+                    || u.contains("securetoken.googleapis.com")) return 6;
+            if (u.contains("itunes.apple.com")
+                    || u.contains("mzstatic")) return 7;
+            if (u.contains("spotify.com")
+                    || u.contains("scdn.co")) return 8;
+            return 9;
+        } catch (Throwable ignored) {
+            return 9;
+        }
+    }
+
+    /** Ek native leg ke wire bytes host bucket me. */
+    static void noteHostBytes(String urlOrHost, long bytes) {
+        if (bytes <= 0) return;
+        int i = hostBucketIndex(urlOrHost);
+        sHostBytes[i].addAndGet(bytes);
+        sHostCounts[i].incrementAndGet();
+    }
+
+    /** Audio upstream jaise per-read ginne walo ke liye:
+     *  count badhaye bina sirf bytes (request ginti open par). */
+    static void noteHostBytesOnly(int bucket, long bytes) {
+        if (bytes <= 0 || bucket < 0
+                || bucket >= HOST_BUCKETS.length) return;
+        sHostBytes[bucket].addAndGet(bytes);
+    }
+
+    static void noteHostRequest(String urlOrHost) {
+        sHostCounts[hostBucketIndex(urlOrHost)].incrementAndGet();
+    }
+
+    static void noteHostCacheHit(String urlOrHost) {
+        sHostCacheHits[hostBucketIndex(urlOrHost)].incrementAndGet();
+    }
+
+    /** WebView photo asal download (intercept miss). */
+    static void notePhotoWebBytes(String url, long bytes) {
+        if (bytes > 0) sPhotoWebBytes.addAndGet(bytes);
+        sPhotoCacheMisses.incrementAndGet();
+        // Request ginti noteWebViewRequest pehle hi kar chuka.
+        noteHostBytesOnly(hostBucketIndex(url), bytes);
+    }
+
+    static void notePhotoCacheHit(String url) {
+        sPhotoCacheHits.incrementAndGet();
+        noteHostCacheHit(url);
+    }
 
     // Ek hi gaana transition + isPlaying dono se na gina jaye:
     // aakhri gina mediaId yaad rakho. REPEAT (repeat-one restart)
@@ -298,6 +393,7 @@ final class FluteDataUsage {
                     || u.contains("lastfm")) idx = 2;
             else idx = 7;
             sWebViewRequests[idx].incrementAndGet();
+            noteHostRequest(u);
         } catch (Throwable ignored) {
         }
     }
@@ -368,13 +464,36 @@ final class FluteDataUsage {
                 wv.put(WEBVIEW_CATS[i], sWebViewRequests[i].get());
             }
             o.put("webViewRequests", wv);
+            JSONObject hb = new JSONObject();
+            JSONObject hc = new JSONObject();
+            JSONObject hh = new JSONObject();
+            for (int i = 0; i < HOST_BUCKETS.length; i++) {
+                if (sHostBytes[i].get() > 0) {
+                    hb.put(HOST_BUCKETS[i], sHostBytes[i].get());
+                }
+                if (sHostCounts[i].get() > 0) {
+                    hc.put(HOST_BUCKETS[i], sHostCounts[i].get());
+                }
+                if (sHostCacheHits[i].get() > 0) {
+                    hh.put(HOST_BUCKETS[i], sHostCacheHits[i].get());
+                }
+            }
+            o.put("hostBytes", hb);
+            o.put("hostCounts", hc);
+            o.put("hostCacheHits", hh);
+            o.put("photoWebBytes", sPhotoWebBytes.get());
+            o.put("photoCacheHits", sPhotoCacheHits.get());
+            o.put("photoCacheMisses", sPhotoCacheMisses.get());
             o.put("songsStarted", sSongsStarted.get());
             // Web parse contract (2026-12-24 Love Exit log: naam
             // alag the, web andaaz par gir gaya tha).
             o.put("totalBytes", rxSession >= 0 && txSession >= 0
                     ? rxSession + txSession : -1L);
             o.put("songsPlayed", sSongsStarted.get());
-            o.put("photoBytes", sArtworkBytes.get());
+            // Photo kul = notification artwork + WebView photo
+            // intercept download. Dono asal network bytes.
+            o.put("photoBytes",
+                    sArtworkBytes.get() + sPhotoWebBytes.get());
             o.put("metered", isMetered(ctx));
             return o.toString();
         } catch (Throwable ignored) {
