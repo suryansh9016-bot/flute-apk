@@ -7846,6 +7846,42 @@ public class FlutePlaybackService extends MediaSessionService {
         }
     }
 
+    private long stallNetworkResetAtMs = 0;
+
+    /** Network switch (wifi<->cellular / validated badlav) par
+     *  stall watchdog ka purana stage/clock naye network ko
+     *  saza deta tha: switch ke turant baad stage 3/4 terminal
+     *  ho jata, jabki loader ko naye socket par mauka hi nahi
+     *  mila. Switch par stage+clock reset aur seek-kick, taaki
+     *  gaana naye network par wahi position se chale. Flap
+     *  loop rokne ko 30s me ek reset; error-incident budget
+     *  apni jagah bound rakhta hai. User-pause/web-engine par
+     *  kuch nahi. */
+    private void resetStallWatchdogForNetworkChange(String why) {
+        try {
+            long now = System.currentTimeMillis();
+            if (now - stallNetworkResetAtMs < 30_000L) return;
+            if (sWebEngineActive || sUserPaused || player == null
+                    || !player.getPlayWhenReady()
+                    || player.getPlaybackState()
+                            != Player.STATE_BUFFERING
+                    || player.getCurrentMediaItem() == null) return;
+            stallNetworkResetAtMs = now;
+            stallStage = 0;
+            stallLastProgressAtMs = now;
+            stallLastCheckAtMs = now;
+            stallLastBufferedMs = player.getBufferedPosition();
+            stallLastPositionMs = player.getCurrentPosition();
+            DiagnosticsLog.log("NETWORK",
+                    "network switch (" + why + ") BUFFERING me — "
+                    + "stall watchdog reset + seek-kick pos="
+                    + stallLastPositionMs + "ms");
+            ensureCardPosted("network-switch kick");
+            player.seekTo(Math.max(0, stallLastPositionMs));
+            armStallWatchdog();
+        } catch (Throwable ignored) {}
+    }
+
     private void disarmStallWatchdog(boolean resetStage) {
         try {
             mainHandler.removeCallbacks(stallWatchdogRunnable);
@@ -7923,23 +7959,9 @@ public class FlutePlaybackService extends MediaSessionService {
                         // stall watchdog / 8s read timeout. A new
                         // default network while BUFFERING >2.5s
                         // seek-kicks the loader onto it now.
-                        mainHandler.post(() -> {
-                            try {
-                                if (!sWebEngineActive && player != null
-                                        && player.getPlayWhenReady()
-                                        && player.getPlaybackState()
-                                                == Player.STATE_BUFFERING
-                                        && bufferingSinceMs > 0
-                                        && System.currentTimeMillis()
-                                                - bufferingSinceMs > 2500) {
-                                    DiagnosticsLog.log("NETWORK",
-                                            "network back while BUFFERING"
-                                            + " — seek-kick loader");
-                                    player.seekTo(Math.max(0,
-                                            player.getCurrentPosition()));
-                                }
-                            } catch (Throwable ignored) {}
-                        });
+                        mainHandler.post(() ->
+                                resetStallWatchdogForNetworkChange(
+                                        "onAvailable"));
                     }
                     // Photo load that failed offline gets its
                     // retry now that a network exists (40-audit).
@@ -7984,6 +8006,11 @@ public class FlutePlaybackService extends MediaSessionService {
                     DiagnosticsLog.log("NETWORK", lastNetworkDesc + " -> " + desc
                             + " (change #" + DiagnosticsLog.count("network-change") + ")");
                     lastNetworkDesc = desc;
+                    // Transport/validated badlav bhi switch hai:
+                    // onAvailable har switch par nahi aata.
+                    mainHandler.post(() ->
+                            resetStallWatchdogForNetworkChange(
+                                    "capabilities " + desc));
                 }
             };
             cm.registerDefaultNetworkCallback(networkCallback);
@@ -10050,6 +10077,19 @@ public class FlutePlaybackService extends MediaSessionService {
      *  just without the dead mark / recent-403 stamp. */
     private boolean handleStreamError2004(MediaItem failedItem,
                                           boolean markFormatDead) {
+        return handleStreamError2004(failedItem, markFormatDead, false);
+    }
+
+    /** clearCachedSpans: 2000 source / parser-renderer error
+     *  poisoned partial disk spans se bhi aata hai — wahi spans
+     *  retry landing par dobara khulte the aur wahi 2000 phir.
+     *  Partial head evict (full download kabhi nahi, evictPartialHead
+     *  khud guard karta hai) taaki fresh upstream resolve ho.
+     *  Network 2001/2002 par nahi: wahan cache sahi hai, udana
+     *  sirf data dobara khayega. */
+    private boolean handleStreamError2004(MediaItem failedItem,
+                                          boolean markFormatDead,
+                                          boolean clearCachedSpans) {
         String tombstoneVid = "";
         try {
             if (player == null || failedItem == null
@@ -10151,6 +10191,14 @@ public class FlutePlaybackService extends MediaSessionService {
             sRecent403AtMs.put(vid, System.currentTimeMillis());
             }
             FluteStreamResolver.Cache.invalidate(vid);
+            if (clearCachedSpans && downloadedUrl(vid) == null) {
+                boolean evicted = FluteAudioCache.evictPartialHead(
+                        getApplicationContext(), vid);
+                DiagnosticsLog.log("CACHE", "2000 source error \""
+                        + vid + "\" partial spans "
+                        + (evicted ? "clear — fresh upstream"
+                                   : "clear nahi (full/none)"));
+            }
             int purgedCache = 0; // one-place: no global format purge
             int purgedWindow = 0;
             long now = System.currentTimeMillis();
@@ -10220,7 +10268,31 @@ public class FlutePlaybackService extends MediaSessionService {
                         && !spec.url.isEmpty()
                         && System.currentTimeMillis() - spec.mintedAtMs
                                 < 90_000L) {
-                    MediaItem current = player.getCurrentMediaItem();
+                    // Flatline/she-goes-by audit: speculative mint
+                    // alt-swap ke saath parallel chala tha, isliye
+                    // uska primary wahi format ho sakta hai jo abhi
+                    // 403 dekar mara (marked) — wahi reuse karna
+                    // doosra 403 pakka karta tha. Dead/same-URL
+                    // primary par usi extraction ka live alternate
+                    // lo; woh bhi na ho to spec phenko aur neeche
+                    // fresh extraction chalega (budget wahi).
+                    if (spec.url.equals(failedUrl)
+                            || (spec.formatClass != null
+                                && spec.formatClass.equals(marked))) {
+                        swapResultToLiveAlternate(vid, spec,
+                                "2004 speculative");
+                    }
+                    if (spec.url.equals(failedUrl)
+                            || (spec.formatClass != null
+                                && spec.formatClass.equals(marked))) {
+                        DiagnosticsLog.log("RECONNECT",
+                                "2004 speculative link dead format reuse tha ("
+                                + spec.formatClass + ") for \"" + vid
+                                + "\" — phenka, fresh extraction");
+                        spec = null;
+                    }
+                    MediaItem current = spec == null ? null
+                            : player.getCurrentMediaItem();
                     if (current != null
                             && failedMediaId.equals(current.mediaId)) {
                         schedulePausedForegroundHold(true);
@@ -10907,7 +10979,10 @@ public class FlutePlaybackService extends MediaSessionService {
                     && player != null
                     && handleStreamError2004(
                             player.getCurrentMediaItem(),
-                            httpCode == 403 || httpCode == 410)) {
+                            httpCode == 403 || httpCode == 410,
+                            error.errorCode == 2000
+                                || error.errorCode == 3002
+                                || error.errorCode == 3003)) {
                 return;
             }
             sErrorMaskUntilMs = 0;
