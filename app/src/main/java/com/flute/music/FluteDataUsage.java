@@ -394,9 +394,13 @@ final class FluteDataUsage {
                     || u.contains("firebaseio.com")
                     || u.contains("identitytoolkit.googleapis.com")
                     || u.contains("securetoken.googleapis.com")) idx = 5;
+            // iframe_api sirf API script hai (har boot preload),
+            // video nahi — iframe ginti me gaya to bina iframe
+            // chale poora Baaki iframe ban jata tha. Other me jayega.
+            else if (u.contains("youtube.com/iframe_api")
+                    || u.contains("www-widgetapi")) idx = 7;
             else if (u.contains("youtube.com/embed")
-                    || u.contains("youtube-nocookie.com/embed")
-                    || u.contains("youtube.com/iframe_api")) idx = 4;
+                    || u.contains("youtube-nocookie.com/embed")) idx = 4;
             else if (u.contains("youtubei/v1/player")) idx = 3;
             else if (u.contains("i.ytimg.com")
                     || u.contains("googleusercontent.com")
