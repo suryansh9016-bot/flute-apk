@@ -91,12 +91,23 @@
                 <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/watch" />
                 <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/shorts/" />
                 <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/live/" />
+                <data android:scheme="https" android:host="youtube.com" android:pathPrefix="/watch" />
+                <data android:scheme="https" android:host="youtube.com" android:pathPrefix="/shorts/" />
+                <data android:scheme="https" android:host="youtube.com" android:pathPrefix="/live/" />
                 <data android:scheme="https" android:host="m.youtube.com" android:pathPrefix="/watch" />
+                <data android:scheme="https" android:host="m.youtube.com" android:pathPrefix="/shorts/" />
+                <data android:scheme="https" android:host="m.youtube.com" android:pathPrefix="/live/" />
                 <data android:scheme="https" android:host="music.youtube.com" android:pathPrefix="/watch" />
                 <data android:scheme="https" android:host="youtu.be" />
                 <data android:scheme="https" android:host="open.spotify.com" android:pathPrefix="/track/" />
                 <data android:scheme="https" android:host="open.spotify.com" android:pathPrefix="/playlist/" />
                 <data android:scheme="https" android:host="open.spotify.com" android:pathPrefix="/album/" />
+                <!-- Locale wale share link: /intl-en/track/... (web
+                     parse pehle se samajhta tha, Android deta hi
+                     nahi tha — Flute option hi nahi aata tha). -->
+                <data android:scheme="https" android:host="open.spotify.com" android:pathPattern="/intl-.*/track/.*" />
+                <data android:scheme="https" android:host="open.spotify.com" android:pathPattern="/intl-.*/playlist/.*" />
+                <data android:scheme="https" android:host="open.spotify.com" android:pathPattern="/intl-.*/album/.*" />
                 <data android:scheme="spotify" />
             </intent-filter>
             <!-- v1.7: "Open with Flute" for exported Spotify .csv files.

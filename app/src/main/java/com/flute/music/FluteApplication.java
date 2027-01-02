@@ -169,7 +169,7 @@ public class FluteApplication extends Application {
             FluteStreamResolver.dropAlternateStash();
             FluteNotificationIcon.dropCachedBitmapsForTrim();
             MainActivity a = MainActivity.getCurrent();
-            if (a != null) a.dropWebViewCacheForTrim();
+            if (a != null) a.dropWebViewCacheForTrim(level);
         } catch (Throwable ignored) {
         }
     }

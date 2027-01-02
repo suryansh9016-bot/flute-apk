@@ -11249,7 +11249,7 @@ public class FlutePlaybackService extends MediaSessionService {
                 notificationProvider.dropNeighbourArtwork();
             }
             MainActivity a = MainActivity.getCurrent();
-            if (a != null) a.dropWebViewCacheForTrim();
+            if (a != null) a.dropWebViewCacheForTrim(level);
         } catch (Throwable ignored) {
         }
     }

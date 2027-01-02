@@ -454,7 +454,21 @@ public class MainActivity extends Activity {
      *  nahi; disk cache trim par KABHI nahi udta (sirf
      *  clearCacheOnUpdate, version badalne par ek baar). */
     private static volatile long sLastTrimCacheDropMs = 0L;
-    void dropWebViewCacheForTrim() {
+    void dropWebViewCacheForTrim(int level) {
+        // Click-restart guard (2027-01-01): foreground me gaana/
+        // station/mini click ke pal trim aaye aur WebView RAM
+        // cache ud jaye to cover/JS dobara decode hota hai —
+        // memory spike, renderer death, site reload, queue
+        // restart jaisa lagta tha. Foreground me sirf CRITICAL
+        // (15+) par; background/UI-hidden par pehle jaisa.
+        // Artist/alternate cache caller pehle hi saaf kar chuka
+        // hota hai, woh halka hai aur waisa hi raha.
+        if (sForeground && level < 15) {
+            DiagnosticsLog.log("STATE",
+                    "trim level=" + level + " foreground — WebView"
+                    + " cache nahi udaya (click/reload guard)");
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - sLastTrimCacheDropMs < 5 * 60_000L) {
             return;
@@ -1162,7 +1176,22 @@ public class MainActivity extends Activity {
                         + detail.didCrash() + ", count=" + rendererGoneCount
                         + "/60s) — " + (rendererGoneCount > 3
                         ? "reload roka, loop band" : "reloading site"));
-                if (rendererGoneCount > 3) return true;
+                if (rendererGoneCount > 3) {
+                    // Cap ke baad kaali screen hamesha latki rehti
+                    // thi (app restart hi raasta). Ek der-wali
+                    // recovery: 65s baad, foreground ho tabhi, ek
+                    // baar load — loop nahi, count reset ke saath.
+                    retryHandler.postDelayed(() -> {
+                        if (!sForeground || webView == null) return;
+                        rendererGoneCount = 0;
+                        rendererGoneWindowStartMs = System.currentTimeMillis();
+                        DiagnosticsLog.log("WEB",
+                                "renderer recovery: cap ke baad ek load");
+                        reshowSplashOverlay();
+                        loadSite();
+                    }, 65_000);
+                    return true;
+                }
                 pageReady = false;
                 // Black WebView again — logo back while it reloads.
                 reshowSplashOverlay();
