@@ -704,7 +704,10 @@ public class FlutePlaybackService extends MediaSessionService {
             webEngineMetadata = buildWebEngineMetadata();
             webEnginePositionUpdatedAtMs = now;
             sWebEngineActive = true;
-            FluteDataUsage.noteIframeActive(true);
+            // GPT audit 2027-01-02 D-1: iframe active-time sirf
+            // bajte hue gine — paused card ghanto rahe to Baaki
+            // galat "Iframe video" naam pa jata tha.
+            FluteDataUsage.noteIframeActive(playing);
             sWebEnginePlaying = playing;
             sNativePlaying = false;
             persistPlaybackIntent(false, false, 0);
@@ -791,6 +794,7 @@ public class FlutePlaybackService extends MediaSessionService {
         webEnginePositionBaseMs = webEnginePositionMs();
         webEnginePositionUpdatedAtMs = System.currentTimeMillis();
         sWebEnginePlaying = playing;
+        FluteDataUsage.noteIframeActive(playing);
         sNativePlaying = false;
         if (player != null) {
             try { player.pause(); } catch (Throwable ignored) {}
@@ -1438,6 +1442,11 @@ public class FlutePlaybackService extends MediaSessionService {
             try {
                 if (sInstance != FlutePlaybackService.this) return;
                 playing = player != null && player.isPlaying();
+                // Trim watcher backstop: koi arm point miss ho
+                // gaya ho to heartbeat (15s) use zinda kar de;
+                // trimmed gaana na ho to watcher pehle tick par
+                // khud ruk jata hai.
+                armTrimEndWatcher();
                 checkPausedCardExpiry("heartbeat");
                 if (playing) persistPlaybackIntentFromPlayer();
                 syncWifiLock("heartbeat");
@@ -1462,6 +1471,221 @@ public class FlutePlaybackService extends MediaSessionService {
             }
         }
     };
+
+    // ---- Trim segment native enforcement (2027-01-02) ----
+    // Jad: trim sirf web me tha; native queue owner background me
+    // khud advance karta hai, web tick band ho to trimmed gaana
+    // poora bajta tha (start bhi 0 se, end bhi asal end). Ab har
+    // queue entry ke saath trimStartMs/trimEndMs aata hai (web
+    // getTrim(track, currentPlaylistId), validated). Native:
+    // transition par position segment se pehle ho to trim-start
+    // seek; playing me trim-end par natural-end jaisa
+    // advance/repeat. ClippingConfiguration NAHI — timeline/
+    // duration/card waisa hi, sirf seek + end-check.
+    // Fences: playWhenReady kabhi set nahi hota yahan (paused
+    // gaana khud nahi bajega), end-check sirf isPlaying me,
+    // notification design untouched, queue songs-only waisi hi.
+    // Web parity (enforceTrim): segment >= ~5s, end asal end ke
+    // 0.4s andar ho to natural ENDED malik hai, armed/two-tick
+    // confirm, 3s cooldown — stale position naye gaane ko skip
+    // nahi kar sakta.
+    private static final long TRIM_WATCH_MS = 500;
+    private String trimWatchKey = "";
+    private boolean trimArmed = false;
+    private long trimPendingEndPosMs = -1;
+    private long trimPendingEndAtMs = 0;
+    private long trimLastEndedAtMs = 0;
+
+    /** Current media item ki queue entry (copy), instanceId match
+     *  pehle, timeline index fallback sirf videoId match par
+     *  (singleton ACTION_PLAY timeline me index queue index nahi
+     *  hota). Null = entry nahi mili / placeholder. */
+    private JSONObject currentTrimEntry(MediaItem item) {
+        try {
+            if (item == null || item.mediaId == null
+                    || FluteQueueTimeline.isPlaceholderMediaId(
+                            item.mediaId)) {
+                return null;
+            }
+            String vid = videoIdOf(item.mediaId);
+            String inst = instanceIdOf(item.mediaId);
+            synchronized (sNativeQueueLock) {
+                int idx = indexOfQueueEntryLocked(vid, inst);
+                if (idx < 0 && player != null) {
+                    int ti = player.getCurrentMediaItemIndex();
+                    if (ti >= 0 && ti < sNativeQueue.size()
+                            && vid.equals(sNativeQueue.get(ti)
+                                    .optString("videoId", ""))) {
+                        idx = ti;
+                    }
+                }
+                if (idx < 0 || idx >= sNativeQueue.size()) return null;
+                return copyQueueEntry(sNativeQueue.get(idx));
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Entry ka valid trim segment {startMs, endMs} ya null.
+     *  Duration maloom ho to web wala validation: start duration
+     *  ke andar, end duration par clamp, segment >= 4.95s.
+     *  Duration na maloom ho to payload par bharosa (web ne
+     *  metadata duration se validate kiya tha); asal end pehle
+     *  aaya to ENDED waisa hi chalega. */
+    private long[] validTrimSegmentMs(JSONObject entry, long durationMs) {
+        try {
+            if (entry == null) return null;
+            long start = entry.optLong("trimStartMs", 0);
+            long end = entry.optLong("trimEndMs", 0);
+            if (start < 0 || end <= 0 || end - start < 4950) return null;
+            if (durationMs > 0) {
+                if (durationMs < 5000 || start >= durationMs) return null;
+                end = Math.min(end, durationMs);
+                if (end - start < 4950) return null;
+                // End asal end par ho tab bhi segment valid hai —
+                // trim-start seek lagega; sirf trim-end watcher
+                // wahan rukta hai (natural ENDED malik, checkTrimEnd).
+            }
+            return new long[]{start, end};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Transition landing: position segment se pehle hai to
+     *  trim-start seek (AUTO gapless advance, REPEAT loop,
+     *  SEEK/PLAYLIST_CHANGED landing — sab). Segment ke andar
+     *  resume/restore position chhua nahi jata (1.5s tolerance,
+     *  web jaisa). playWhenReady set NAHI hota: paused landing
+     *  paused hi rehta hai, sirf position segment start par.
+     *  Preview seek transition nahi hai, isliye trim preview
+     *  isse nahi ladta. */
+    private void applyTrimStartOnTransition(MediaItem item) {
+        try {
+            if (player == null || sWebEngineActive) return;
+            JSONObject entry = currentTrimEntry(item);
+            long[] seg = validTrimSegmentMs(entry,
+                    player.getDuration());
+            if (seg == null || seg[0] <= 750) return;
+            long pos = Math.max(0, player.getCurrentPosition());
+            if (pos < seg[0] - 1500) {
+                DiagnosticsLog.log("STATE", "trim: transition pos="
+                        + pos + "ms trim start=" + seg[0]
+                        + "ms — seek to segment start");
+                player.seekTo(seg[0]);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void armTrimEndWatcher() {
+        try {
+            mainHandler.removeCallbacks(trimEndWatcherRunnable);
+            mainHandler.postDelayed(trimEndWatcherRunnable, 0);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private final Runnable trimEndWatcherRunnable = new Runnable() {
+        @Override
+        public void run() {
+            boolean keep = false;
+            try {
+                if (sInstance != FlutePlaybackService.this) return;
+                keep = checkTrimEnd();
+            } catch (Throwable t) {
+                DiagnosticsLog.log("STATE",
+                        "trim watcher tick failed: " + t);
+            } finally {
+                try {
+                    if (keep
+                            && sInstance == FlutePlaybackService.this) {
+                        mainHandler.removeCallbacks(this);
+                        mainHandler.postDelayed(this, TRIM_WATCH_MS);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    };
+
+    /** Ek watcher tick. Return true = current entry trimmed hai,
+     *  tick jaari rakho. End-check sirf isPlaying me; paused par
+     *  watcher ruk jata hai (resume par onIsPlayingChanged /
+     *  heartbeat dobara arm karta hai) — paused gaana kabhi
+     *  advance/self-play nahi hoga. Buffering (playWhenReady)
+     *  me tick jaari, position frozen hai, READY par fire hoga. */
+    private boolean checkTrimEnd() {
+        if (player == null || sWebEngineActive) return false;
+        MediaItem item = player.getCurrentMediaItem();
+        JSONObject entry = currentTrimEntry(item);
+        long durationMs = player.getDuration();
+        long[] seg = validTrimSegmentMs(entry, durationMs);
+        if (seg == null) return false;
+        // Trim end asal end ke 0.4s andar: natural ENDED hi
+        // advance karega, watcher beech me nahi padega.
+        if (durationMs > 0 && seg[1] >= durationMs - 400) return false;
+        String key = item.mediaId;
+        if (!key.equals(trimWatchKey)) {
+            trimWatchKey = key;
+            trimArmed = false;
+            trimPendingEndPosMs = -1;
+            trimPendingEndAtMs = 0;
+            // trimLastEndedAtMs jaan-boojh kar bacha: trim-end
+            // advance dusre trimmed gaane me chain-fire na kare.
+        }
+        if (!player.isPlaying()) {
+            return player.getPlayWhenReady();
+        }
+        long pos = Math.max(0, player.getCurrentPosition());
+        long start = seg[0];
+        long end = seg[1];
+        if (pos >= start - 1000 && pos < end - 300) {
+            trimArmed = true;
+            trimPendingEndPosMs = -1;
+        }
+        if (pos < end) return true;
+        // Trim end paar. User ka advance resolve ho raha ho to
+        // wahi malik hai — uske landing par naya gaana judge hoga.
+        if (sPendingAdvanceIndex >= 0) return true;
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - trimLastEndedAtMs <= 3000) return true;
+        boolean confirmed = trimArmed
+                || (trimPendingEndPosMs >= 0
+                    && nowMs - trimPendingEndAtMs < 2500
+                    && pos >= trimPendingEndPosMs - 500
+                    && pos <= trimPendingEndPosMs + 3000);
+        if (!confirmed) {
+            trimPendingEndPosMs = pos;
+            trimPendingEndAtMs = nowMs;
+            return true;
+        }
+        trimArmed = false;
+        trimPendingEndPosMs = -1;
+        trimLastEndedAtMs = nowMs;
+        if (sRepeatMode == Player.REPEAT_MODE_ONE) {
+            // Repeat-one/two: segment start par loop. Sirf seek —
+            // gaana pehle se baj raha hai, playWhenReady chhua
+            // nahi gaya.
+            DiagnosticsLog.log("STATE", "trim: end " + end
+                    + "ms paar (pos=" + pos + "ms) — repeat-"
+                    + sRepeatModeName + " loop to trim start "
+                    + start + "ms");
+            player.seekTo(start);
+        } else {
+            // Natural end jaisa hi: agla playable / repeat-all
+            // wrap / radio refill / stop — handleNativeEnded ke
+            // saare gate (paused re-check, pending advance,
+            // duplicate window) waisi hi lagu. Isi pal isPlaying
+            // tha, isliye advance self-play nahi hai.
+            DiagnosticsLog.log("STATE", "trim: end " + end
+                    + "ms paar (pos=" + pos
+                    + "ms) — natural-end advance");
+            handleNativeEnded();
+        }
+        return true;
+    }
 
     private boolean persistedNativeActive() {
         try {
@@ -2985,6 +3209,13 @@ public class FlutePlaybackService extends MediaSessionService {
             c.put("artist", e.optString("artist", ""));
             c.put("artworkUrl", e.optString("artworkUrl", ""));
             c.put("durationMs", e.optLong("durationMs", 0));
+            // Trim segment (2027-01-02): web har entry ke saath
+            // trimStartMs/trimEndMs bhejta hai taaki background
+            // auto-advance bhi segment ke andar rahe. Purani web
+            // payload / radio refill entry me field nahi = 0/0
+            // (untrimmed). Negative corrupt value 0 par clamp.
+            c.put("trimStartMs", Math.max(0, e.optLong("trimStartMs", 0)));
+            c.put("trimEndMs", Math.max(0, e.optLong("trimEndMs", 0)));
         } catch (Exception ignored) {
         }
         return c;
@@ -3057,6 +3288,7 @@ public class FlutePlaybackService extends MediaSessionService {
     private static final class QueueSnapshot {
         final java.util.List<String[]> rows;
         final java.util.List<Long> durations;
+        final java.util.List<long[]> trims;
         final int index;
         final String repeat;
         final float speed;
@@ -3067,12 +3299,14 @@ public class FlutePlaybackService extends MediaSessionService {
         final long webRevision;
         final String signature;
         QueueSnapshot(java.util.List<String[]> rows,
-                      java.util.List<Long> durations, int index,
+                      java.util.List<Long> durations,
+                      java.util.List<long[]> trims, int index,
                       String repeat, float speed, boolean isPlaylist,
                       boolean noRefill, long revision, String webSession,
                       long webRevision, String signature) {
             this.rows = rows;
             this.durations = durations;
+            this.trims = trims;
             this.index = index;
             this.repeat = repeat;
             this.speed = speed;
@@ -3092,10 +3326,13 @@ public class FlutePlaybackService extends MediaSessionService {
                 new java.util.ArrayList<>(sNativeQueue.size());
         java.util.List<Long> durations =
                 new java.util.ArrayList<>(sNativeQueue.size());
+        java.util.List<long[]> trims =
+                new java.util.ArrayList<>(sNativeQueue.size());
         for (JSONObject e : sNativeQueue) {
             if (e == null) {
                 rows.add(new String[]{"", "", "", "", ""});
                 durations.add(0L);
+                trims.add(new long[]{0, 0});
             } else {
                 rows.add(new String[]{
                         e.optString("videoId", ""),
@@ -3104,9 +3341,16 @@ public class FlutePlaybackService extends MediaSessionService {
                         e.optString("artist", ""),
                         e.optString("artworkUrl", "")});
                 durations.add(e.optLong("durationMs", 0));
+                // Trim segment persist bhi: kill ke baad restore
+                // par web sync se pehle background advance chale
+                // to segment waisa hi rahe.
+                trims.add(new long[]{
+                        e.optLong("trimStartMs", 0),
+                        e.optLong("trimEndMs", 0)});
             }
         }
-        return new QueueSnapshot(rows, durations, sNativeQueueIndex,
+        return new QueueSnapshot(rows, durations, trims,
+                sNativeQueueIndex,
                 sRepeatModeName, sPlaybackSpeed, sQueueIsPlaylist,
                 sQueueNoRefillAtEnd, sNativeQueueRevision,
                 sQueueWebSessionId, sQueueWebRevision, sQueueSignature);
@@ -3222,6 +3466,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 o.put("artist", r[3]);
                 o.put("artworkUrl", r[4]);
                 o.put("durationMs", snap.durations.get(i));
+                long[] trim = snap.trims.get(i);
+                o.put("trimStartMs", trim[0]);
+                o.put("trimEndMs", trim[1]);
                 arr.put(o);
             }
             SharedPreferences prefs = ctx.getSharedPreferences(
@@ -3269,7 +3516,12 @@ public class FlutePlaybackService extends MediaSessionService {
                     + e.optString("title", "") + "\u001f"
                     + e.optString("artist", "") + "\u001f"
                     + e.optString("artworkUrl", "") + "\u001f"
-                    + e.optLong("durationMs", 0));
+                    + e.optLong("durationMs", 0) + "\u001f"
+                    // Trim bhi signature me (web signature jaisa):
+                    // trim badla to sync idempotent nahi, naya
+                    // segment apply hoga.
+                    + e.optLong("trimStartMs", 0) + "\u001f"
+                    + e.optLong("trimEndMs", 0));
         }
         return rows;
     }
@@ -3850,6 +4102,11 @@ public class FlutePlaybackService extends MediaSessionService {
                 svc.scheduleQueueNeighbourPrefetch(
                         sNativeQueueIndex, +1);
             }
+            // Trim sync: bajte gaane ka segment badla ho sakta hai
+            // (mid-song trim save/reset) — watcher taaze segment
+            // se judge kare. Trimmed na ho to pehle tick par ruk
+            // jayega; paused par end-check nahi chalta.
+            if (svc != null) svc.armTrimEndWatcher();
         } catch (Throwable t) {
             DiagnosticsLog.log("STATE", "syncNativeQueue failed: " + t);
         }
@@ -6749,6 +7006,17 @@ public class FlutePlaybackService extends MediaSessionService {
                             "native playback not active"));
                     return future;
                 }
+                // Audit 2027-01-02 (08): resumption ek explicit
+                // play hai (headphone/system Play) par latch clear
+                // nahi hota tha. Pause ke 10min baad process kill,
+                // fir headphone Play: gaana bajta, par persisted
+                // latch+expiry ON rehte — heartbeat ka
+                // checkPausedCardExpiry pause-enforce + card
+                // cancel + stopSelf kar deta, gaana beech me
+                // ruk jata. Baaki explicit play raaste
+                // (ACTION_PLAY/toggle/SessionPlayer.play) latch
+                // clear karte hain; ye bhi karega.
+                setUserPaused(false, "playback resumption explicit");
                 sNativePlaying = true;
                 promoteResurrectionForeground();
                 final String videoId = entry.optString("videoId", "");
@@ -7379,6 +7647,9 @@ public class FlutePlaybackService extends MediaSessionService {
             } catch (Throwable ignored) {
             }
             try {
+                // Trim-end watcher resume par: paused me watcher
+                // ruka tha, bajna shuru = segment end judge karo.
+                if (isPlaying) armTrimEndWatcher();
                 // Heartbeat dono haal me: playing me position +
                 // card watchdog (15s), paused-loaded me sirf
                 // card watchdog (30s, heartbeat khud cadence
@@ -8074,6 +8345,9 @@ public class FlutePlaybackService extends MediaSessionService {
                 armStallWatchdog();
             } else if (state == Player.STATE_READY) {
                 disarmStallWatchdog(true);
+                // Trim watcher: buffering ke paar READY aaya to
+                // segment end yahin se judge hoga.
+                armTrimEndWatcher();
                 // Paused load landed (restart restore): replace any
                 // resurrection placeholder with the exact card and
                 // hold foreground. Playing loads are Media3's.
@@ -8414,6 +8688,13 @@ public class FlutePlaybackService extends MediaSessionService {
                     }
                 }
             }
+            // Trim landing: segment se pehle position ho to
+            // trim-start seek (gapless AUTO / REPEAT loop / seek
+            // landing), aur trim-end watcher arm. Placeholder
+            // upar hi return ho chuka hai; uska match landing
+            // dobara yahin aayega.
+            applyTrimStartOnTransition(mediaItem);
+            armTrimEndWatcher();
             // v1.9.47: heart follows the CURRENT song even with the
             // WebView dead (notification Next / auto-advance).
             {
@@ -12152,8 +12433,10 @@ public class FlutePlaybackService extends MediaSessionService {
      * recents — it is NOT called when the app is merely backgrounded
      * or the screen locks, so normal background listening is
      * untouched. The persisted web queue (flute_queue) is NOT
-     * cleared: on the next open the service has no current item, so
-     * the existing boot resume path plays the saved last song.
+     * cleared: on the next open the service has no current item and
+     * the user-pause latch below keeps it silent until he taps Play
+     * himself (2026-12-29 rule — comment corrected 2027-01-02,
+     * GPT audit; pehle yahan galat "boot resume plays" likha tha).
      * stopSelf() -> onDestroy() releases the session and the player,
      * and the MediaNotificationManager cancels the notification
      * (MediaNotificationManager.java:239-248 maybeStopForegroundService

@@ -866,6 +866,15 @@ public class KeepAliveService extends Service {
                             bos.write(buf, 0, n);
                             if (bos.size() > 3 * 1024 * 1024) break;
                         }
+                        // Data-usage (2027-01-02 audit): ye cover
+                        // bytes pehle gin-ti me aate hi nahi the
+                        // (EngagementNotifications gin-ta tha, ye
+                        // nahi) — Baaki/unknown me girte the.
+                        // Oversized/decode-fail par bhi bytes
+                        // asal me aaye hain, isliye size check
+                        // se pehle gin do. Design/behaviour
+                        // bilkul waisa hi.
+                        FluteDataUsage.noteArtworkBytes(bos.size());
                         if (bos.size() <= 3 * 1024 * 1024) {
                             byte[] bytes = bos.toByteArray();
                             BitmapFactory.Options bounds =

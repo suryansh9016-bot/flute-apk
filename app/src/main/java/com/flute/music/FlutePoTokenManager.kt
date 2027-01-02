@@ -13,6 +13,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -164,12 +165,17 @@ object FlutePoTokenManager {
                 // kar raha hota aur idle-close use beech-mint
                 // band kar deta (token fail, gaana bina token).
                 lastMintAtMs = System.currentTimeMillis()
-                val submitted = executor.submit<FlutePoTokenResult?> {
+                // GPT audit 2027-01-02: FutureTask pehle banao,
+                // selfRef/inFlight me publish karo, FIR execute —
+                // submit pehle karne par task selfRef.set se pehle
+                // khatm ho sakta tha aur completed Future inFlight
+                // me reh jata tha (usi videoId par mint poison).
+                val submitted = FutureTask<FlutePoTokenResult?> {
                     try {
                         val ctx = appContext ?: run {
                             DiagnosticsLog.log("POTOKEN",
                                 "token null — manager initialize nahi hua videoId=\"$videoId\"")
-                            return@submit null
+                            return@FutureTask null
                         }
                         val gen = generator ?: synchronized(this) {
                             generator ?: FlutePoTokenGenerator(ctx).also { generator = it }
@@ -229,6 +235,7 @@ object FlutePoTokenManager {
                 }
                 selfRef.set(submitted)
                 inFlight[key] = submitted
+                executor.execute(submitted)
                 watchdog.schedule({
                     val idleFor = System.currentTimeMillis() - lastMintAtMs
                     if (inFlight.isEmpty() && idleFor >= IDLE_CLOSE_MS) {

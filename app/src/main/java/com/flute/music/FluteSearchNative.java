@@ -140,13 +140,19 @@ final class FluteSearchNative {
         final boolean empty;
         final boolean error;
         final long atMs;
+        /** When the fetch that produced this entry STARTED.
+         *  A late result from an older fetch (watchdog already
+         *  answered its waiters, a newer fetch has since
+         *  cached) must not overwrite the newer entry. */
+        final long fetchStartedAtMs;
 
         Entry(String payloadJson, boolean empty, boolean error,
-              long atMs) {
+              long atMs, long fetchStartedAtMs) {
             this.payloadJson = payloadJson;
             this.empty = empty;
             this.error = error;
             this.atMs = atMs;
+            this.fetchStartedAtMs = fetchStartedAtMs;
         }
 
         boolean fresh(long nowMs) {
@@ -395,8 +401,12 @@ final class FluteSearchNative {
                                       long startedAtMs) {
         List<Callback> waiters;
         synchronized (LOCK) {
-            CACHE.put(key, new Entry(payload, empty, error,
-                    System.currentTimeMillis()));
+            Entry existing = CACHE.get(key);
+            if (existing == null
+                    || existing.fetchStartedAtMs <= startedAtMs) {
+                CACHE.put(key, new Entry(payload, empty, error,
+                        System.currentTimeMillis(), startedAtMs));
+            }
             while (CACHE.size() > CACHE_MAX) {
                 Iterator<String> it = CACHE.keySet().iterator();
                 if (!it.hasNext()) break;

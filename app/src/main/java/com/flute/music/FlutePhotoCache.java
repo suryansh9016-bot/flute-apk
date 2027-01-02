@@ -10,7 +10,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * WebView photo disk cache + asal photo bytes ginti
@@ -36,8 +40,15 @@ import java.util.Map;
  *    KABHI nahi udta (trim sirf RAM saaf karta hai).
  *  - miss: native fetch, wire bytes host-wise gine jate hain
  *    (FluteDataUsage.notePhotoWebBytes), disk par save.
- *  - fail / bada / ajeeb jawab: null return — WebView khud
- *    lata hai, photo dikhna kabhi is cache par nirbhar nahi.
+ *  - fail / ajeeb jawab: null return — WebView khud lata
+ *    hai, photo dikhna kabhi is cache par nirbhar nahi.
+ *  - 8MB se badi photo (2027-01-02 audit): Content-Length
+ *    pehle check — body padhe bina null, WebView ek hi baar
+ *    lata hai (pehle 8MB kha ke null hota tha, WebView phir
+ *    pura dobara lata tha = double data). Chunked/undeclared
+ *    oversized beech me pata chale to pass-through stream:
+ *    padha hua hissa + baaki seedha WebView ko, bytes gin
+ *    kar; disk cache me nahi jati.
  *
  * Playback/audio/search/sync/bundle intercept bilkul nahi
  * chhua jata. Cache cap ~64MB, purani file pehle udti hai.
@@ -48,6 +59,21 @@ final class FlutePhotoCache {
     private static final long PRUNE_TO_BYTES = 48L * 1024 * 1024;
     private static final int MAX_IMAGE_BYTES = 8 * 1024 * 1024;
     private static final int PRUNE_FILE_COUNT = 600;
+
+    // GPT audit 2027-01-02: same photo ek saath kai jagah render ho
+    // to pehle har request apna download chalati thi (aur ek hi
+    // .tmp file par race bhi tha). 64 striped lock: same URL ek
+    // hi download, baaki disk hit lete hain. Fail hua URL 30s tak
+    // dobara try nahi hota (tooti photo baar-baar data na khaye);
+    // tab tak null = WebView ka purana raasta, photo phir bhi
+    // dikhne ki koshish hoti hai.
+    private static final Object[] STRIPES = new Object[64];
+    static {
+        for (int i = 0; i < STRIPES.length; i++) STRIPES[i] = new Object();
+    }
+    private static final ConcurrentHashMap<String, Long> FAIL_UNTIL =
+            new ConcurrentHashMap<>();
+    private static final long FAIL_TTL_MS = 30_000L;
 
     private FlutePhotoCache() {}
 
@@ -120,51 +146,175 @@ final class FlutePhotoCache {
                 return response(mimeFor(url, null),
                         new FileInputStream(file));
             }
-            HttpURLConnection conn =
-                    (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(10000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("Accept", "image/*");
-            try {
-                int code = conn.getResponseCode();
-                if (code != 200) return null;
-                String mime = mimeFor(url, conn.getContentType());
-                byte[] bytes;
-                try (InputStream in = conn.getInputStream()) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    byte[] buf = new byte[16384];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        if (out.size() > MAX_IMAGE_BYTES) return null;
-                    }
-                    bytes = out.toByteArray();
+            synchronized (STRIPES[(url.hashCode() & 0x7fffffff)
+                    % STRIPES.length]) {
+                // Pehle wala download jeet gaya ho to disk hit.
+                if (file.isFile() && file.length() > 0) {
+                    FluteDataUsage.notePhotoCacheHit(url);
+                    return response(mimeFor(url, null),
+                            new FileInputStream(file));
                 }
-                if (bytes.length == 0) return null;
-                // Asal download bytes — yahi Baaki se nikal kar
-                // Photo + host bucket me jate hain.
-                FluteDataUsage.notePhotoWebBytes(url, bytes.length);
+                Long failUntil = FAIL_UNTIL.get(url);
+                if (failUntil != null
+                        && failUntil > System.currentTimeMillis()) {
+                    return null;
+                }
+                WebResourceResponse r;
                 try {
-                    File tmp = new File(dir, file.getName() + ".tmp");
-                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                        fos.write(bytes);
-                    }
-                    if (!tmp.renameTo(file)) {
-                        // Dusri request pehle jeet gayi ho to wahi
-                        // file sahi hai; tmp saaf kar do.
-                        try { tmp.delete(); } catch (Throwable ignored) {}
-                    }
-                    prune(dir);
-                } catch (Throwable ignored) {
-                    // Disk save fail = photo phir bhi dikhegi.
+                    r = downloadPhoto(dir, file, url);
+                } catch (Throwable t) {
+                    r = null;
                 }
-                return response(mime, new ByteArrayInputStream(bytes));
-            } finally {
-                conn.disconnect();
+                if (r == null) {
+                    if (FAIL_UNTIL.size() > 512) FAIL_UNTIL.clear();
+                    FAIL_UNTIL.put(url,
+                            System.currentTimeMillis() + FAIL_TTL_MS);
+                } else {
+                    FAIL_UNTIL.remove(url);
+                }
+                return r;
             }
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    /** Chunked oversized photo ka pass-through: padha hua
+     *  hissa pehle, baaki network stream seedha WebView ko.
+     *  Kul wire bytes close/EOF par ek hi baar gine jate hain
+     *  (notePhotoWebBytes miss bhi gin-ta hai, do baar nahi).
+     *  Connection ki zimmedari ab is stream ki hai — close
+     *  par disconnect, downloadPhoto finally me nahi. */
+    private static final class PassThroughStream
+            extends FilterInputStream {
+        private final HttpURLConnection conn;
+        private final String url;
+        private long totalBytes;
+        private boolean noted;
+
+        PassThroughStream(InputStream in, HttpURLConnection conn,
+                String url, long alreadyRead) {
+            super(in);
+            this.conn = conn;
+            this.url = url;
+            this.totalBytes = alreadyRead;
+        }
+
+        private void noteOnce() {
+            if (noted) return;
+            noted = true;
+            FluteDataUsage.notePhotoWebBytes(url, totalBytes);
+        }
+
+        @Override public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) totalBytes++;
+            else noteOnce();
+            return b;
+        }
+
+        @Override public int read(byte[] buf, int off, int len)
+                throws IOException {
+            int n = super.read(buf, off, len);
+            if (n > 0) totalBytes += n;
+            else if (n < 0) noteOnce();
+            return n;
+        }
+
+        @Override public long skip(long n) throws IOException {
+            long skipped = super.skip(n);
+            if (skipped > 0) totalBytes += skipped;
+            return skipped;
+        }
+
+        @Override public void close() throws IOException {
+            try {
+                super.close();
+            } finally {
+                noteOnce();
+                conn.disconnect();
+            }
+        }
+    }
+
+    /** Asal download (single-flight lock ke andar chalta hai).
+     *  Fail / ajeeb jawab = null, WebView khud lata hai.
+     *  Oversized: declared ho to body padhe bina null;
+     *  chunked ho to pass-through (upar dekho). */
+    private static WebResourceResponse downloadPhoto(
+            File dir, File file, String url) throws Exception {
+        HttpURLConnection conn =
+                (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(10000);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("Accept", "image/*");
+        boolean handedOff = false;
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) return null;
+            String mime = mimeFor(url, conn.getContentType());
+            // 2027-01-02 audit: declared size pehle dekho.
+            // 8MB se badi hai to body chhue bina null — sirf
+            // headers kharch hue, WebView photo ek hi baar
+            // layega. (FAIL_UNTIL 30s tak ye header-check bhi
+            // dobara nahi hoga, seedha WebView raasta.)
+            if (conn.getContentLength() > MAX_IMAGE_BYTES) {
+                return null;
+            }
+            byte[] bytes;
+            InputStream in = conn.getInputStream();
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > MAX_IMAGE_BYTES) {
+                        // Chunked / declared size jhootha nikla:
+                        // 8MB kha ke null = WebView pura dobara
+                        // layega (double data). Pass-through:
+                        // padha hissa + baaki stream WebView ko,
+                        // disk par save nahi hoti.
+                        handedOff = true;
+                        return response(mime, new PassThroughStream(
+                                new SequenceInputStream(
+                                        new ByteArrayInputStream(
+                                                out.toByteArray()),
+                                        in),
+                                conn, url, out.size()));
+                    }
+                }
+                bytes = out.toByteArray();
+            } finally {
+                if (!handedOff) {
+                    try { in.close(); } catch (Throwable ignored) {}
+                }
+            }
+            if (bytes.length == 0) return null;
+            // Asal download bytes — yahi Baaki se nikal kar
+            // Photo + host bucket me jate hain.
+            FluteDataUsage.notePhotoWebBytes(url, bytes.length);
+            try {
+                File tmp = new File(dir, file.getName() + ".tmp");
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                    fos.write(bytes);
+                }
+                if (!tmp.renameTo(file)) {
+                    // Dusri request pehle jeet gayi ho to wahi
+                    // file sahi hai; tmp saaf kar do.
+                    try { tmp.delete(); } catch (Throwable ignored) {}
+                }
+                prune(dir);
+            } catch (Throwable ignored) {
+                // Disk save fail = photo phir bhi dikhegi.
+            }
+            return response(mime, new ByteArrayInputStream(bytes));
+        } finally {
+            // Pass-through me connection stream ke paas hai,
+            // uske close par disconnect hoga — yahan kaata to
+            // WebView ko aadhi photo milegi.
+            if (!handedOff) conn.disconnect();
         }
     }
 

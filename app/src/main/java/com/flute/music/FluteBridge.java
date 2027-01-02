@@ -2981,6 +2981,17 @@ public class FluteBridge {
         return true;
     }
 
+    /** Native trim (2027-01-02): queue payload ke per-entry
+     *  trimStartMs/trimEndMs native samajhta hai — transition par
+     *  trim-start seek, trim-end par background advance/repeat.
+     *  Web is capability ko dekh kar apna foreground trim-end
+     *  band kar deta hai (ek hi malik, double advance nahi);
+     *  purane APK par method hi nahi, web enforce waisa hi. */
+    @JavascriptInterface
+    public boolean nativeTrimSupported() {
+        return true;
+    }
+
     /** Installed APK version, from BuildConfig (buildConfig = true
      *  in build.gradle). The web compares it with version.json. */
     @JavascriptInterface

@@ -727,11 +727,8 @@ final class FluteSimilarNative {
                 JSONObject item = results.optJSONObject(i);
                 if (item == null) continue;
                 String ht = normalize(item.optString("trackName", ""));
-                String ha = normalize(item.optString("artistName", ""));
-                boolean artistOk = !ha.isEmpty()
-                        && !targetArtist.isEmpty()
-                        && (ha.contains(targetArtist)
-                            || targetArtist.contains(ha));
+                boolean artistOk = artistIdentityOk(
+                        item.optString("artistName", ""), artist);
                 if (exact == null && ht.equals(targetTitle)
                         && artistOk) {
                     exact = item;
@@ -829,5 +826,61 @@ final class FluteSimilarNative {
         int sp = rest.indexOf(' ');
         String first = sp >= 0 ? rest.substring(0, sp) : rest;
         return TITLE_DECORATION_WORDS.contains(first);
+    }
+
+    /** Artist identity (GPT audit 2027-01-02): credited-part
+     *  exact match, never substring -- contains() passed
+     *  "plaza" inside "tiioki plaza" (a different singer).
+     *  A collaboration passes from either side ("PLAZA" vs
+     *  "PLAZA & SHADOW" and the reverse); channel suffixes
+     *  ("PLAZA - Topic", "PLAZAVEVO") are stripped. Web mirror
+     *  is enrichedArtistMatches in useITunes.ts, which also
+     *  allows the near-spelling rule; native stays exact-part
+     *  only, so a miss here just keeps the raw thumbnail. */
+    static boolean artistIdentityOk(String hitArtist,
+                                    String artist) {
+        String hit = normalize(stripChannelSuffix(hitArtist));
+        String target = normalize(stripChannelSuffix(artist));
+        if (hit.isEmpty() || target.isEmpty()) return false;
+        if (hit.equals(target)) return true;
+        for (String part : creditedParts(hitArtist)) {
+            if (part.equals(target)) return true;
+        }
+        for (String part : creditedParts(artist)) {
+            if (part.equals(hit)) return true;
+        }
+        return false;
+    }
+
+    private static String stripChannelSuffix(String name) {
+        if (name == null) return "";
+        return name.replaceAll("(?i)\\s*-\\s*topic\\s*$", "")
+                .replaceAll("(?i)vevo\\s*$", "")
+                .trim();
+    }
+
+    /** Normalized credited parts of a joined credit, split on
+     *  the same separators as web splitArtistNames (comma, &,
+     *  middle dot, x, semicolon, pipe, spaced slash,
+     *  feat/ft/featuring/with). Protected band names with a
+     *  separator inside ("Earth, Wind & Fire") still match
+     *  via the whole-string equality above; a protected name
+     *  inside a longer collab credit may miss natively and
+     *  keep the raw thumbnail. */
+    private static List<String> creditedParts(String credit) {
+        List<String> out = new ArrayList<>();
+        if (credit == null) return out;
+        String[] raw = credit.split(
+                "(?i),|&|\u2022|\u00d7|;|\\|"
+                        + "|\\s+/\\s*|\\s*/\\s+"
+                        + "|\\bfeat\\.?\\b|\\bft\\.?\\b"
+                        + "|\\bfeaturing\\b|\\bwith\\b");
+        for (String part : raw) {
+            String norm = normalize(stripChannelSuffix(part));
+            if (!norm.isEmpty() && !out.contains(norm)) {
+                out.add(norm);
+            }
+        }
+        return out;
     }
 }

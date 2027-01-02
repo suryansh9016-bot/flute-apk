@@ -159,11 +159,17 @@ final class FluteArtistNative {
         final String payloadJson;
         final long ttlMs;
         final long atMs;
+        /** When the fetch that produced this entry STARTED:
+         *  a late result from an older fetch must not
+         *  overwrite a newer fetch's cached entry. */
+        final long fetchStartedAtMs;
 
-        Entry(String payloadJson, long ttlMs, long atMs) {
+        Entry(String payloadJson, long ttlMs, long atMs,
+              long fetchStartedAtMs) {
             this.payloadJson = payloadJson;
             this.ttlMs = ttlMs;
             this.atMs = atMs;
+            this.fetchStartedAtMs = fetchStartedAtMs;
         }
 
         boolean fresh(long nowMs) {
@@ -553,8 +559,14 @@ final class FluteArtistNative {
         List<Callback> waiters;
         synchronized (LOCK) {
             if (ttlMs > 0) {
-                CACHE.put(key, new Entry(payload, ttlMs,
-                        System.currentTimeMillis()));
+                Entry existing = CACHE.get(key);
+                if (existing == null
+                        || existing.fetchStartedAtMs
+                                <= startedAtMs) {
+                    CACHE.put(key, new Entry(payload, ttlMs,
+                            System.currentTimeMillis(),
+                            startedAtMs));
+                }
                 while (CACHE.size() > CACHE_MAX) {
                     Iterator<String> it =
                             CACHE.keySet().iterator();
@@ -640,9 +652,21 @@ final class FluteArtistNative {
                         429, true);
             }
         }
-        gateAcquire();
+        // GPT audit 2027-01-02: the leg deadline (ms) covers
+        // the gate queue too. The gate used to wait up to 15s
+        // against an 8.5-9.5s watchdog, then open a connection
+        // whose answer nobody was still waiting for.
+        long deadlineMs = System.currentTimeMillis() + ms;
+        gateAcquire(deadlineMs);
         try {
-            return fetchITunesNetwork(url, ms);
+            long remainingMs =
+                    deadlineMs - System.currentTimeMillis();
+            if (remainingMs <= 0) {
+                throw new ITunesException(
+                        "iTunes timeout (gate queue)", 0, false);
+            }
+            return fetchITunesNetwork(url,
+                    (int) Math.max(1L, remainingMs));
         } finally {
             gateRelease();
         }
@@ -651,8 +675,8 @@ final class FluteArtistNative {
     /** Max 2 concurrent, 200 ms between starts (web gate). All
      *  artist legs are the web gate's priority 0, so FIFO among
      *  themselves is the whole rule here. */
-    private static void gateAcquire() throws ITunesException {
-        long deadline = System.currentTimeMillis() + 15_000L;
+    private static void gateAcquire(long deadline)
+            throws ITunesException {
         synchronized (GATE_LOCK) {
             while (true) {
                 long now = System.currentTimeMillis();

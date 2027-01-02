@@ -11,9 +11,10 @@ import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.Cache;
 import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.CacheEvictor;
+import androidx.media3.datasource.cache.CacheSpan;
 import androidx.media3.datasource.cache.ContentMetadata;
 import androidx.media3.datasource.cache.ContentMetadataMutations;
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
 
 import org.json.JSONObject;
@@ -22,8 +23,12 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
 
 /**
  * v1.8.12: offline audio cache — one shared ExoPlayer disk cache for the
@@ -58,7 +63,16 @@ import java.util.Map;
  *    StandaloneDatabaseProvider.java:50 (implements DatabaseProvider,
  *    DatabaseProvider.java:27).
  *  - LeastRecentlyUsedCacheEvictor(long maxBytes):
- *    LeastRecentlyUsedCacheEvictor.java:31.
+ *    LeastRecentlyUsedCacheEvictor.java:31. (2027-01-02 se
+ *    uski jagah apna ProtectedLruEvictor hai — wahi LRU
+ *    hisaab, par complete download + haal me chala/baja
+ *    gaana evict nahi hota. CacheEvictor interface:
+ *    onCacheInitialized / onStartFile(cache,key,position,
+ *    length) / requiresCacheSpanTouches + Cache.Listener ke
+ *    onSpanAdded/onSpanRemoved/onSpanTouched; evict =
+ *    cache.removeSpan(span). Evictor runtime-only hai,
+ *    disk index/format waisa hi — purana cache rewrite
+ *    nahi hota.)
  *  - CacheDataSource.Factory.setCache :93,
  *    .setUpstreamDataSourceFactory :171, .setFlags :236,
  *    FLAG_IGNORE_CACHE_ON_ERROR = 1 << 1 :373,
@@ -75,12 +89,17 @@ public final class FluteAudioCache {
 
     /**
      * 500 MB cap. A song is ~3-6 MB (opus ~128-160 kbps, 3-4 min), so
-     * 500 MB holds roughly 100-150 songs. The evictor is LRU: when the
-     * cap is reached the least-recently-played/downloaded spans are
-     * deleted first to make room, so the cache never grows past the cap
-     * and never fills the phone. Evicted songs disappear from
-     * Downloads automatically — getCachedTracks() purges any registry
-     * entry whose spans are gone, so the list always reflects reality.
+     * 500 MB holds roughly 100-150 songs. The evictor is LRU
+     * (ProtectedLruEvictor below): when the cap is reached the
+     * least-recently-used STREAMING spans are deleted first to make
+     * room. A complete registry download and a recently-active
+     * (playing/writing) track are never evicted by streaming — if
+     * only protected spans remain, the cache may sit over the cap
+     * until the user deletes a download or activity ages out,
+     * rather than silently eating a download. Partial spans that
+     * do get evicted disappear from Downloads automatically —
+     * getCachedTracks() purges any registry entry whose spans are
+     * gone, so the list always reflects reality.
      */
     public static final long MAX_CACHE_BYTES = 500L * 1024 * 1024;
 
@@ -178,6 +197,190 @@ public final class FluteAudioCache {
         }
     }
 
+    /**
+     * LRU evictor with two exemptions (2027-01-02 audit; pehle
+     * stock LeastRecentlyUsedCacheEvictor tha, jise registry
+     * download aur bajte gaane me koi farak nahi pata tha —
+     * streaming writes cap par pahunche to complete manual
+     * download bhi chup-chaap evict ho sakta tha):
+     *
+     *  1. Complete registry download (recordDownload sirf
+     *     isDownloadComplete ke baad hota hai; native registry
+     *     me manual/auto ka alag nishan nahi hai, isliye har
+     *     complete Downloads entry surakshit hai) streaming se
+     *     KABHI evict nahi hota. User khud delete kare
+     *     (removeDownload) ya web auto-save expiry hataye,
+     *     tabhi jata hai.
+     *  2. Haal me active key — baj raha / likha ja raha gaana.
+     *     Playback core chhue bina pehchan cache activity se
+     *     hai: span touch (disk se baja), span add (stream
+     *     likha gaya), file start (writer). ACTIVE_WINDOW_MS
+     *     ke andar activity wala key evict nahi hota; bajte
+     *     gaane ke span lagatar touch/add hote rehte hain.
+     *     Isi pass me likhi ja rahi file ka key hamesha
+     *     surakshit hai.
+     *
+     * Baaki hisaab stock LRU jaisa hi hai: onSpanAdded par
+     * size jodo (SimpleCache init par purane span bhi isi se
+     * replay hote hain), onSpanRemoved par ghatao, touch par
+     * kram badlo, onStartFile par cap se upar ho to sabse
+     * purana unprotected span removeSpan karo. Sirf
+     * unprotected span hi na bache to cache cap se upar baith
+     * sakta hai — download khane se behtar hai.
+     *
+     * Locking: stock evictor ki tarah koi apna lock nahi —
+     * callbacks SimpleCache ke lock ke andar serial aate hain,
+     * aur removeSpan/getCachedBytes usi lock me re-entrant
+     * hain (stock LRU bhi onStartFile se removeSpan karta
+     * hai). Isiliye protection check LOCK/getCache ko haath
+     * NAHI lagata (LOCK wala thread cache lock maang sakta
+     * hai — ulta kram deadlock banega): registry seedha
+     * prefs se, completeness diye gaye Cache se.
+     */
+    private static final class ProtectedLruEvictor
+            implements CacheEvictor {
+        private static final long ACTIVE_WINDOW_MS = 15L * 60 * 1000;
+
+        private final Context appCtx;
+        private final long maxBytes;
+        private long currentSize;
+        private final PriorityQueue<CacheSpan> lru =
+                new PriorityQueue<>((a, b) -> {
+                    int byTouch = Long.compare(
+                            a.lastTouchTimestamp, b.lastTouchTimestamp);
+                    if (byTouch != 0) return byTouch;
+                    int byKey = a.key.compareTo(b.key);
+                    return byKey != 0 ? byKey
+                            : Long.compare(a.position, b.position);
+                });
+        private final Map<String, Long> lastActivityMs =
+                new HashMap<>();
+
+        ProtectedLruEvictor(Context appCtx, long maxBytes) {
+            this.appCtx = appCtx;
+            this.maxBytes = maxBytes;
+        }
+
+        private void noteActivity(String key, long whenMs) {
+            if (key == null || key.isEmpty() || whenMs <= 0) return;
+            Long prev = lastActivityMs.get(key);
+            if (prev == null || whenMs > prev) {
+                lastActivityMs.put(key, whenMs);
+            }
+            if (lastActivityMs.size() > 512) {
+                long cutoff = System.currentTimeMillis()
+                        - ACTIVE_WINDOW_MS;
+                lastActivityMs.values().removeIf(t -> t < cutoff);
+            }
+        }
+
+        @Override public void onCacheInitialized() {
+            // Purane span onSpanAdded se replay ho chuke hote
+            // hain; yahan kuch nahi karna (stock LRU bhi khaali).
+        }
+
+        @Override public void onSpanAdded(Cache cache,
+                CacheSpan span) {
+            lru.add(span);
+            currentSize += span.length;
+            // Init replay par span ka apna purana timestamp —
+            // process start par sab kuch "abhi baja" na ban jaye.
+            noteActivity(span.key, span.lastTouchTimestamp);
+        }
+
+        @Override public void onSpanRemoved(Cache cache,
+                CacheSpan span) {
+            lru.remove(span);
+            currentSize -= span.length;
+        }
+
+        @Override public void onSpanTouched(Cache cache,
+                CacheSpan oldSpan, CacheSpan newSpan) {
+            lru.remove(oldSpan);
+            lru.add(newSpan);
+            // Disk se baja = abhi active.
+            noteActivity(newSpan.key, System.currentTimeMillis());
+        }
+
+        @Override public boolean requiresCacheSpanTouches() {
+            return true;
+        }
+
+        /** Registry me complete download wale key. Sirf
+         *  eviction pass me, prefs seedha padh kar (LOCK nahi,
+         *  upar locking note dekho). */
+        private Set<String> completeDownloadKeys(Cache cache) {
+            Set<String> out = new HashSet<>();
+            try {
+                Map<String, ?> all = appCtx.getSharedPreferences(
+                        PREFS_NAME, Context.MODE_PRIVATE).getAll();
+                for (Map.Entry<String, ?> e : all.entrySet()) {
+                    if (!(e.getValue() instanceof String)) continue;
+                    DownloadEntry d = DownloadEntry.fromJson(
+                            e.getKey(), (String) e.getValue());
+                    if (d == null || d.bytes <= 0) continue;
+                    if (cache.getCachedBytes(e.getKey(), 0, d.bytes)
+                            >= d.bytes) {
+                        out.add(e.getKey());
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Prefs na padhe to is pass me download
+                // protection nahi — eviction phir bhi LRU hi
+                // rahega, crash kabhi nahi.
+            }
+            return out;
+        }
+
+        private boolean isProtected(String spanKey,
+                String writingKey, Set<String> downloads, long now) {
+            if (spanKey.equals(writingKey)) return true;
+            if (downloads.contains(spanKey)) return true;
+            Long active = lastActivityMs.get(spanKey);
+            return active != null
+                    && now - active <= ACTIVE_WINDOW_MS;
+        }
+
+        @Override public void onStartFile(Cache cache, String key,
+                long position, long length) {
+            noteActivity(key, System.currentTimeMillis());
+            if (length == C.LENGTH_UNSET) return;
+            if (currentSize + length <= maxBytes) return;
+            Set<String> downloads = completeDownloadKeys(cache);
+            long now = System.currentTimeMillis();
+            List<CacheSpan> skipped = new ArrayList<>();
+            try {
+                while (currentSize + length > maxBytes
+                        && !lru.isEmpty()) {
+                    CacheSpan span = lru.poll();
+                    if (isProtected(span.key, key, downloads, now)) {
+                        skipped.add(span);
+                        continue;
+                    }
+                    long before = currentSize;
+                    try {
+                        // onSpanRemoved currentSize ghata dega;
+                        // span queue se pehle hi nikal chuka hai,
+                        // isliye wahan remove() no-op rahega.
+                        cache.removeSpan(span);
+                    } catch (Throwable t) {
+                        DiagnosticsLog.log("CACHE",
+                                "evict removeSpan failed \""
+                                + span.key + "\": " + t);
+                    }
+                    if (currentSize == before) {
+                        // Callback nahi aaya (span pehle se gaya
+                        // / remove fail) — hisaab yahin theek
+                        // karo, warna loop ghumta rahega.
+                        currentSize -= span.length;
+                    }
+                }
+            } finally {
+                lru.addAll(skipped);
+            }
+        }
+    }
+
     /** The singleton SimpleCache for the whole app. Created lazily on
      *  first use (playback, download or query) so a cache failure at
      *  launch can never block the app — getCache is only ever called
@@ -190,7 +393,8 @@ public final class FluteAudioCache {
                     File dir = new File(appCtx.getFilesDir(), CACHE_DIR_NAME);
                     sCache = new SimpleCache(
                             dir,
-                            new LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
+                            new ProtectedLruEvictor(appCtx,
+                                    MAX_CACHE_BYTES),
                             new StandaloneDatabaseProvider(appCtx));
                 } catch (Throwable t) {
                     // Night hunt 2026-12-18: SimpleCache construction
